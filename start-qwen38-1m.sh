@@ -4,7 +4,7 @@
 # A thin entry point: it sets the 1M defaults, the hard wired-limit gate, and hands
 # off to start-qwen38-512k.sh for every guard and the engine environment.
 #
-#   Default: CTX=1048576 YARN=4.0 SESSIONS=1 KV_GB=240 MTP_DRAFT=2 MTP_PREFILL=on
+#   Default: CTX=1048576 YARN=4.0 SESSIONS=1 KV_GB=240 MTP_DRAFT=2 MTP_PREFILL=off
 #            WARM= (weights NOT touched into the wired set) CONTINUED=0 (ladder off)
 #   Smaller contexts that fit better:
 #     CTX=786432  YARN=3.0 ./start-qwen38-1m.sh    plan ~114 GiB — a gamble

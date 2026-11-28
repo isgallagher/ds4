@@ -1,8 +1,8 @@
 diff --git a/ds4_server.c b/ds4_server.c
-index a8e4f85..0d21a10 100644
+index 783a91e..c138c5c 100644
 --- a/ds4_server.c
 +++ b/ds4_server.c
-@@ -13378,6 +13378,37 @@ static void responses_live_remember_turn(server *s, server_slot *slot,
+@@ -13388,6 +13388,37 @@ static void responses_live_remember_turn(server *s, server_slot *slot,
      free(suffix);
  }
  
@@ -40,7 +40,7 @@ index a8e4f85..0d21a10 100644
  /* Clients can omit old assistant reasoning from later prompts, including Qwen
   * text answers with tool schemas. The sampled live graph still contains the
   * reasoning bytes, so the next request would miss the session cache even though
-@@ -15191,7 +15222,13 @@ decode_again:
+@@ -15201,7 +15232,13 @@ decode_again:
              }
          }
          if (job_cancelled(j)) {
@@ -55,7 +55,7 @@ index a8e4f85..0d21a10 100644
              trace_event(s, trace_id, "cancelled during response parsing");
              free(parsed_content);
              free(parsed_reasoning);
-@@ -15215,7 +15252,13 @@ decode_again:
+@@ -15225,7 +15262,13 @@ decode_again:
          }
      }
      if (job_cancelled(j)) {
@@ -70,7 +70,7 @@ index a8e4f85..0d21a10 100644
          trace_event(s, trace_id, "cancelled before publishing response state");
          free(parsed_content);
          free(parsed_reasoning);
-@@ -17810,6 +17853,75 @@ static void test_slot_probe_live_state_tiers(void) {
+@@ -17823,6 +17866,75 @@ static void test_slot_probe_live_state_tiers(void) {
      /* 7. Parent-guarded tool-ID tier: unchanged replays keep the fast path,
       *    rewritten histories cannot reuse the old frontier by call id. */
      test_slot_probe_tool_parent_guard();
@@ -146,11 +146,11 @@ index a8e4f85..0d21a10 100644
  }
  
  /* Vision tiers: image appends must reuse, pixel mismatches must not, and
-@@ -25020,6 +25132,7 @@ static void ds4_server_unit_tests_run(void) {
+@@ -25077,6 +25189,7 @@ static void ds4_server_unit_tests_run(void) {
      test_live_continuation_contract();
      test_live_kv_keeps_replayed_turn_end_token();
      test_slot_probe_and_routing_scores();
 +    test_responses_cancel_release_live();
      test_slot_probe_live_state_tiers();
      test_slot_probe_vision_tiers();
-     test_slot_routing_staleness_tiers();
+     test_slot_routing_no_idle_tier();

@@ -14,7 +14,7 @@
 #
 #   Overrides you may pass as environment, any of them:
 #     CTX= YARN= SESSIONS= PORT= KV_GB= KV_DIR= MODEL= MMPROJ= WARM= CONTINUED=
-#     MTP_DRAFT= MTP_TIMING= MTP_FLAG= MTP_PREFILL= WIRED_MIN_MB= PROFILE=
+#     MTP_DRAFT= MTP_TIMING= MTP_FLAG= MTP_PREFILL= EVICT= WIRED_MIN_MB= PROFILE=
 #   Examples:
 #     MMPROJ= ./start-qwen38-512k.sh          text only, no vision tower
 #     MTP_FLAG= ./start-qwen38-512k.sh        no speculation at all
@@ -103,15 +103,16 @@
 #      native ctx, model, quant, ctx, model-file shape) and the server sweeps the
 #      directory at startup, deleting anything that is not its own. Read the
 #      "kv cache sweep" line: "removed=0 kept=N" means the profile is unchanged.
-#   2. The per-turn near-tail pool is min(budget/8, 16 GiB x sessions)
-#      (ds4_kvstore.c:1130, and the 2 x sessions file cap at :1184). At KV_GB=240
-#      budget/8 is 30 GiB, so ONE slot gets 16 GiB and TWO slots get 30 GiB, not 32.
-#      It is a TOKEN ceiling: a checkpoint costs 113.6 MiB + ~33.3 KiB per token, so
-#      16 GiB holds about 500,000 tokens. Measured here 2026-11-27: a frontier at
-#      355,882 tokens stored as 11,699 MiB and the next one evicted it
-#      ("evicted reason=near-tail-bound"), because two at that size are 22.8 GiB.
-#      Above ~350k tokens one slot keeps a single frontier; past ~500k it refuses
-#      new ones and every restart becomes a full rebuild.
+#   2. One budget, one exit order (owner ruling 2026-11-28, patch 0009). Every
+#      checkpoint, the per-turn frontier included, is admitted against the whole
+#      --kv-disk-space-mb and nothing else: the retired near-tail sub-share
+#      (min(budget/8, 16 GiB x sessions)) and its 2 x sessions file cap are gone, so
+#      there is no "evicted reason=near-tail-bound" line any more and no frontier is
+#      refused because a pool was full. The store fills to KV_GB and then evicts the
+#      checkpoint read back longest ago; EVICT=write switches the order to the one
+#      written longest ago. A checkpoint costs 113.6 MiB + ~33.3 KiB per token, so at
+#      KV_GB=240 the store holds roughly 7 million checkpoint-tokens before it starts
+#      evicting, spread over whatever conversations are live.
 #   3. The mid-prefill ladder is expensive at this size: at the usual 32,768 interval
 #      a single cold rebuild writes ~4.46M checkpoint tokens = ~145 GiB. The default
 #      here is 131,072 (four rungs, ~43 GiB). 0 disables it (ds4_kvstore.c:798).
@@ -127,6 +128,14 @@ YARN="${YARN:-2.0}"
 PORT="${PORT:-8080}"
 SESSIONS="${SESSIONS:-1}"
 KV_GB="${KV_GB:-240}"
+# Which checkpoint leaves when the store reaches KV_GB. read = the one read back
+# longest ago (the standing rule, and the one that protects a conversation you keep
+# returning to, because a load re-stamps its file). write = the one written longest
+# ago, ignoring reads. Neither is a clock rule: the bytes are what trigger eviction.
+case "${EVICT:-read}" in
+  read|write) EVICT="${EVICT:-read}" ;;
+  *) echo "refusing: EVICT=$EVICT — use read or write" >&2; exit 1 ;;
+esac
 MODEL="${MODEL:-$HOME/repos/ds4/gguf/Qwen3.8-Flash-Next-Q4.gguf}"
 MMPROJ="${MMPROJ-$HOME/repos/ds4/gguf/mmproj-Qwen3.8-Flash-Next-Q8_0.gguf}"
 MTP_DRAFT="${MTP_DRAFT:-2}"
@@ -207,7 +216,6 @@ KVGIB=$(awk -v c="$CTX" -v n="$SESSIONS" 'BEGIN { printf "%.2f", 8.33 * c / 2621
 KVSLOT=$(awk -v c="$CTX" 'BEGIN { printf "%.2f", 8.33 * c / 262144.0 }')
 WSGIB=$(awk -v c="$CTX" 'BEGIN { printf "%.2f", 11.68 + (16.0/1048576.0) * (c - 262144.0) }')
 PLAN=$(awk -v kv="$KVGIB" -v ws="$WSGIB" 'BEGIN { printf "%.1f", 69.73 + kv + ws }')
-POOL=$(awk -v g="$KV_GB" -v n="$SESSIONS" 'BEGIN { b = g / 8.0; s = 16.0 * n; printf "%.0f", (b < s ? b : s) }')
 
 if [ "${WIRED_MIN_MB:-0}" -gt 0 ] && [ "${WIRED:-0}" -lt "$WIRED_MIN_MB" ]; then
   NEEDGIB=$(awk -v m="$WIRED_MIN_MB" 'BEGIN { printf "%.0f", m / 1024.0 }')
@@ -237,10 +245,10 @@ if [ "$SESSIONS" -gt 0 ]; then
 else
   echo "         speculation path: engine multi-draft — DS4_MTP_TIMING=1 prints per-step lines"
 fi
-awk -v kv="$KVGIB" -v kvs="$KVSLOT" -v n="$SESSIONS" -v ws="$WSGIB" -v p="$PLAN" -v w="$WIREDBG" -v pool="$POOL" -v g="$KV_GB" 'BEGIN {
+awk -v kv="$KVGIB" -v kvs="$KVSLOT" -v n="$SESSIONS" -v ws="$WSGIB" -v p="$PLAN" -v w="$WIREDBG" -v g="$KV_GB" -v e="$EVICT" 'BEGIN {
   printf "         plan %.1f GiB = 69.73 model + %.2f KV (%.2f per slot x %s) + %.2f workspace\n", p, kv, kvs, n, ws
   printf "         wired limit %s GiB -> headroom %.1f GiB   (plans run ~14 GiB pessimistic here)\n", w, w - p
-  printf "         per-turn resume pool %.0f GiB = min(%s/8, 16 x %s); a frontier costs ~33 KiB/token\n", pool, g, n }'
+  printf "         checkpoint store %s GiB, one budget for every checkpoint, evict=%s; a frontier costs ~33 KiB/token\n", g, e }'
 if awk -v p="$PLAN" -v w="$WIREDBG" 'BEGIN { exit !(w > 0 && p + 4 > w) }'; then
   echo "         ! The plan meets or exceeds the wired limit. Measured RSS on this model runs"
   echo "         ! ~14 GiB under plan, so this may still work — watch it: ps -o rss= -p \$(pgrep -f ds4-server)"
@@ -306,4 +314,5 @@ exec ./ds4-server \
   --kv-cache-min-tokens 4096 \
   --kv-cache-cold-max-tokens "$CTX" \
   --kv-cache-continued-interval-tokens "$CONTINUED" \
+  --kv-cache-evict-order "$EVICT" \
   --kv-cache-reject-different-quant

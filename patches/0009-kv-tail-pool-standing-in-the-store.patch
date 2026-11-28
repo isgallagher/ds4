@@ -1,8 +1,20 @@
+diff --git a/ds4_help.c b/ds4_help.c
+index a29c1f6..b6d7ea8 100644
+--- a/ds4_help.c
++++ b/ds4_help.c
+@@ -374,6 +374,7 @@ static void print_kv_cache(FILE *fp, const help_colors *c) {
+     opt(fp, c, "--kv-cache-continued-interval-tokens N", "Save aligned continued frontiers. 0 disables. Default: 10000");
+     opt(fp, c, "--kv-cache-boundary-trim-tokens N", "Trim tail tokens for cold boundary saves. Default: 32");
+     opt(fp, c, "--kv-cache-boundary-align-tokens N", "Align cold boundary saves to this multiple. Default: 2048");
++    opt(fp, c, "--kv-cache-evict-order=read|write", "Which checkpoint leaves when the store reaches --kv-disk-space-mb. read: the one read back longest ago (default). write: the one written longest ago, ignoring reads. Eviction is triggered only by the store running out of room; no clock decides it.");
+     opt(fp, c, "--kv-cache-reject-different-quant", "Reject checkpoints written with different routed-expert quantization.");
+     opt(fp, c, "--disable-exact-dsml-tool-replay", "Disable exact sampled DSML tool replay map.");
+     opt(fp, c, "--tool-memory-max-ids N", "Exact tool-call IDs kept in RAM. Default: 100000");
 diff --git a/ds4_kvstore.c b/ds4_kvstore.c
-index 0c680a1..c74be0b 100644
+index 0c680a1..76c8b42 100644
 --- a/ds4_kvstore.c
 +++ b/ds4_kvstore.c
-@@ -40,20 +40,10 @@
+@@ -40,20 +40,17 @@
  #define KV_CACHE_DEFAULT_BOUNDARY_TRIM_TOKENS 32
  #define KV_CACHE_DEFAULT_BOUNDARY_ALIGN_TOKENS 2048
  #define KV_CACHE_DEFAULT_CONTINUED_INTERVAL_TOKENS 10000
@@ -20,14 +32,21 @@ index 0c680a1..c74be0b 100644
 - * survive comparable continued entries, while still allowing pressure and poor
 - * density to evict them. */
 -#define KV_CACHE_ANCHOR_REASON_SCORE_FACTOR 2.0
-+/* Exit order is by last read: see ds4_kvstore_entry_eviction_score().  The
-+ * decay floor, the continued-prefix factors and the anchor score factor that
-+ * pr1200 introduced are gone, because the field showed they inverted the
-+ * intent -- the frontier left first and the never-read anchor stayed. */
++/* Exit order is capacity-only.  Nothing is deleted for age, for a low hit count
++ * or for living in a supplementary pool: entries accumulate until the store
++ * reaches --kv-disk-space-mb, and only then does the exit order free them.
++ * Default order is last read (see ds4_kvstore_entry_eviction_score());
++ * --kv-cache-evict-order=write switches it to creation.  The decay floor, the
++ * continued-prefix factors and the anchor score factor that pr1200 introduced
++ * are gone, because the field showed they inverted the intent -- the frontier
++ * left first and the never-read anchor stayed.  The near-tail pool's own 16 GiB
++ * share and its 2-files-per-session cap are gone too (owner ruling
++ * 2026-11-28): they deleted frontiers while the store still had room, and they
++ * were the whole of the ~500k-token checkpoint ceiling. */
  
  typedef struct {
      char *ptr;
-@@ -508,63 +498,35 @@ bool ds4_kvstore_touch_file(const char *path, uint32_t hits) {
+@@ -508,88 +505,71 @@ bool ds4_kvstore_touch_file(const char *path, uint32_t hits) {
      return ok;
  }
  
@@ -111,11 +130,41 @@ index 0c680a1..c74be0b 100644
 +    if (!e || e->file_size == 0) return 0.0;
 +    const uint64_t used_at = e->last_used ? e->last_used : e->created_at;
 +    return (double)used_at + (double)e->hits * 0.001;
++}
++
++/* Exit rank for the store, in the order the host asked for. The default is the
++ * checkpoint read longest ago (ds4_kvstore_entry_eviction_score); with
++ * --kv-cache-evict-order=write it is the checkpoint written longest ago, which
++ * ignores reads entirely. Both are capacity-triggered: nothing here consults a
++ * clock to decide *whether* to evict, only which entry leaves first. */
++static double kv_evict_rank(const ds4_kvstore *kc, const ds4_kvstore_entry *e) {
++    if (kc->opt.evict_write_oldest) return (double)e->created_at;
++    return ds4_kvstore_entry_eviction_score(e, NULL, 0, NULL);
  }
  
  void ds4_kvstore_evict(ds4_kvstore *kc, const ds4_tokens *live,
-@@ -588,8 +550,12 @@ void ds4_kvstore_evict(ds4_kvstore *kc, const ds4_tokens *live,
-                                                  incoming);
+                        uint64_t extra_bytes,
+                        const ds4_kvstore_eviction_context *incoming) {
++    (void)live;      /* the exit order is a store property, not a per-request one */
++    (void)incoming;
+     if (!kc->enabled || kc->budget_bytes == 0) return;
+     if (extra_bytes > kc->budget_bytes) return;
+     kv_cache_refresh(kc);
+-    const uint64_t now = (uint64_t)time(NULL);
+     uint64_t total = 0;
+     for (int i = 0; i < kc->len; i++) total += kc->entry[i].file_size;
+     const uint64_t target = kc->budget_bytes - extra_bytes;
+     while (total > target && kc->len > 0) {
+         int victim = 0;
+-        double victim_score =
+-            ds4_kvstore_entry_eviction_score(&kc->entry[0], live, now,
+-                                             incoming);
++        double victim_score = kv_evict_rank(kc, &kc->entry[0]);
+         for (int i = 1; i < kc->len; i++) {
+-            double score =
+-                ds4_kvstore_entry_eviction_score(&kc->entry[i], live, now,
+-                                                 incoming);
++            double score = kv_evict_rank(kc, &kc->entry[i]);
              if (score < victim_score ||
                  (score == victim_score &&
 -                 kc->entry[i].last_used < kc->entry[victim].last_used))
@@ -128,7 +177,25 @@ index 0c680a1..c74be0b 100644
                  victim = i;
                  victim_score = score;
              }
-@@ -949,8 +915,9 @@ static void kv_cache_rewrite_trailer(ds4_kvstore *kc, const char *path,
+@@ -639,7 +619,7 @@ bool ds4_kvstore_open(ds4_kvstore *kc, const char *dir, uint64_t budget_mb,
+     kc->opt = opt;
+     ds4_kvstore_evict(kc, NULL, 0, NULL);
+     kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
+-            "%s: KV disk cache %s (budget=%llu MiB, cross-quant=%s, min=%d, cold_max=%d, continued=%d, trim=%d, align=%d, hit_half_life=%llus)",
++            "%s: KV disk cache %s (budget=%llu MiB, cross-quant=%s, min=%d, cold_max=%d, continued=%d, trim=%d, align=%d, evict=%s)",
+             kv_log_name(kc),
+             kc->dir,
+             (unsigned long long)(kc->budget_bytes / (1024ull * 1024ull)),
+@@ -649,7 +629,7 @@ bool ds4_kvstore_open(ds4_kvstore *kc, const char *dir, uint64_t budget_mb,
+             kc->opt.continued_interval_tokens,
+             kc->opt.boundary_trim_tokens,
+             kc->opt.boundary_align_tokens,
+-            (unsigned long long)DS4_KVSTORE_HIT_HALF_LIFE_SECONDS);
++            kc->opt.evict_write_oldest ? "write" : "read");
+     return true;
+ }
+ 
+@@ -949,8 +929,9 @@ static void kv_cache_rewrite_trailer(ds4_kvstore *kc, const char *path,
  }
  
  /* Supplementary storage: no ordinary entry is removed to
@@ -140,96 +207,215 @@ index 0c680a1..c74be0b 100644
   * A replacement temporarily needs room for both old and new published files. */
  static bool kv_cache_refresh_checked(ds4_kvstore *kc) {
      ds4_kvstore_clear(kc);
-@@ -975,8 +942,16 @@ static bool kv_cache_refresh_checked(ds4_kvstore *kc) {
+@@ -975,57 +956,9 @@ static bool kv_cache_refresh_checked(ds4_kvstore *kc) {
      return ok;
  }
  
+-static uint64_t kv_cache_tail_budget(const ds4_kvstore *kc) {
+-    const uint64_t cap = 16ull * 1024ull * 1024ull * 1024ull;
+-    const uint64_t share = kc->budget_bytes / 8u;
+-    return share < cap ? share : cap;
+-}
+-
+-static bool kv_cache_tail_admit(ds4_kvstore *kc, uint64_t published, uint64_t required) {
+-    if (!kc->budget_bytes || published > kv_cache_tail_budget(kc)) return false;
+-    if (!kv_cache_refresh_checked(kc)) return false;
+-    uint64_t total = 0;
+-    for (int i = 0; i < kc->len; i++) {
+-        if (UINT64_MAX - total < kc->entry[i].file_size) return false;
+-        total += kc->entry[i].file_size;
+-    }
+-    return total <= kc->budget_bytes && required <= kc->budget_bytes - total;
+-}
+-
+-static bool kv_cache_tail_prune(ds4_kvstore *kc, const char *keep) {
+-    if (!kv_cache_refresh_checked(kc)) return false;
+-    uint64_t bytes = 0;
+-    int count = 0;
+-    bool seen_keep = false;
+-    for (int i = 0; i < kc->len; i++) {
+-        if (kc->entry[i].reason != DS4_KVSTORE_REASON_NEAR_TAIL) continue;
+-        if (!strcmp(kc->entry[i].path, keep)) seen_keep = true;
+-        if (UINT64_MAX - bytes < kc->entry[i].file_size) return false;
+-        bytes += kc->entry[i].file_size;
+-        count++;
+-    }
+-    if (!seen_keep) return false;
+-    while (count > 2 || bytes > kv_cache_tail_budget(kc)) {
+-        int victim = -1;
+-        for (int i = 0; i < kc->len; i++) {
+-            ds4_kvstore_entry *e = &kc->entry[i];
+-            if (e->reason != DS4_KVSTORE_REASON_NEAR_TAIL || !strcmp(e->path, keep)) continue;
+-            if (victim < 0 || e->last_used < kc->entry[victim].last_used ||
+-                (e->last_used == kc->entry[victim].last_used && strcmp(e->sha, kc->entry[victim].sha) < 0)) victim = i;
+-        }
+-        if (victim < 0) return false;
+-        ds4_kvstore_entry *e = &kc->entry[victim];
+-        if (unlink(e->path) != 0) return false;
+-        kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
+-                "%s: kv cache evicted reason=near-tail-bound tokens=%u size=%.2f MiB file=%s",
+-                kv_log_name(kc), e->tokens, (double)e->file_size / (1024.0 * 1024.0), e->path);
+-        bytes -= e->file_size;
+-        count--;
+-        ds4_kvstore_entry_free(e);
+-        kc->entry[victim] = kc->entry[--kc->len];
+-    }
+-    return true;
+-}
 +/* Sessions, not servers: a checkpoint is a frontier for one conversation, so a
 + * box that serves N resident sessions needs room for N of them. Read 0 as 1 so
 + * a store opened without the field keeps the single-session figures exactly. */
-+static int kv_cache_session_count(const ds4_kvstore *kc) {
-+    return kc->resident_sessions > 0 ? kc->resident_sessions : 1;
-+}
-+
- static uint64_t kv_cache_tail_budget(const ds4_kvstore *kc) {
--    const uint64_t cap = 16ull * 1024ull * 1024ull * 1024ull;
-+    const uint64_t per_session = 16ull * 1024ull * 1024ull * 1024ull;
-+    const uint64_t cap = per_session * (uint64_t)kv_cache_session_count(kc);
-     const uint64_t share = kc->budget_bytes / 8u;
-     return share < cap ? share : cap;
- }
-@@ -992,6 +967,29 @@ static bool kv_cache_tail_admit(ds4_kvstore *kc, uint64_t published, uint64_t re
-     return total <= kc->budget_bytes && required <= kc->budget_bytes - total;
- }
  
-+/* The frontier is the checkpoint that saves the next turn its whole prefill, so
-+ * it does not go unsaved just because the ordinary pool took the last byte
-+ * first.  Measured 2026-11-25: with the store 380 MiB from its cap, a
-+ * 216k-token conversation resumed from 196,608 every turn and paid 19,284 then
-+ * 19,684 then 20,031 tokens (31 to 54 s), while 168.8 GiB of that store had
-+ * never been read.  So ask once; if there is no room, run the store's own exit
-+ * order for exactly this file and ask again.  That order is by last read, so
-+ * what leaves is what nothing reads.
-+ *
-+ * The pool's own share bounds the damage, not the whole store: `published` is
-+ * already capped at kv_cache_tail_budget() above, and kv_cache_tail_prune()
-+ * keeps the pool inside that share once the write lands.
-+ *
-+ * Unlike kv_cache_tail_admit(), this unlinks files.  Call it only where a
-+ * supplementary store is about to happen. */
-+static bool kv_cache_tail_admit_making_room(ds4_kvstore *kc, uint64_t published,
-+                                            uint64_t required) {
-+    if (kv_cache_tail_admit(kc, published, required)) return true;
-+    if (!kc->budget_bytes || published > kv_cache_tail_budget(kc)) return false;
-+    ds4_kvstore_evict(kc, NULL, required, NULL);
-+    return kv_cache_tail_admit(kc, published, required);
-+}
-+
- static bool kv_cache_tail_prune(ds4_kvstore *kc, const char *keep) {
-     if (!kv_cache_refresh_checked(kc)) return false;
-     uint64_t bytes = 0;
-@@ -1005,7 +1003,8 @@ static bool kv_cache_tail_prune(ds4_kvstore *kc, const char *keep) {
-         count++;
+ static bool kv_cache_tail_promote(const char *path, uint8_t reason) {
+     FILE *fp = fopen(path, "rb");
+@@ -1151,19 +1084,28 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
+         return true;
      }
-     if (!seen_keep) return false;
--    while (count > 2 || bytes > kv_cache_tail_budget(kc)) {
-+    while (count > 2 * kv_cache_session_count(kc) ||
-+           bytes > kv_cache_tail_budget(kc)) {
-         int victim = -1;
-         for (int i = 0; i < kc->len; i++) {
-             ds4_kvstore_entry *e = &kc->entry[i];
-@@ -1157,7 +1156,7 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
-         if (!payload_est ||
-             !ds4_kvstore_file_size_fits(kc, (uint64_t)text_len, payload_est,
-                                        trailer_est_bytes, &file_est, &required_est) ||
+ 
+-    if (reason_code == DS4_KVSTORE_REASON_NEAR_TAIL) {
+-        uint64_t payload_est = ds4_session_payload_bytes(session);
+-        uint64_t file_est = 0, required_est = 0;
+-        if (!payload_est ||
+-            !ds4_kvstore_file_size_fits(kc, (uint64_t)text_len, payload_est,
+-                                       trailer_est_bytes, &file_est, &required_est) ||
 -            !kv_cache_tail_admit(kc, file_est, required_est)) {
-+            !kv_cache_tail_admit_making_room(kc, file_est, required_est)) {
-             kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
-                     "%s: kv cache skipped tokens=%d reason=near-tail because supplementary admission has no room",
-                     kv_log_name(kc), store_tokens.len);
-@@ -1212,7 +1211,7 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
+-            kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
+-                    "%s: kv cache skipped tokens=%d reason=near-tail because supplementary admission has no room",
+-                    kv_log_name(kc), store_tokens.len);
+-            free(text); free(path); ds4_tokens_free(&store_tokens);
+-            return false;
+-        }
++
++    /* Cheaper to ask the session than to stage it. A payload that cannot fit the
++     * operator's cap is refused before the engine writes a temporary copy of the
++     * whole conversation's KV, which at this model's rate is 33.33 KiB per token --
++     * 10 GiB for a 313k-token frontier. A session that reports no payload bytes has
++     * nothing to store. Both checks belong to every reason, not to one pool. */
++    const uint64_t payload_est = ds4_session_payload_bytes(session);
++    uint64_t pre_file_est = 0, pre_required_est = 0;
++    if (!payload_est ||
++        !ds4_kvstore_file_size_fits(kc, (uint64_t)text_len, payload_est,
++                                    trailer_est_bytes, &pre_file_est,
++                                    &pre_required_est)) {
++        kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
++                "%s: kv cache skipped tokens=%d reason=%s because the estimated payload"
++                " does not fit the store budget (payload=%llu bytes, budget=%.2f MiB)",
++                kv_log_name(kc), store_tokens.len, reason,
++                (unsigned long long)payload_est,
++                (double)kc->budget_bytes / (1024.0 * 1024.0));
++        free(text);
++        free(path);
++        ds4_tokens_free(&store_tokens);
++        return false;
+     }
+ 
+     ds4_session_payload_file staged = {0};
+@@ -1211,17 +1153,44 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
+         .ctx_size = (uint32_t)ds4_session_ctx(session),
          .reject_different_quant = kc->reject_different_quant,
      };
-     if (reason_code == DS4_KVSTORE_REASON_NEAR_TAIL) {
+-    if (reason_code == DS4_KVSTORE_REASON_NEAR_TAIL) {
 -        if (!kv_cache_tail_admit(kc, est_file_bytes, est_required_bytes)) {
-+        if (!kv_cache_tail_admit_making_room(kc, est_file_bytes, est_required_bytes)) {
-             kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
-                     "%s: kv cache skipped tokens=%d reason=near-tail because supplementary admission has no room",
-                     kv_log_name(kc), store_tokens.len);
-@@ -1280,7 +1279,7 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
-     /* Trailer hooks may have changed size since the estimate. Recheck
-      * admission before publication, while all prior files remain intact. */
-     if (ok && reason_code == DS4_KVSTORE_REASON_NEAR_TAIL &&
--        !kv_cache_tail_admit(kc, final_file_bytes, final_required_bytes)) {
-+        !kv_cache_tail_admit_making_room(kc, final_file_bytes, final_required_bytes)) {
-         saved_errno = ENOSPC;
+-            kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
+-                    "%s: kv cache skipped tokens=%d reason=near-tail because supplementary admission has no room",
+-                    kv_log_name(kc), store_tokens.len);
+-            ds4_session_payload_file_free(&staged);
+-            free(text); free(path); ds4_tokens_free(&store_tokens);
+-            return false;
+-        }
+-    } else {
+-        ds4_kvstore_evict(kc, live_tokens, est_file_bytes, &incoming);
++    /* One admission rule for every checkpoint, the frontier included: the store
++     * fills to --kv-disk-space-mb and the exit order then frees room. There is
++     * no supplementary budget and no separate pool ceiling (owner ruling
++     * 2026-11-28, design C10). The check that follows is what keeps the operator's
++     * cap true when an eviction cannot run at all. */
++    ds4_kvstore_evict(kc, live_tokens, est_required_bytes, &incoming);
++    /* The cap is only real if the store can account for what it already holds, so
++     * an inventory it cannot read is a refusal and not a write. This is the
++     * property the supplementary pool used to enforce by accident of its own
++     * admission check; it now belongs to every checkpoint. */
++    if (!kv_cache_refresh_checked(kc)) {
++        kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
++                "%s: kv cache skipped tokens=%d reason=%s because the store inventory"
++                " could not be read (%s)",
++                kv_log_name(kc), store_tokens.len, reason, strerror(errno));
++        ds4_session_payload_file_free(&staged);
++        free(text);
++        free(path);
++        ds4_tokens_free(&store_tokens);
++        return false;
++    }
++    uint64_t room_total = 0;
++    for (int i = 0; i < kc->len; i++) room_total += kc->entry[i].file_size;
++    if (kc->budget_bytes &&
++        (est_required_bytes > kc->budget_bytes ||
++         room_total + est_required_bytes > kc->budget_bytes)) {
++        kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
++                "%s: kv cache skipped tokens=%d reason=%s because the store could not make room"
++                " (held=%.2f MiB, needed=%.2f MiB, budget=%.2f MiB)",
++                kv_log_name(kc), store_tokens.len, reason,
++                (double)room_total / (1024.0 * 1024.0),
++                (double)est_required_bytes / (1024.0 * 1024.0),
++                (double)kc->budget_bytes / (1024.0 * 1024.0));
++        ds4_session_payload_file_free(&staged);
++        free(text);
++        free(path);
++        ds4_tokens_free(&store_tokens);
++        return false;
+     }
+ 
+     kv_buf tmpb = {0};
+@@ -1277,28 +1246,13 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
+         final_size_over_budget = true;
          ok = false;
      }
+-    /* Trailer hooks may have changed size since the estimate. Recheck
+-     * admission before publication, while all prior files remain intact. */
+-    if (ok && reason_code == DS4_KVSTORE_REASON_NEAR_TAIL &&
+-        !kv_cache_tail_admit(kc, final_file_bytes, final_required_bytes)) {
+-        saved_errno = ENOSPC;
+-        ok = false;
+-    }
++    /* Trailer hooks may have changed size since the estimate. The final-size
++     * check above is the only admission gate left, and it holds for every
++     * reason: the store is bounded by --kv-disk-space-mb and nothing else. */
+     if (ok && rename(tmp, path) != 0) {
+         saved_errno = errno;
+         ok = false;
+     }
+-    if (ok && reason_code == DS4_KVSTORE_REASON_NEAR_TAIL && !kv_cache_tail_prune(kc, path)) {
+-        saved_errno = errno ? errno : EIO;
+-        /* A failed bound operation cannot silently retain an unbounded tail.
+-         * Only this newly published supplementary path may be rolled back. */
+-        if (unlink(path) != 0 && errno != ENOENT) {
+-            kv_logf(kc, DS4_KVSTORE_LOG_WARNING,
+-                    "%s: kv cache near-tail rollback failed file=%s: %s",
+-                    kv_log_name(kc), path, strerror(errno));
+-        }
+-        ok = false;
+-    }
+     const double save_ms = (kv_now_sec() - save_t0) * 1000.0;
+     if (!ok) {
+         if (final_size_over_budget) {
 diff --git a/ds4_kvstore.h b/ds4_kvstore.h
-index 15d33a6..d2c0d85 100644
+index 15d33a6..6504347 100644
 --- a/ds4_kvstore.h
 +++ b/ds4_kvstore.h
-@@ -69,6 +69,11 @@ typedef struct {
+@@ -63,12 +63,24 @@ typedef struct {
+     int continued_interval_tokens;
+     int boundary_trim_tokens;
+     int boundary_align_tokens;
++    /* Exit order when the store is full. 0 (default) = the checkpoint read
++     * longest ago leaves first, with never-read files sorted by creation and
++     * the biggest file winning a tie. 1 = the checkpoint written longest ago
++     * leaves first, and reads are ignored entirely. The host sets this from
++     * --kv-cache-evict-order=read|write. Nothing else in the store consults a
++     * clock: eviction happens only because the bytes ran out. */
++    int evict_write_oldest;
+ } ds4_kvstore_options;
+ 
+ typedef struct {
      bool enabled;
      char *dir;
      uint64_t budget_bytes;
@@ -242,10 +428,119 @@ index 15d33a6..d2c0d85 100644
      ds4_kvstore_options opt;
      int continued_last_store_tokens;
 diff --git a/ds4_server.c b/ds4_server.c
-index ae4fdbd..21836f6 100644
+index ae4fdbd..783a91e 100644
 --- a/ds4_server.c
 +++ b/ds4_server.c
-@@ -16694,6 +16694,10 @@ int main(int argc, char **argv) {
+@@ -15491,27 +15491,18 @@ static int job_required_slot_locked(server *s, const job *j) {
+     return -1;
+ }
+ 
+-/* A resident checkpoint idle longer than this is most likely a finished
+- * conversation: it becomes the preferred eviction victim regardless of its
+- * size (see job_slot_score).  Without this, long-forgotten sessions are
+- * never evicted (evicting them looks expensive), so they pile up on a
+- * long-running server until only short *active* conversations remain as
+- * victims - and prefill thrashing returns. */
+-#define SLOT_STALE_AFTER_SEC ((time_t)60 * 60)
+-
+-/* Score layout for job_slot_score()'s no-reuse tiers (all negative; every
+- * score of a lower tier must stay strictly below every score of the tier
+- * above):
++/* Score layout for job_slot_score() (owner ruling 2026-11-28, design C10: no
++ * clock enters an eviction decision).  A request that reuses nothing has to
++ * land somewhere, and the cheapest resident checkpoint to displace is the one
++ * holding the least prefilled work, so the tiers are:
+  *   empty slot:            0
+- *   stale checkpoint:      [-1 - SLOT_IDLE_SCORE_CAP + SLOT_STALE_AFTER_SEC, -1]
+- *                          (more idle = better victim)
+- *   protected checkpoint:  SLOT_PROTECTED_SCORE_BASE - live
+- *                          (shorter = better victim) */
+-#define SLOT_IDLE_SCORE_CAP (1 << 20)   /* ~12 days; keeps the tiers apart */
+-#define SLOT_PROTECTED_SCORE_BASE (-2 - SLOT_IDLE_SCORE_CAP)
++ *   resident checkpoint:   SLOT_EVICT_SCORE_BASE - live   (shorter = better victim)
++ * A positive score is the reusable prefix length and always beats both. */
++#define SLOT_EVICT_SCORE_BASE (-1)
+ 
+ static int job_slot_score(server *s, server_slot *slot, const job *j,
+                           int required_slot, time_t now) {
++    (void)now;   /* idle time is printed where an eviction is logged; it decides nothing */
+     if (!s || !slot || !j || slot->busy || slot->assigned) return INT_MIN;
+     if (required_slot >= 0 && slot->id != required_slot) return INT_MIN;
+     if (required_slot == slot->id) return INT_MAX;
+@@ -15522,27 +15513,18 @@ static int job_slot_score(server *s, server_slot *slot, const job *j,
+      * prompt is already resident wins, and any reuse beats an empty slot.
+      *
+      * A request that can reuse nothing must evict a resident checkpoint, so
+-     * it goes to the cheapest victim.  "Cheapest" is staleness-aware: a
+-     * checkpoint idle past SLOT_STALE_AFTER_SEC is most likely a finished
+-     * conversation, so the more idle it is the better a victim it makes,
+-     * regardless of size; a fresher checkpoint belongs to an active
+-     * conversation, so the shortest one is evicted, losing the least
+-     * prefilled work.  Staleness only lowers a checkpoint's priority as a
+-     * *victim* - it never blocks reuse: if the owner of a stale checkpoint
+-     * continues its conversation, the reuse tier above still pins the slot. */
++     * it goes to the cheapest victim: the shortest live KV, which is the least
++     * prefilled work lost.  This is a capacity decision about the slot, not a
++     * judgement about the conversation -- an idle checkpoint stays the best
++     * possible landing spot for its own conversation, because the reuse tier
++     * above still pins the slot the moment that conversation continues. */
+     const int live = slot->session &&
+                      ds4_session_checkpoint_valid(slot->session)
+                      ? ds4_session_pos(slot->session) : 0;
+     const int reuse = slot_probe_reuse_locked(s, slot, &j->req).reuse_tokens;
+     if (reuse > 0) return reuse;
+     if (live == 0) return 0;
+-    const time_t idle = now > slot->last_used ? now - slot->last_used : 0;
+-    if (idle >= SLOT_STALE_AFTER_SEC) {
+-        const time_t capped = idle > SLOT_IDLE_SCORE_CAP
+-                              ? SLOT_IDLE_SCORE_CAP : idle;
+-        return -1 - SLOT_IDLE_SCORE_CAP + (int)capped;
+-    }
+-    return SLOT_PROTECTED_SCORE_BASE - live;
++    return SLOT_EVICT_SCORE_BASE - live;
+ }
+ 
+ static void dispatch_jobs_locked(server *s) {
+@@ -15598,11 +15580,9 @@ static void dispatch_jobs_locked(server *s) {
+         if (chosen_evict_live > 0) {
+             server_log(DS4_LOG_KVCACHE,
+                        "slot %d: request reuses nothing; evicting checkpoint "
+-                       "(%d tokens, idle %lld s, %s)",
++                       "(%d tokens, idle %lld s)",
+                        chosen_slot->id, chosen_evict_live,
+-                       (long long)chosen_evict_idle,
+-                       chosen_evict_idle >= SLOT_STALE_AFTER_SEC
+-                       ? "stale" : "protected");
++                       (long long)chosen_evict_idle);
+         }
+         pthread_cond_broadcast(&s->cv);
+     }
+@@ -16396,6 +16376,24 @@ static server_config parse_options(int argc, char **argv) {
+             c.kv_cache.boundary_align_tokens = parse_nonneg_int_arg(need_arg(&i, argc, argv, arg), arg);
+         } else if (!strcmp(arg, "--kv-cache-reject-different-quant")) {
+             c.kv_cache_reject_different_quant = true;
++        } else if (!strncmp(arg, "--kv-cache-evict-order=",
++                            strlen("--kv-cache-evict-order="))) {
++            /* Which checkpoint leaves when the store runs out of room. `read` is
++             * the standing rule: the checkpoint read back longest ago goes first,
++             * and a never-read one sorts by when it was written. `write` ignores
++             * reads entirely and evicts the checkpoint written longest ago. Both
++             * are capacity-triggered and nothing else -- the owner's ruling of
++             * 2026-11-28: "I do NOT want a time based rule. */
++            const char *v = arg + strlen("--kv-cache-evict-order=");
++            if (!strcmp(v, "read")) {
++                c.kv_cache.evict_write_oldest = 0;
++            } else if (!strcmp(v, "write")) {
++                c.kv_cache.evict_write_oldest = 1;
++            } else {
++                server_log(DS4_LOG_DEFAULT, "ds4-server: invalid value for %s: %s",
++                           "--kv-cache-evict-order", v);
++                exit(2);
++            }
+         } else if (!strcmp(arg, "--disable-exact-dsml-tool-replay")) {
+             c.disable_exact_dsml_tool_replay = true;
+         } else if (!strcmp(arg, "--tool-memory-max-ids")) {
+@@ -16694,6 +16692,10 @@ int main(int argc, char **argv) {
      if (cfg.kv_disk_dir) {
          kv_cache_open(&s.kv, cfg.kv_disk_dir, cfg.kv_disk_space_mb,
                        cfg.kv_cache_reject_different_quant, cfg.kv_cache);
@@ -256,7 +551,143 @@ index ae4fdbd..21836f6 100644
      }
      if (s.disable_exact_dsml_tool_replay) {
          server_log(DS4_LOG_DEFAULT,
-@@ -23997,7 +24001,12 @@ static void test_kv_cache_eviction_values_fresh_snapshots(void) {
+@@ -16937,9 +16939,9 @@ static void test_slot_probe_and_routing_scores(void) {
+     TEST_ASSERT(slot_probe_reuse_locked(&s, &slots[0], &sub.req).kind ==
+                 REUSE_NONE);
+     TEST_ASSERT(job_slot_score(&s, &slots[0], &sub, -1, now) ==
+-                SLOT_PROTECTED_SCORE_BASE - 160);
++                SLOT_EVICT_SCORE_BASE - 160);
+     TEST_ASSERT(job_slot_score(&s, &slots[1], &sub, -1, now) ==
+-                SLOT_PROTECTED_SCORE_BASE - 101);
++                SLOT_EVICT_SCORE_BASE - 101);
+     TEST_ASSERT(job_slot_score(&s, &slots[2], &sub, -1, now) == 0);
+ 
+     /* 2. Extension request: the prompt extends slot[1]'s checkpoint, so it
+@@ -16951,7 +16953,7 @@ static void test_slot_probe_and_routing_scores(void) {
+     TEST_ASSERT(pr.reuse_tokens == 101);
+     TEST_ASSERT(job_slot_score(&s, &slots[1], &ext, -1, now) == 101);
+     TEST_ASSERT(job_slot_score(&s, &slots[0], &ext, -1, now) ==
+-                SLOT_PROTECTED_SCORE_BASE - 160);
++                SLOT_EVICT_SCORE_BASE - 160);
+     TEST_ASSERT(job_slot_score(&s, &slots[2], &ext, -1, now) == 0);
+ 
+     /* 3. Text-bound request (#62 class): the token prefix diverges, but the
+@@ -16991,22 +16993,25 @@ static void test_slot_probe_and_routing_scores(void) {
+     ds4_tokens_free(&txt.req.prompt);
+ }
+ 
+-/* Staleness tiers: a resident checkpoint idle past SLOT_STALE_AFTER_SEC is
+- * most likely a finished conversation, so it becomes the preferred eviction
+- * victim regardless of its size - while staying fully reusable if its own
+- * conversation continues.  This is what keeps long-forgotten sessions from
+- * piling up on a long-running server and pushing active ones out. */
+-static void test_slot_routing_staleness_tiers(void) {
++/* No clock enters a routing eviction (owner ruling 2026-11-28, design C10): a
++ * request that reuses nothing displaces the resident checkpoint holding the least
++ * prefilled work, at any idle time, and an empty slot still beats every resident
++ * one.  Idle time is printed where an eviction is logged and decides nothing.  A
++ * checkpoint idle past the retired one-hour rule used to be the preferred victim
++ * regardless of its size; that tier is gone, and these assertions are what keeps
++ * it from coming back. */
++static void test_slot_routing_no_idle_tier(void) {
+     server s = {0};
+     server_slot slots[4] = {0};
+     s.slots = slots;
+     s.slot_count = 4;
+     const time_t now = 1000000;
+ 
+-    /* slot[0]: long checkpoint (160), idle 2h - stale.
+-     * slot[1]: short checkpoint (101), idle 1h - stale.
+-     * slot[2]: mid checkpoint (120), idle 1min - protected.
+-     * slot[3]: empty. */
++    /* slot[0]: long checkpoint (160), idle 2h.
++     * slot[1]: short checkpoint (101), idle 1h.
++     * slot[2]: mid checkpoint (120), idle 1min.
++     * slot[3]: empty.  Idle time is deliberately spread across the three
++     * resident slots, so any surviving clock term shows up as a wrong score. */
+     int long_tok[160], short_tok[101], mid_tok[120];
+     for (int i = 0; i < 160; i++) long_tok[i] = i + 1;
+     for (int i = 0; i < 101; i++) short_tok[i] = 1000 + i;
+@@ -17026,45 +17031,38 @@ static void test_slot_routing_staleness_tiers(void) {
+     /* 1. The empty slot beats every resident checkpoint. */
+     TEST_ASSERT(job_slot_score(&s, &slots[3], &sub, -1, now) == 0);
+ 
+-    /* 2. Between stale checkpoints the more idle one is the better victim,
+-     *    even though it is longer: plain -live scoring would evict slot[1]
+-     *    and keep slot[0] forever - the finished-session leak. */
++    /* 2. The victim is the shortest live checkpoint, at any idle time: slot[1]
++     *    (101 rows, idle 1h) outranks slot[0] (160 rows, idle 2h).  The retired
++     *    idle tier ranked the longer, more idle slot[0] first, which is a clock
++     *    deciding an eviction. */
+     TEST_ASSERT(job_slot_score(&s, &slots[0], &sub, -1, now) ==
+-                -1 - SLOT_IDLE_SCORE_CAP + 2 * 3600);
++                SLOT_EVICT_SCORE_BASE - 160);
+     TEST_ASSERT(job_slot_score(&s, &slots[1], &sub, -1, now) ==
+-                -1 - SLOT_IDLE_SCORE_CAP + 1 * 3600);
+-    TEST_ASSERT(job_slot_score(&s, &slots[0], &sub, -1, now) >
+-                job_slot_score(&s, &slots[1], &sub, -1, now));
+-
+-    /* 3. Any stale checkpoint is a better victim than any protected one,
+-     *    even a shorter protected one: an active conversation keeps its
+-     *    slot while a long-idle finished one is evicted first. */
++                SLOT_EVICT_SCORE_BASE - 101);
++    TEST_ASSERT(job_slot_score(&s, &slots[2], &sub, -1, now) ==
++                SLOT_EVICT_SCORE_BASE - 120);
+     TEST_ASSERT(job_slot_score(&s, &slots[1], &sub, -1, now) >
+                 job_slot_score(&s, &slots[2], &sub, -1, now));
+-    TEST_ASSERT(job_slot_score(&s, &slots[2], &sub, -1, now) ==
+-                SLOT_PROTECTED_SCORE_BASE - 120);
+-
+-    /* 4. Boundary: idle == SLOT_STALE_AFTER_SEC is stale, one second less
+-     *    is protected. */
+-    slots[2].last_used = now - SLOT_STALE_AFTER_SEC;
+-    TEST_ASSERT(job_slot_score(&s, &slots[2], &sub, -1, now) ==
+-                -1 - SLOT_IDLE_SCORE_CAP + (int)SLOT_STALE_AFTER_SEC);
+-    slots[2].last_used = now - SLOT_STALE_AFTER_SEC + 1;
+-    TEST_ASSERT(job_slot_score(&s, &slots[2], &sub, -1, now) ==
+-                SLOT_PROTECTED_SCORE_BASE - 120);
+-    slots[2].last_used = now - 60;
+-
+-    /* 5. The idle component is capped, so an ancient (or never-stamped,
+-     *    last_used == 0) checkpoint maxes out at the top of the stale tier
+-     *    instead of overflowing into another tier's range. */
++    TEST_ASSERT(job_slot_score(&s, &slots[2], &sub, -1, now) >
++                job_slot_score(&s, &slots[0], &sub, -1, now));
++
++    /* 3. Idle time changes no score.  One second, one hour, two hours and a
++     *    never-stamped slot all score the same, because the score reads the live
++     *    row count and nothing else. */
++    slots[2].last_used = now - 1;
++    const int one_second = job_slot_score(&s, &slots[2], &sub, -1, now);
++    slots[2].last_used = now - 3600;
++    TEST_ASSERT(job_slot_score(&s, &slots[2], &sub, -1, now) == one_second);
++    slots[2].last_used = now - 2 * 3600;
++    TEST_ASSERT(job_slot_score(&s, &slots[2], &sub, -1, now) == one_second);
+     slots[2].last_used = 0;
+     TEST_ASSERT(job_slot_score(&s, &slots[2], &sub, -1,
+-                               now + SLOT_IDLE_SCORE_CAP + 5000) == -1);
++                               now + (1 << 20) + 5000) == one_second);
+     slots[2].last_used = now - 60;
+ 
+-    /* 6. Staleness never blocks reuse: the owner of a stale checkpoint
+-     *    continues its conversation and the slot stays the most
+-     *    attractive - staleness only lowers its priority as a victim. */
++    /* 4. Idle never blocks reuse: the owner of a long-idle checkpoint continues
++     *    its conversation and the slot stays the most attractive - the only
++     *    thing idleness can do today is nothing. */
+     job cont = {0};
+     for (int i = 0; i < 160; i++) ds4_tokens_push(&cont.req.prompt,
+                                                   long_tok[i]);
+@@ -17815,7 +17813,7 @@ static void test_slot_probe_live_state_tiers(void) {
+                     REUSE_NONE);
+         slot.last_used = time(NULL);
+         TEST_ASSERT(job_slot_score(&s, &slot, &j, -1, time(NULL)) ==
+-                    SLOT_PROTECTED_SCORE_BASE - 10);
++                    SLOT_EVICT_SCORE_BASE - 10);
+         live_tool_state_free(&slot.responses_live);
+         visible_live_free(&slot.thinking_live);
+         ds4_session_free_test_checkpoint(slot.session);
+@@ -23997,7 +23995,12 @@ static void test_kv_cache_eviction_values_fresh_snapshots(void) {
      rmdir(dir);
  }
  
@@ -270,7 +701,7 @@ index ae4fdbd..21836f6 100644
      char tmpl[] = "/tmp/ds4-kv-anchor-reason-test.XXXXXX";
      char *dir = mkdtemp(tmpl);
      TEST_ASSERT(dir != NULL);
-@@ -24006,7 +24015,7 @@ static void test_kv_cache_eviction_prefers_anchor_reason(void) {
+@@ -24006,7 +24009,7 @@ static void test_kv_cache_eviction_prefers_anchor_reason(void) {
      const char *anchor_sha = "1111111111111111111111111111111111111111";
      const char *continued_sha = "2222222222222222222222222222222222222222";
      uint64_t now = (uint64_t)time(NULL);
@@ -279,7 +710,7 @@ index ae4fdbd..21836f6 100644
      test_kv_stub_file(dir, continued_sha, KV_REASON_CONTINUED, 2048, 0, now, 2048);
  
      char anchor_name[44], continued_name[44];
-@@ -24022,8 +24031,8 @@ static void test_kv_cache_eviction_prefers_anchor_reason(void) {
+@@ -24022,8 +24025,8 @@ static void test_kv_cache_eviction_prefers_anchor_reason(void) {
      kc.budget_bytes = (KV_CACHE_FIXED_HEADER + 4u + 2048u) + 16u;
      kv_cache_evict(&kc, NULL, 0, NULL);
  
@@ -290,7 +721,7 @@ index ae4fdbd..21836f6 100644
  
      kv_cache_close(&kc);
      unlink(anchor_path);
-@@ -24091,7 +24100,12 @@ static void test_kv_cache_eviction_ignores_oversize_incoming(void) {
+@@ -24091,7 +24094,12 @@ static void test_kv_cache_eviction_ignores_oversize_incoming(void) {
      rmdir(dir);
  }
  
@@ -304,7 +735,7 @@ index ae4fdbd..21836f6 100644
      char tmpl[] = "/tmp/ds4-kv-prefix-evict-test.XXXXXX";
      char *dir = mkdtemp(tmpl);
      TEST_ASSERT(dir != NULL);
-@@ -24130,8 +24144,8 @@ static void test_kv_cache_eviction_prefers_superseded_continued_prefix(void) {
+@@ -24130,8 +24138,8 @@ static void test_kv_cache_eviction_prefers_superseded_continued_prefix(void) {
      };
      kv_cache_evict(&kc, NULL, incoming_bytes, &incoming);
  
@@ -315,7 +746,7 @@ index ae4fdbd..21836f6 100644
  
      kv_cache_close(&kc);
      unlink(continued_path);
-@@ -24141,7 +24155,11 @@ static void test_kv_cache_eviction_prefers_superseded_continued_prefix(void) {
+@@ -24141,7 +24149,11 @@ static void test_kv_cache_eviction_prefers_superseded_continued_prefix(void) {
      rmdir(dir);
  }
  
@@ -328,7 +759,7 @@ index ae4fdbd..21836f6 100644
      char tmpl[] = "/tmp/ds4-kv-prefix-ctx-test.XXXXXX";
      char *dir = mkdtemp(tmpl);
      TEST_ASSERT(dir != NULL);
-@@ -24191,25 +24209,38 @@ static void test_kv_cache_eviction_keeps_smaller_context_prefix(void) {
+@@ -24191,25 +24203,38 @@ static void test_kv_cache_eviction_keeps_smaller_context_prefix(void) {
      rmdir(dir);
  }
  
@@ -379,7 +810,16 @@ index ae4fdbd..21836f6 100644
      char tmpl[] = "/tmp/ds4-kv-stale-hit-evict-test.XXXXXX";
      char *dir = mkdtemp(tmpl);
      TEST_ASSERT(dir != NULL);
-@@ -25209,13 +25240,13 @@ static void ds4_server_unit_tests_run(void) {
+@@ -25054,7 +25079,7 @@ static void ds4_server_unit_tests_run(void) {
+     test_slot_probe_and_routing_scores();
+     test_slot_probe_live_state_tiers();
+     test_slot_probe_vision_tiers();
+-    test_slot_routing_staleness_tiers();
++    test_slot_routing_no_idle_tier();
+     test_dispatch_routes_alien_request_to_empty_slot();
+     test_request_defaults_use_min_p_filtering();
+     test_chat_ignore_eos_contract();
+@@ -25209,13 +25234,13 @@ static void ds4_server_unit_tests_run(void) {
      test_kv_cache_lookup_rejects_wrong_model();
      test_kv_cache_lookup_rejects_stale_payload_abi();
      test_kv_cache_eviction_values_fresh_snapshots();
@@ -399,19 +839,33 @@ index ae4fdbd..21836f6 100644
  }
  
 diff --git a/tests/test_kvstore_near_tail.c b/tests/test_kvstore_near_tail.c
-index 6515ebe..00bf8ec 100644
+index 6515ebe..baf999a 100644
 --- a/tests/test_kvstore_near_tail.c
 +++ b/tests/test_kvstore_near_tail.c
-@@ -228,7 +228,7 @@ static void limits(ds4_kvstore *k){
-     for(int i=0;i<k->len;i++)if(k->entry[i].reason==DS4_KVSTORE_REASON_NEAR_TAIL){
-         c++;
-         n+=k->entry[i].file_size;
+@@ -221,14 +221,16 @@ static char *key_path(ds4_kvstore *k,const char *text){
+     ds4_kvstore_sha1_bytes_hex(text,strlen(text),sha);
+     return ds4_kvstore_path_for_sha(k,sha);
+ }
++/* C10 (owner ruling 2026-11-28): the operator's --kv-disk-space-mb is the only
++ * ceiling. The supplementary pool that used to bound near-tail files by their own
++ * byte share and their own file count is gone, so what is left to assert is the
++ * one rule that replaced them: the store's own bytes never pass its budget, and a
++ * checkpoint is refused rather than pushing the store past the cap. */
+ static void limits(ds4_kvstore *k){
+     kv_cache_refresh(k);
+-    uint64_t n=0;
+-    int c=0;
+-    for(int i=0;i<k->len;i++)if(k->entry[i].reason==DS4_KVSTORE_REASON_NEAR_TAIL){
+-        c++;
+-        n+=k->entry[i].file_size;
 -    }assert(c<=2&&n<=kv_cache_tail_budget(k));
-+    }assert(c<=2*kv_cache_session_count(k)&&n<=kv_cache_tail_budget(k));
++    uint64_t total=0;
++    for(int i=0;i<k->len;i++)total+=k->entry[i].file_size;
++    assert(total<=k->budget_bytes);
  }
  static unsigned char *file_bytes(const char *path,size_t *n){
      struct stat st;
-@@ -241,6 +241,20 @@ static unsigned char *file_bytes(const char *path,size_t *n){
+@@ -241,6 +243,72 @@ static unsigned char *file_bytes(const char *path,size_t *n){
      fclose(f);
      return p;
  }
@@ -429,10 +883,136 @@ index 6515ebe..00bf8ec 100644
 +    assert(!fclose(f));
 +}
 +
++/* C10's exit order, tested both ways on real files. The store evicts only because
++ * it ran out of room, and --kv-cache-evict-order picks who leaves: `read` (the
++ * default) takes the checkpoint read back longest ago, `write` takes the one
++ * written longest ago and ignores reads entirely. The three fixtures are built so
++ * the two orders disagree -- the oldest file by creation is the newest by read --
++ * which is the 2026-11-25 field case in miniature: the cheapest and most-read file
++ * in a 240 GiB store ranked 1st of 40 by creation and 39th by last read. */
++static void evict_order_case(int write_oldest,ds4_engine *e){
++    /* Own session: the main flow frees its token vector before this runs, and the
++     * mock stager writes payloads into fixture_dir, which the caller recreates. */
++    ds4_session s={0};
++    for(int i=0;i<512;i++)ds4_tokens_push(&s.tokens,i%26);
++    uint32_t state[4]={0x80000000,0x3f800001,0x7f7fffff,0x00000001};
++    memcpy(s.state,state,sizeof(state));
++    char dir[256];
++    strcpy(dir,"/tmp/ds4-kvstore-order-XXXXXX");
++    assert(mkdtemp(dir));
++    ds4_kvstore k={0};
++    ds4_kvstore_options o=ds4_kvstore_default_options();
++    o.evict_write_oldest=write_oldest;
++    assert(ds4_kvstore_open(&k,dir,1024,false,o,"kvstore-order",NULL,NULL));
++    assert(store(&k,e,&s,"order-a","cold"));
++    assert(store(&k,e,&s,"order-b","cold"));
++    assert(store(&k,e,&s,"order-c","cold"));
++    char *oa=key_path(&k,"order-a"),*ob=key_path(&k,"order-b"),*oc=key_path(&k,"order-c");
++    stamp_ages(oa,1000,3000);   /* written longest ago, read back most recently */
++    stamp_ages(ob,3000,1000);   /* written most recently, read back longest ago */
++    stamp_ages(oc,2000,2000);   /* the middle on both clocks */
++    kv_cache_refresh(&k);
++    uint64_t total=0;
++    for(int i=0;i<k.len;i++)total+=k.entry[i].file_size;
++    assert(k.len==3);
++    k.budget_bytes=total-1;                     /* one byte over: exactly one leaves */
++    ds4_kvstore_evict(&k,NULL,0,NULL);
++    if(write_oldest){
++        assert(access(oa,F_OK)&&!access(ob,F_OK)&&!access(oc,F_OK));
++    }else{
++        assert(!access(oa,F_OK)&&access(ob,F_OK)&&!access(oc,F_OK));
++    }
++    /* The victim is gone from the index as well as from the disk, and what is left
++     * is inside the cap the operator set. */
++    kv_cache_refresh(&k);
++    uint64_t held=0;
++    for(int i=0;i<k.len;i++)held+=k.entry[i].file_size;
++    assert(k.len==2&&held<=k.budget_bytes);
++    for(int i=0;i<k.len;i++)assert(!unlink(k.entry[i].path));
++    ds4_kvstore_close(&k);
++    assert(!rmdir(dir));
++    ds4_tokens_free(&s.tokens);
++    free(oa);free(ob);free(oc);
++}
++
  int main(void){
      strcpy(fixture_dir,"/tmp/ds4-kvstore-tail-XXXXXX");
      assert(mkdtemp(fixture_dir));
-@@ -381,13 +395,23 @@ int main(void){
+@@ -300,20 +368,42 @@ int main(void){
+     assert(!access(ordinary,F_OK));
+     assert(!unlink(badpath));
+     limits(&k);
+-    /* Fail the precise first prune victim: new path rolls back, old tails stay. */
++    /* An eviction that cannot run destroys nothing. Under the cap a write needs no
++     * eviction at all, so a blocked unlink is invisible to it and the checkpoint
++     * lands. At the cap, where room has to be made first, the same blocked unlink
++     * becomes a refusal and every file stays exactly where it was -- the store
++     * never buys a write by leaving a checkpoint half-deleted. This is the shape
++     * the supplementary pool used to enforce with its own rollback; with one
++     * admission rule (C10) it is now the store's behaviour for every reason. */
+     kv_cache_refresh(&k);
++    uint64_t held=0;
++    for(int i=0;i<k.len;i++)held+=k.entry[i].file_size;
+     const ds4_kvstore_entry *victim=NULL;
+-    for(int i=0;i<k.len;i++)if(k.entry[i].reason==DS4_KVSTORE_REASON_NEAR_TAIL&&(!victim||k.entry[i].last_used<victim->last_used||(k.entry[i].last_used==victim->last_used&&strcmp(k.entry[i].sha,victim->sha)<0)))victim=&k.entry[i];
++    for(int i=0;i<k.len;i++){
++        double r=kv_evict_rank(&k,&k.entry[i]);
++        if(!victim||r<kv_evict_rank(&k,victim))victim=&k.entry[i];
++    }
+     assert(victim);
+     char *vpath=strdup(victim->path);
+     fail_unlink_path=vpath;
+-    assert(!store(&k,&e,&s,"prune-failure","near-tail"));
++    k.budget_bytes=held+1024ull*1024ull;        /* room to spare: no eviction needed */
++    assert(store(&k,&e,&s,"evict-not-needed","near-tail"));
++    assert(!access(a,F_OK)&&!access(b,F_OK));
++    char *landed=key_path(&k,"evict-not-needed");
++    assert(!access(landed,F_OK));
++    free(landed);
++    kv_cache_refresh(&k);
++    held=0;
++    for(int i=0;i<k.len;i++)held+=k.entry[i].file_size;
++    k.budget_bytes=held;                        /* not one byte free */
++    assert(!store(&k,&e,&s,"evict-blocked","near-tail"));
+     fail_unlink_path=NULL;
+     free(vpath);
+-    assert(!access(a,F_OK)&&!access(b,F_OK)&&!access(ordinary,F_OK));
+-    char *failed=key_path(&k,"prune-failure");
+-    assert(access(failed,F_OK));
+-    free(failed);
++    assert(!access(a,F_OK)&&!access(b,F_OK));
++    char *blocked=key_path(&k,"evict-blocked");
++    assert(access(blocked,F_OK));               /* refused: never published */
++    free(blocked);
++    k.budget_bytes=1024ull*1024ull;
+     limits(&k);
+     /* Compatible ordinary read-only duplicate is neither demoted nor rewritten. */
+     assert(!chmod(ordinary,0400));
+@@ -334,14 +424,22 @@ int main(void){
+     free(model_before);
+     free(model_after);
+     e.model_id=0;
+-    /* Growing trailer can pass estimation but must fail final published cap. */
++    /* Growing trailer can pass estimation but must fail the final published cap.
++     * The estimate says one byte and the write produces 200 KiB, so the budget is
++     * set between the two: the refusal is about the growth, not about a pool share
++     * that no longer exists. A refusal publishes nothing and destroys nothing. */
+     ds4_kvstore_trailer_hooks growing={.serialized_size=growing_trailer_size,
+                                       .write=growing_trailer_write};
+     char trailer_err[160];
+     stages=stage_calls;
++    kv_cache_refresh(&k);
++    uint64_t held_before_grow=0;
++    for(int i=0;i<k.len;i++)held_before_grow+=k.entry[i].file_size;
++    k.budget_bytes=held_before_grow+100ull*1024ull;   /* the estimate fits, 200 KiB does not */
+     assert(!ds4_kvstore_store_live_prefix_text(&k,&e,&s,&s.tokens,s.tokens.len,
+         "near-tail","growing-trailer",DS4_KVSTORE_EXT_RESPONSES_VISIBLE,
+         "responses-prompt",&growing,trailer_err,sizeof(trailer_err)));
++    k.budget_bytes=1024*1024;
+     char *grown_path=key_path(&k,"growing-trailer");
+     assert(stage_calls==stages+1&&access(grown_path,F_OK)&&!access(ordinary,F_OK));
+     free(grown_path);
+@@ -381,21 +479,33 @@ int main(void){
      ds4_kvstore_load_result_free(&result);
      ds4_tokens_free(&effective);
      assert(ds4_kvstore_find_text_prefix(&k,"prefix-D",0,4,262144)<0);
@@ -458,13 +1038,50 @@ index 6515ebe..00bf8ec 100644
      k.budget_bytes=1024;
      stages=stage_calls;
      assert(!store(&k,&e,&s,"too-large","near-tail"));
-@@ -451,6 +475,31 @@ int main(void){
+     assert(!access(ordinary,F_OK));
+     assert(stage_calls==stages);
+     k.budget_bytes=1024*1024;
+-    /* Reject known oversized/invalid supplementary payloads before readback.
+-    * Test metadata sizes only; never allocate the represented payload. */
++    /* Reject known oversized/invalid payloads before readback, on the session's own
++     * byte estimate. Test metadata sizes only; never allocate what they represent.
++     * A full store is no longer a refusal (C10 runs the exit order instead), so what
++     * is refused here is refused on size alone. */
+     override_payload_size=true;
+     uint64_t sizes[]={
+         0, UINT64_MAX, 1024*1024
+@@ -407,11 +517,19 @@ int main(void){
+         assert(stage_calls==stages&&!access(ordinary,F_OK));
+     }
+     override_payload_size=false;
+-    /* Large-size metadata boundary, no payload allocation or inference. */
++    /* Large-size metadata boundary, no payload allocation or inference. With the
++     * pool gone this is the one admission arithmetic left: a checkpoint whose own
++     * estimated file, with its safety slack, does not fit the operator's budget is
++     * refused, and one that fits is admitted. The budget here is 250 GiB, so the
++     * boundary is the whole budget -- not the retired 16 GiB pool share. */
+     k.budget_bytes=256000ull*1024*1024;
+-    uint64_t cap16=16ull*1024*1024*1024;
+-    assert(kv_cache_tail_admit(&k,cap16,cap16+cap16/100+1));
+-    assert(!kv_cache_tail_admit(&k,cap16+1,cap16+cap16/100+2));
++    const uint64_t gib=1024ull*1024ull*1024ull;
++    uint64_t fits_file=0,fits_required=0;
++    assert(ds4_kvstore_file_size_fits(&k,64ull,200ull*gib,64ull,&fits_file,&fits_required));
++    assert(fits_required<=k.budget_bytes);
++    assert(!ds4_kvstore_file_size_fits(&k,64ull,250ull*gib,64ull,&fits_file,&fits_required));
++    /* An addition that would overflow is refused, never wrapped into the budget. */
++    assert(!ds4_kvstore_file_size_fits(&k,UINT64_MAX,gib,UINT64_MAX,&fits_file,&fits_required));
+     k.budget_bytes=1024*1024;
+     /* Same-key ordinary periodic store promotes policy without changing payload. */
+     char *c=key_path(&k,"prefix-C");
+@@ -451,6 +569,31 @@ int main(void){
          assert(ds4_kvstore_read_header(f,&ent,&size)&&ent.reason==reason);
          fclose(f);
      }
 +    /* Field shape of 2026-11-25, in miniature: the store is exactly full, where
-+     * the old rule refused the frontier outright. It now takes the file nothing
-+     * has read, oldest read first, and the frontier lands. */
++     * the old rule refused the frontier outright. Under C10 there is no separate
++     * frontier budget to be refused, so the store takes the file nothing has read,
++     * read-longest-ago first, and the frontier lands. */
 +    for(int i=0;i<400;i++){
 +        kv_cache_refresh(&k);
 +        uint64_t filled=0;
@@ -480,7 +1097,6 @@ index 6515ebe..00bf8ec 100644
 +    assert(k.len>0&&used/8u>=4ull*(used/(uint64_t)k.len));
 +    stamp_ages(ordinary,time(NULL)-86400,time(NULL)-86400);
 +    k.budget_bytes=used;                        /* not one byte free */
-+    assert(!kv_cache_tail_admit(&k,1024,1024)); /* the plain rule, unchanged: refused */
 +    assert(store(&k,&e,&s,"full-store","near-tail"));
 +    assert(access(ordinary,F_OK)!=0);           /* the never-read anchor left instead */
 +    char *fresh_tail=key_path(&k,"full-store");
@@ -490,24 +1106,18 @@ index 6515ebe..00bf8ec 100644
      free(a);
      free(b);
      free(ordinary);
-@@ -460,6 +509,20 @@ int main(void){
+@@ -460,6 +603,13 @@ int main(void){
      for(int i=0;i<k.len;i++)assert(!unlink(k.entry[i].path));
      ds4_kvstore_close(&k);
      assert(!rmdir(fixture_dir));
-+    /* Policy, no filesystem: the supplementary pool scales with resident
-+     * sessions, and a box that never sets the field keeps the single-session
-+     * figures exactly. At 240 GiB the eighth-of-budget share binds from three
-+     * sessions up, which is the point: the share, not the per-session cap,
-+     * is what an operator buys with --kv-disk-space-mb. */
-+    const uint64_t gib=1024ull*1024ull*1024ull;
-+    ds4_kvstore s1={0},s2={0},s3={0},s8={0};
-+    s1.budget_bytes=s2.budget_bytes=s3.budget_bytes=s8.budget_bytes=240ull*gib;
-+    s2.resident_sessions=2;s3.resident_sessions=3;s8.resident_sessions=8;
-+    assert(kv_cache_session_count(&s1)==1);
-+    assert(kv_cache_tail_budget(&s1)==16ull*gib);   /* min(240/8,16*1) */
-+    assert(kv_cache_tail_budget(&s2)==30ull*gib);   /* min(240/8,16*2) */
-+    assert(kv_cache_tail_budget(&s3)==30ull*gib);   /* share binds */
-+    assert(kv_cache_tail_budget(&s8)==30ull*gib);
-     puts("KV supplementary checkpoint fixture PASS (mock payload; no model oracle)");
+-    puts("KV supplementary checkpoint fixture PASS (mock payload; no model oracle)");
++    /* C10: the operator's --kv-disk-space-mb is the only ceiling, and the exit
++     * order is the store's own, chosen by --kv-cache-evict-order. Both orders run
++     * against real files in their own directory, and the two must disagree. */
++    assert(!mkdir(fixture_dir,0700));   /* the mock stager writes payloads here */
++    evict_order_case(0,&e);
++    evict_order_case(1,&e);
++    assert(!rmdir(fixture_dir));
++    puts("KV checkpoint store fixture PASS (mock payload; no model oracle)");
      return 0;
  }

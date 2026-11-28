@@ -45,20 +45,21 @@ index d765600..e88722a 100644
                                    const char *path,
                                    ds4_vision_embedding *out,
 diff --git a/ds4_help.c b/ds4_help.c
-index aeecd2b..8b4ca87 100644
+index d43717f..0b79f6d 100644
 --- a/ds4_help.c
 +++ b/ds4_help.c
-@@ -377,7 +377,7 @@ static void print_kv_cache(FILE *fp, const help_colors *c) {
+@@ -377,8 +377,8 @@ static void print_kv_cache(FILE *fp, const help_colors *c) {
      opt(fp, c, "--kv-cache-continued-interval-tokens N", "Save aligned continued frontiers. 0 disables. Default: 10000");
      opt(fp, c, "--kv-cache-boundary-trim-tokens N", "Trim tail tokens for cold boundary saves. Default: 32");
      opt(fp, c, "--kv-cache-boundary-align-tokens N", "Align cold boundary saves to this multiple. Default: 2048");
--    opt(fp, c, "--kv-cache-reject-different-quant", "Reject checkpoints written with different routed-expert quantization.");
 +    opt(fp, c, "--kv-cache-reject-different-quant[=on|off]", "Startup sweep over the checkpoint store: delete any file whose format version, payload ABI, or provenance frame (rope frame, model, routed-expert quantization, context, model-file shape) is not this server's. On by default; =off reports what it would delete and unlinks nothing. The bare form is kept for compatibility and means on.");
+     opt(fp, c, "--kv-cache-evict-order=read|write", "Which checkpoint leaves when the store reaches --kv-disk-space-mb. read: the one read back longest ago (default). write: the one written longest ago, ignoring reads. Eviction is triggered only by the store running out of room; no clock decides it.");
+-    opt(fp, c, "--kv-cache-reject-different-quant", "Reject checkpoints written with different routed-expert quantization.");
      opt(fp, c, "--disable-exact-dsml-tool-replay", "Disable exact sampled DSML tool replay map.");
      opt(fp, c, "--tool-memory-max-ids N", "Exact tool-call IDs kept in RAM. Default: 100000");
      fputc('\n', fp);
 diff --git a/ds4_kvstore.c b/ds4_kvstore.c
-index 0de7255..df80ee0 100644
+index 4d281c8..5a61b7a 100644
 --- a/ds4_kvstore.c
 +++ b/ds4_kvstore.c
 @@ -25,7 +25,7 @@
@@ -70,7 +71,7 @@ index 0de7255..df80ee0 100644
  /* Header byte 20 carries the graph-payload ABI.  It is separate from the outer
   * file version because the KVC envelope can remain stable while the serialized
   * ds4_session internals become unsafe to restore across runtime changes. */
-@@ -318,6 +318,19 @@ void ds4_kvstore_sha1_bytes_hex(const void *ptr, size_t len, char out[41]) {
+@@ -325,6 +325,19 @@ void ds4_kvstore_sha1_bytes_hex(const void *ptr, size_t len, char out[41]) {
      hex20(digest, out);
  }
  
@@ -90,7 +91,7 @@ index 0de7255..df80ee0 100644
  bool ds4_kvstore_sha_hex_name(const char *name, char sha[41]) {
      if (strlen(name) != 43 || strcmp(name + 40, ".kv")) return false;
      for (int i = 0; i < 40; i++) {
-@@ -405,6 +418,15 @@ void ds4_kvstore_fill_header(uint8_t h[DS4_KVSTORE_FIXED_HEADER],
+@@ -412,6 +425,15 @@ void ds4_kvstore_fill_header(uint8_t h[DS4_KVSTORE_FIXED_HEADER],
      kv_le_put64(h + 40, payload_bytes);
  }
  
@@ -106,7 +107,7 @@ index 0de7255..df80ee0 100644
  /* routed-expert quantizations whose checkpoints the store keys on */
  bool ds4_kvstore_quant_bits_supported(int quant_bits) {
      return quant_bits == 2 || quant_bits == 4 || quant_bits == 5 ||
-@@ -421,6 +443,7 @@ bool ds4_kvstore_read_header(FILE *fp, ds4_kvstore_entry *e,
+@@ -428,6 +450,7 @@ bool ds4_kvstore_read_header(FILE *fp, ds4_kvstore_entry *e,
      e->quant_bits = h[4];
      e->reason = h[5] <= DS4_KVSTORE_REASON_NEAR_TAIL ? h[5] :
                  DS4_KVSTORE_REASON_UNKNOWN;
@@ -114,7 +115,7 @@ index 0de7255..df80ee0 100644
      e->ext_flags = h[6];
      e->model_id = h[7];
      e->tokens = ds4_kvstore_le_get32(h + 8);
-@@ -491,6 +514,7 @@ bool ds4_kvstore_touch_file(const char *path, uint32_t hits) {
+@@ -498,6 +521,7 @@ bool ds4_kvstore_touch_file(const char *path, uint32_t hits) {
          ds4_kvstore_fill_header(h, e.model_id, e.quant_bits, e.reason, e.ext_flags,
                                  e.tokens, hits, e.ctx_size,
                                  e.created_at, now, e.payload_bytes);
@@ -122,7 +123,7 @@ index 0de7255..df80ee0 100644
          ok = fseek(fp, 0, SEEK_SET) == 0 &&
               fwrite(h, 1, sizeof(h), fp) == sizeof(h);
      }
-@@ -581,8 +605,77 @@ void ds4_kvstore_evict(ds4_kvstore *kc, const ds4_tokens *live,
+@@ -595,8 +619,77 @@ void ds4_kvstore_evict(ds4_kvstore *kc, const ds4_tokens *live,
      }
  }
  
@@ -201,7 +202,7 @@ index 0de7255..df80ee0 100644
                        const char *log_name,
                        void (*log)(void *ud, ds4_kvstore_log_type type, const char *msg),
                        void *log_ud) {
-@@ -601,15 +694,23 @@ bool ds4_kvstore_open(ds4_kvstore *kc, const char *dir, uint64_t budget_mb,
+@@ -615,15 +708,23 @@ bool ds4_kvstore_open(ds4_kvstore *kc, const char *dir, uint64_t budget_mb,
      kc->dir = kv_xstrdup(dir);
      if (budget_mb == 0) budget_mb = DS4_KVSTORE_DEFAULT_MB;
      kc->budget_bytes = budget_mb * 1024ull * 1024ull;
@@ -217,8 +218,8 @@ index 0de7255..df80ee0 100644
 +    kv_cache_sweep_version(kc, &sweep_freed);
      ds4_kvstore_evict(kc, NULL, 0, NULL);
      kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
--            "%s: KV disk cache %s (budget=%llu MiB, cross-quant=%s, min=%d, cold_max=%d, continued=%d, trim=%d, align=%d, hit_half_life=%llus)",
-+            "%s: KV disk cache %s (budget=%llu MiB, frame=%06x, sweep=%s, min=%d, cold_max=%d, continued=%d, trim=%d, align=%d, hit_half_life=%llus)",
+-            "%s: KV disk cache %s (budget=%llu MiB, cross-quant=%s, min=%d, cold_max=%d, continued=%d, trim=%d, align=%d, evict=%s)",
++            "%s: KV disk cache %s (budget=%llu MiB, frame=%06x, sweep=%s, min=%d, cold_max=%d, continued=%d, trim=%d, align=%d, evict=%s)",
              kv_log_name(kc),
              kc->dir,
              (unsigned long long)(kc->budget_bytes / (1024ull * 1024ull)),
@@ -228,7 +229,7 @@ index 0de7255..df80ee0 100644
              kc->opt.min_tokens,
              kc->opt.cold_max_tokens,
              kc->opt.continued_interval_tokens,
-@@ -911,12 +1012,14 @@ static bool kv_cache_existing_compatible(ds4_kvstore *kc, const char *path,
+@@ -925,12 +1026,14 @@ static bool kv_cache_existing_compatible(ds4_kvstore *kc, const char *path,
                                           const char sha[41],
                                           const char *text, size_t text_len,
                                           int model_id, int quant_bits, int ctx_size) {
@@ -245,7 +246,7 @@ index 0de7255..df80ee0 100644
                        e.ctx_size <= (uint32_t)ctx_size &&
                        kv_cache_file_text_matches(path, sha, text, text_len);
      ds4_kvstore_entry_free(&e);
-@@ -978,6 +1081,7 @@ static void kv_cache_rewrite_trailer(ds4_kvstore *kc, const char *path,
+@@ -992,6 +1095,7 @@ static void kv_cache_rewrite_trailer(ds4_kvstore *kc, const char *path,
                                                hooks->extra_ext_flags),
                                      hdr.tokens, hdr.hits, hdr.ctx_size,
                                      hdr.created_at, now, hdr.payload_bytes);
@@ -253,7 +254,7 @@ index 0de7255..df80ee0 100644
              ok = fseeko(fp, 0, SEEK_SET) == 0 &&
                   fwrite(h, 1, sizeof(h), fp) == sizeof(h) &&
                   fflush(fp) == 0;
-@@ -1198,7 +1302,6 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
+@@ -1132,7 +1236,6 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
              ds4_kvstore_entry entry = {0};
              bool compatible = ds4_kvstore_read_entry_file(path, sha, &entry) &&
                  entry.model_id == (uint8_t)model_id &&
@@ -261,15 +262,15 @@ index 0de7255..df80ee0 100644
                  entry.ctx_size <= (uint32_t)ds4_session_ctx(session) &&
                  kv_cache_file_text_matches(path, sha, text, text_len);
              ds4_kvstore_entry_free(&entry);
-@@ -1282,7 +1385,6 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
+@@ -1225,7 +1328,6 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
          .model_id = (uint8_t)model_id,
          .quant_bits = (uint8_t)quant_bits,
          .ctx_size = (uint32_t)ds4_session_ctx(session),
 -        .reject_different_quant = kc->reject_different_quant,
      };
-     if (reason_code == DS4_KVSTORE_REASON_NEAR_TAIL) {
-         if (!kv_cache_tail_admit_making_room(kc, est_file_bytes, est_required_bytes)) {
-@@ -1325,6 +1427,7 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
+     /* One admission rule for every checkpoint, the frontier included: the store
+      * fills to --kv-disk-space-mb and the exit order then frees room. There is
+@@ -1295,6 +1397,7 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
                              (uint32_t)store_tokens.len, 0,
                              (uint32_t)ds4_session_ctx(session),
                              now, now, payload_bytes);
@@ -277,7 +278,7 @@ index 0de7255..df80ee0 100644
      uint8_t tb[4];
      ds4_kvstore_le_put32(tb, (uint32_t)text_len);
      uint64_t trailer_bytes = 0;
-@@ -1469,6 +1572,7 @@ static int kv_text_candidate_cmp(const void *a, const void *b) {
+@@ -1424,6 +1527,7 @@ static int kv_text_candidate_cmp(const void *a, const void *b) {
   * prompt is read once however many checkpoints the directory holds. */
  int ds4_kvstore_find_text_prefix(ds4_kvstore *kc, const char *prompt_text,
                                   int model_id, int quant_bits, int ctx_size) {
@@ -285,7 +286,7 @@ index 0de7255..df80ee0 100644
      if (!prompt_text) return -1;
      const size_t prompt_bytes = strlen(prompt_text);
      kv_cache_refresh(kc);
-@@ -1480,7 +1584,6 @@ int ds4_kvstore_find_text_prefix(ds4_kvstore *kc, const char *prompt_text,
+@@ -1435,7 +1539,6 @@ int ds4_kvstore_find_text_prefix(ds4_kvstore *kc, const char *prompt_text,
          if ((int)e->tokens < kc->opt.min_tokens) continue;
          if (e->model_id != (uint8_t)model_id) continue;
          if ((uint32_t)ctx_size < e->ctx_size) continue;
@@ -294,7 +295,7 @@ index 0de7255..df80ee0 100644
      }
      qsort(cand, (size_t)n, sizeof(cand[0]), kv_text_candidate_cmp);
 diff --git a/ds4_kvstore.h b/ds4_kvstore.h
-index 54a469c..fc55d83 100644
+index db0a320..556e4a9 100644
 --- a/ds4_kvstore.h
 +++ b/ds4_kvstore.h
 @@ -54,6 +54,10 @@ typedef struct {
@@ -308,7 +309,7 @@ index 54a469c..fc55d83 100644
      uint8_t ext_flags;
      uint64_t created_at;
      uint64_t last_used;
-@@ -68,18 +72,31 @@ typedef struct {
+@@ -68,6 +72,12 @@ typedef struct {
      int continued_interval_tokens;
      int boundary_trim_tokens;
      int boundary_align_tokens;
@@ -318,9 +319,10 @@ index 54a469c..fc55d83 100644
 +     * every checkpoint this process writes.  0 is what a store holds before the
 +     * frame existed, and what a test that never sets it writes. */
 +    uint32_t frame_id;
- } ds4_kvstore_options;
- 
- typedef struct {
+     /* Exit order when the store is full. 0 (default) = the checkpoint read
+      * longest ago leaves first, with never-read files sorted by creation and
+      * the biggest file winning a tie. 1 = the checkpoint written longest ago
+@@ -81,12 +91,19 @@ typedef struct {
      bool enabled;
      char *dir;
      uint64_t budget_bytes;
@@ -341,7 +343,7 @@ index 54a469c..fc55d83 100644
      ds4_kvstore_options opt;
      int continued_last_store_tokens;
      ds4_kvstore_entry *entry;
-@@ -96,7 +113,6 @@ typedef struct {
+@@ -103,7 +120,6 @@ typedef struct {
      uint8_t model_id;
      uint8_t quant_bits;
      uint32_t ctx_size;
@@ -349,7 +351,7 @@ index 54a469c..fc55d83 100644
  } ds4_kvstore_eviction_context;
  
  /* One image of the incoming request, described the way the loader needs it.
-@@ -165,7 +181,7 @@ uint8_t ds4_kvstore_reason_code(const char *reason);
+@@ -172,7 +188,7 @@ uint8_t ds4_kvstore_reason_code(const char *reason);
  const char *ds4_kvstore_key_kind(uint8_t ext_flags);
  
  bool ds4_kvstore_open(ds4_kvstore *kc, const char *dir, uint64_t budget_mb,
@@ -358,7 +360,7 @@ index 54a469c..fc55d83 100644
                        const char *log_name,
                        void (*log)(void *ud, ds4_kvstore_log_type type, const char *msg),
                        void *log_ud);
-@@ -281,6 +297,11 @@ void ds4_kvstore_fill_header(uint8_t h[DS4_KVSTORE_FIXED_HEADER],
+@@ -288,6 +304,11 @@ void ds4_kvstore_fill_header(uint8_t h[DS4_KVSTORE_FIXED_HEADER],
  bool ds4_kvstore_touch_file(const char *path, uint32_t hits);
  bool ds4_kvstore_sha_hex_name(const char *name, char sha[41]);
  void ds4_kvstore_sha1_bytes_hex(const void *ptr, size_t len, char out[41]);
@@ -371,7 +373,7 @@ index 54a469c..fc55d83 100644
  char *ds4_kvstore_path_for_sha(ds4_kvstore *kc, const char sha[41]);
  void ds4_kvstore_le_put32(uint8_t *p, uint32_t v);
 diff --git a/ds4_server.c b/ds4_server.c
-index 03ff95c..cebf00e 100644
+index 3e8a22a..dead862 100644
 --- a/ds4_server.c
 +++ b/ds4_server.c
 @@ -11523,9 +11523,47 @@ static void kv_cache_log_cb(void *ud, ds4_kvstore_log_type type, const char *msg
@@ -424,7 +426,7 @@ index 03ff95c..cebf00e 100644
                              "ds4-server", kv_cache_log_cb, NULL);
  }
  
-@@ -16832,7 +16870,9 @@ typedef struct {
+@@ -16812,7 +16850,9 @@ typedef struct {
      const char *kv_disk_dir;
      uint64_t kv_disk_space_mb;
      kv_cache_options kv_cache;
@@ -435,7 +437,7 @@ index 03ff95c..cebf00e 100644
      bool disable_exact_dsml_tool_replay;
      int tool_memory_max_ids;
      bool enable_cors;
-@@ -17101,7 +17141,24 @@ static server_config parse_options(int argc, char **argv) {
+@@ -17081,7 +17121,24 @@ static server_config parse_options(int argc, char **argv) {
          } else if (!strcmp(arg, "--kv-cache-boundary-align-tokens")) {
              c.kv_cache.boundary_align_tokens = parse_nonneg_int_arg(need_arg(&i, argc, argv, arg), arg);
          } else if (!strcmp(arg, "--kv-cache-reject-different-quant")) {
@@ -458,10 +460,10 @@ index 03ff95c..cebf00e 100644
 +                           "--kv-cache-reject-different-quant", v);
 +                exit(2);
 +            }
-         } else if (!strcmp(arg, "--disable-exact-dsml-tool-replay")) {
-             c.disable_exact_dsml_tool_replay = true;
-         } else if (!strcmp(arg, "--tool-memory-max-ids")) {
-@@ -17399,8 +17456,13 @@ int main(int argc, char **argv) {
+         } else if (!strncmp(arg, "--kv-cache-evict-order=",
+                             strlen("--kv-cache-evict-order="))) {
+             /* Which checkpoint leaves when the store runs out of room. `read` is
+@@ -17397,8 +17454,13 @@ int main(int argc, char **argv) {
      }
  
      if (cfg.kv_disk_dir) {
@@ -476,7 +478,7 @@ index 03ff95c..cebf00e 100644
          /* The supplementary checkpoint pool is sized per resident session, so it
           * needs the slot count the server actually allocated, not a value the
           * operator has to keep in sync with --batched-session by hand. */
-@@ -25073,7 +25135,6 @@ static void test_kv_cache_eviction_gives_no_priority_to_superseded_prefix(void)
+@@ -25067,7 +25129,6 @@ static void test_kv_cache_eviction_gives_no_priority_to_superseded_prefix(void)
          .model_id = 0,
          .quant_bits = 2,
          .ctx_size = 32768,
@@ -484,7 +486,7 @@ index 03ff95c..cebf00e 100644
      };
      kv_cache_evict(&kc, NULL, incoming_bytes, &incoming);
  
-@@ -25127,7 +25188,6 @@ static void test_kv_cache_eviction_breaks_a_tie_by_freeing_the_bigger_file(void)
+@@ -25121,7 +25182,6 @@ static void test_kv_cache_eviction_breaks_a_tie_by_freeing_the_bigger_file(void)
          .model_id = 0,
          .quant_bits = 2,
          .ctx_size = 65536,
@@ -493,7 +495,7 @@ index 03ff95c..cebf00e 100644
      kv_cache_evict(&kc, NULL, incoming_bytes, &incoming);
  
 diff --git a/tests/test_kvstore_near_tail.c b/tests/test_kvstore_near_tail.c
-index 0554b7f..bc41645 100644
+index 4869bc3..c5379f0 100644
 --- a/tests/test_kvstore_near_tail.c
 +++ b/tests/test_kvstore_near_tail.c
 @@ -81,6 +81,42 @@ void ds4_tokens_free(ds4_tokens *t){
@@ -539,7 +541,7 @@ index 0554b7f..bc41645 100644
  void ds4_tokens_copy(ds4_tokens *to,const ds4_tokens *from){
      to->len=0;
      for(int i=0;i<from->len;i++)ds4_tokens_push(to,from->v[i]);
-@@ -632,6 +668,134 @@ int main(void){
+@@ -726,6 +762,134 @@ int main(void){
          assert(!rmdir(vdir));
          assert(!rmdir(fixture_dir));
      }
@@ -671,6 +673,6 @@ index 0554b7f..bc41645 100644
 +        closedir(sd);
 +        assert(!rmdir(sdir));
 +    }
-     /* Policy, no filesystem: the supplementary pool scales with resident
-      * sessions, and a box that never sets the field keeps the single-session
-      * figures exactly. At 240 GiB the eighth-of-budget share binds from three
+     /* C10: the operator's --kv-disk-space-mb is the only ceiling, and the exit
+      * order is the store's own, chosen by --kv-cache-evict-order. Both orders run
+      * against real files in their own directory, and the two must disagree. */

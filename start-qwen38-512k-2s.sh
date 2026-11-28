@@ -30,11 +30,13 @@
 #   are not full. Watch it:  ps -o rss= -p $(pgrep -f ds4-server)
 #
 # WHAT THE SECOND SLOT BUYS
-#   The per-turn resume pool rises from min(KV_GB/8, 16 x 1) to min(KV_GB/8, 16 x 2).
-#   At the default KV_GB=240 that is 30 GiB, not 32 — budget/8 is the binding term.
-#   Set KV_GB=256 to reach the 32 GiB cap. The file count cap is 2 x sessions
-#   (ds4_kvstore.c:1184). Both conversations keep their own frontier instead of one
-#   evicting the other every turn, which is what happens above ~350k tokens on one slot.
+#   Both conversations keep their own per-turn frontier instead of one evicting the
+#   other. Since patch 0009 (owner ruling 2026-11-28) there is one budget for every
+#   checkpoint — the whole --kv-disk-space-mb — so two slots share the same 240 GiB
+#   rather than a smaller pool each, and the exit order is the checkpoint read back
+#   longest ago. A frontier costs ~33 KiB per token, so the store holds roughly seven
+#   million checkpoint-tokens before it evicts anything. Watch it: kv-cache-evict-order
+#   on the startup line prints the order this server is using.
 #
 # WHAT THE SECOND SLOT COSTS — this is the reason it is not the default
 #   Prompt work always wins over decode on this server. A peer's prefill halts your
@@ -42,9 +44,10 @@
 #   while the peer prefills, and the worst sustained case in the 11 Nov capture was
 #   7,654 tokens in 2,195 s = 3.5 t/s. A long prefill at 512k is minutes of silence.
 #   Two conversations above ~350k tokens each also exceed the pool together and go
-#   back to evicting each other. If you want two conversations to feel like one,
-#   this is the right script; if you want one conversation to be as fast as possible,
-#   use start-qwen38-512k.sh.
+#   back to evicting each other once the store runs out, which at 240 GiB is about
+#   seven million checkpoint-tokens between them. If you want two conversations to
+#   feel like one, this is the right script; if you want one conversation to be as
+#   fast as possible, use start-qwen38-512k.sh.
 
 set -euo pipefail
 cd "$(dirname "$0")"

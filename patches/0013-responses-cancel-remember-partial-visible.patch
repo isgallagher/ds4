@@ -1,8 +1,8 @@
 diff --git a/ds4_server.c b/ds4_server.c
-index 98f0186..f2fc466 100644
+index 156fda6..4bea09b 100644
 --- a/ds4_server.c
 +++ b/ds4_server.c
-@@ -13409,6 +13409,79 @@ static bool responses_cancel_release_live(server *s, server_slot *slot,
+@@ -13419,6 +13419,79 @@ static bool responses_cancel_release_live(server *s, server_slot *slot,
      return true;
  }
  
@@ -82,7 +82,7 @@ index 98f0186..f2fc466 100644
  /* Clients can omit old assistant reasoning from later prompts, including Qwen
   * text answers with tool schemas. The sampled live graph still contains the
   * reasoning bytes, so the next request would miss the session cache even though
-@@ -15011,7 +15084,12 @@ decode_again:
+@@ -15021,7 +15094,12 @@ decode_again:
                            ds4_session_checkpoint_valid(slot->session);
  
      if (job_cancelled(j)) {
@@ -96,7 +96,7 @@ index 98f0186..f2fc466 100644
          trace_event(s, trace_id, "cancelled during generation after %d tokens", completion);
          anthropic_stream_free(&anthropic_live);
          openai_stream_free(&openai_live);
-@@ -17948,6 +18026,52 @@ static void test_responses_cancel_release_live(void) {
+@@ -17961,6 +18039,52 @@ static void test_responses_cancel_release_live(void) {
      request_free(&j.req);
  }
  
@@ -149,11 +149,11 @@ index 98f0186..f2fc466 100644
  /* Vision tiers: image appends must reuse, pixel mismatches must not, and
   * visible replay must survive request-local image-marker nonces. Regression
   * coverage for the 81a7658 merge (live first-image / thinking-new-image
-@@ -25157,6 +25281,7 @@ static void ds4_server_unit_tests_run(void) {
+@@ -25214,6 +25338,7 @@ static void ds4_server_unit_tests_run(void) {
      test_live_kv_keeps_replayed_turn_end_token();
      test_slot_probe_and_routing_scores();
      test_responses_cancel_release_live();
 +    test_responses_cancel_release_live_partial();
      test_slot_probe_live_state_tiers();
      test_slot_probe_vision_tiers();
-     test_slot_routing_staleness_tiers();
+     test_slot_routing_no_idle_tier();

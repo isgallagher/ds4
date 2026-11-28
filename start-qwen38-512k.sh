@@ -10,7 +10,7 @@
 #   the guards below are the ones that keep this box from silently running an
 #   unscaled rope frame or an unwired store, and three copies of them drift apart.
 #   Profile defaults this file sets: CTX=524288 YARN=2.0 SESSIONS=1 KV_GB=240
-#   MTP_DRAFT=2 MTP_PREFILL=on WARM=--warm-weights CONTINUED=131072. Vision is on.
+#   MTP_DRAFT=2 MTP_PREFILL=off WARM=--warm-weights CONTINUED=131072. Vision is on.
 #
 #   Overrides you may pass as environment, any of them:
 #     CTX= YARN= SESSIONS= PORT= KV_GB= KV_DIR= MODEL= MMPROJ= WARM= CONTINUED=
@@ -56,8 +56,9 @@
 #   reorders floating-point reductions, so replies need not reproduce token for
 #   token against the single-draft path.
 #
-#   MTP_PREFILL=on exports DS4_QWEN4_MTP_PREFILL=on. This makes prompt prefill
-#   prepare the MTP predictor's own K/V and indexer history. The engine default is
+#   MTP_PREFILL=on exports DS4_QWEN4_MTP_PREFILL=on. Default is off, measured
+#   (see the MEASURED block below). It makes prompt prefill prepare the MTP
+#   predictor's own K/V and indexer history. The engine default is
 #   "auto", which resolves to the ssd-streaming flag (ds4.c:1123) and is therefore
 #   OFF on this resident-weights box, where prefill instead "initializes those cache
 #   rows to zero" (docs/SPECULATIVE_DECODING.md:139). The docs say preparing it "can
@@ -65,7 +66,14 @@
 #   it "costs prefill time", and on resident weights no disk-read saving offsets
 #   that. Nothing prints when it acts, so the only readout is the shutdown
 #   acceptance line — compare it against 82.1% over 50,803 cycles, the last run
-#   before it was turned on. Set MTP_PREFILL=off to go back to the engine default.
+#   before it was turned on.
+#
+#   MEASURED 2026-11-28, same box, same store, on AC, flag is the only delta:
+#   cold rebuilds with the flag ON ran 461 t/s (156,961 tokens) and 497 t/s
+#   (233,231 tokens); with it OFF, 303,981 tokens rebuilt at median 750 and peak
+#   1310 t/s, and 255,633 tokens at 918 t/s. So it costs roughly 1.5-2x of prompt
+#   throughput. No acceptance line for a flag-ON run has ever been captured, so
+#   there is no evidence of payoff. That is why the default is off.
 #
 # WHY YaRN 2.0 AT 512K AND 4.0 AT 1M
 #   The model card: "natively supports context lengths of up to 262,144 tokens ...
@@ -125,7 +133,7 @@ MTP_DRAFT="${MTP_DRAFT:-2}"
 # Off by default: the per-step lines exist only on the non-batched path (see header),
 # so with SESSIONS >= 1 this env buys silence and adds clock reads to that path only.
 MTP_TIMING="${MTP_TIMING:-0}"
-MTP_PREFILL="${MTP_PREFILL:-on}"
+MTP_PREFILL="${MTP_PREFILL:-off}"
 # Built as an array so the words cannot split on a path or a value with a space.
 if [ -n "${MTP_FLAG:-}" ]; then
   MTPARGS=($MTP_FLAG)                       # caller-supplied, deliberately word-split

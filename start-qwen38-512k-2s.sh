@@ -5,7 +5,7 @@
 # start-qwen38-512k.sh, which holds every guard, the memory arithmetic, and the
 # engine environment. Nothing here duplicates that, so the profiles cannot drift.
 #
-#   Default: CTX=524288 YARN=2.0 SESSIONS=2 KV_GB=240 MTP_DRAFT=2 MTP_PREFILL=on
+#   Default: CTX=524288 YARN=2.0 SESSIONS=2 KV_GB=240 MTP_DRAFT=2 MTP_PREFILL=off
 #   The one-slot version:  ./start-qwen38-512k.sh
 #   The 1M version:        ./start-qwen38-1m.sh
 #

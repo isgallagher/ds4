@@ -154,10 +154,69 @@ index 6504347..527c1d5 100644
  
  bool ds4_kvstore_read_header(FILE *fp, ds4_kvstore_entry *e,
 diff --git a/ds4_server.c b/ds4_server.c
-index c138c5c..413d809 100644
+index c138c5c..6813758 100644
 --- a/ds4_server.c
 +++ b/ds4_server.c
-@@ -11833,7 +11833,8 @@ static int kv_cache_try_load_text(server *s, server_slot *slot,
+@@ -10147,6 +10147,58 @@ static void server_log(ds4_log_type type, const char *fmt, ...) {
+     pthread_mutex_unlock(&server_log_mu);
+ }
+ 
++/* Diagnostic (env-gated, DS4_CACHE_MISS_DEBUG=1) for a checkpoint that will not
++ * replay.  It prints a token window around the depth where two histories of the
++ * same conversation stop agreeing, as raw ids plus base64 text, so the divergence
++ * can be read offline without special-token bytes reaching the log stream.  The
++ * live-tier call site names where a request diverges from the resident KV; the
++ * disk-fork call site names where a request diverges from the checkpoint it had
++ * just loaded.  That second one is the gap this exists for: measured 2026-11-28,
++ * one conversation forked the same 382,563-token file at token 340,406 twice
++ * (23:27:49 and 23:33:21), and the walk reported the depth without ever
++ * reporting the content, so the cause stayed unnamed. */
++static void server_cache_miss_dump_window(ds4_engine *e, const ds4_tokens *stored,
++                                         const ds4_tokens *prompt, int common,
++                                         const char *where) {
++    if (getenv("DS4_CACHE_MISS_DEBUG") == NULL) return;
++    const int stored_len = stored ? stored->len : 0;
++    const int prompt_len = prompt ? prompt->len : 0;
++    const int w = 32;
++    int s0 = common - w;
++    if (s0 < 0) s0 = 0;
++    int e0 = common + w + 1;
++    if (e0 > stored_len && e0 > prompt_len)
++        e0 = (stored_len > prompt_len ? stored_len : prompt_len);
++    server_log(DS4_LOG_WARNING,
++               "ds4-server: CACHEMISS_DEBUG where=%s first_diff=%d window=[%d..%d) stored_len=%d prompt_len=%d",
++               where, common, s0, e0, stored_len, prompt_len);
++    for (int pos = s0; pos < e0; pos++) {
++        const int sv = (stored && pos < stored_len) ? stored->v[pos] : -1;
++        const int pv = (prompt && pos < prompt_len) ? prompt->v[pos] : -1;
++        char sb[2048] = "absent";
++        char pb[2048] = "absent";
++        if (sv >= 0) {
++            size_t snb = 0;
++            char *st = ds4_token_text(e, sv, &snb);
++            if (st) {
++                server_b64_encode((const unsigned char *)st, snb, sb, sizeof(sb));
++                free(st);
++            }
++        }
++        if (pv >= 0) {
++            size_t pnb = 0;
++            char *pt = ds4_token_text(e, pv, &pnb);
++            if (pt) {
++                server_b64_encode((const unsigned char *)pt, pnb, pb, sizeof(pb));
++                free(pt);
++            }
++        }
++        server_log(DS4_LOG_WARNING,
++                   "ds4-server: CACHEMISS_DEBUG where=%s pos=%d stored=%d prompt=%d match=%s stored64=%s prompt64=%s",
++                   where, pos, sv, pv, (sv == pv) ? "==" : "!=", sb, pb);
++    }
++}
++
+ typedef struct job job;
+ typedef struct server_slot server_slot;
+ 
+@@ -11833,7 +11885,8 @@ static int kv_cache_try_load_text(server *s, server_slot *slot,
                                    ds4_tokens *effective_prompt,
                                    char **loaded_path_out,
                                    uint8_t *loaded_ext_flags_out,
@@ -167,7 +226,7 @@ index c138c5c..413d809 100644
      if (!s || !slot) return 0;
      if (loaded_path_out) *loaded_path_out = NULL;
      if (loaded_ext_flags_out) *loaded_ext_flags_out = 0;
-@@ -11847,9 +11848,9 @@ static int kv_cache_try_load_text(server *s, server_slot *slot,
+@@ -11847,9 +11900,9 @@ static int kv_cache_try_load_text(server *s, server_slot *slot,
          ds4_session_invalidate(slot->session);
      }
      pthread_mutex_lock(&s->kv_mu);
@@ -180,7 +239,7 @@ index c138c5c..413d809 100644
      pthread_mutex_unlock(&s->kv_mu);
      pthread_mutex_unlock(&s->inference_mu);
      if (loaded > 0) {
-@@ -11863,12 +11864,13 @@ static int kv_cache_try_load_text(server *s, server_slot *slot,
+@@ -11863,12 +11916,13 @@ static int kv_cache_try_load_text(server *s, server_slot *slot,
  static int kv_cache_try_load(server *s, server_slot *slot, const request *req,
                               ds4_tokens *effective_prompt,
                               char **loaded_path_out,
@@ -196,7 +255,7 @@ index c138c5c..413d809 100644
  }
  
  /* A text-only suffix tokenizer would turn image markers into literal text.
-@@ -13622,7 +13624,10 @@ static void canonicalize_tool_checkpoint(server *s, server_slot *slot,
+@@ -13622,7 +13676,10 @@ static void canonicalize_tool_checkpoint(server *s, server_slot *slot,
          ds4_tokens effective = {0};
          int loaded = kv_cache_try_load_text(s, slot,
                                              rendered.ptr ? rendered.ptr : "",
@@ -208,7 +267,7 @@ index c138c5c..413d809 100644
          if (loaded == 0) {
              pthread_mutex_lock(&s->inference_mu);
              ds4_session_invalidate(slot->session);
-@@ -14262,56 +14267,121 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
+@@ -14262,56 +14319,129 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
          kv_cache_store_current(s, slot, "evict");
      }
      if (!multimodal && cached == 0) {
@@ -349,6 +408,14 @@ index c138c5c..413d809 100644
 +                        kv_cache_keep_disk_entry(s, slot,
 +                                                 disk_cache_path,
 +                                                 "forked-payload");
++                        /* The file is kept and the depth is known.  What is not
++                         * known is what the two histories say at that depth, and
++                         * that is the fact a fix needs.  The line above names the
++                         * kept file, so the window ties to one checkpoint. */
++                        server_cache_miss_dump_window(s->engine,
++                                                     ds4_session_tokens(slot->session),
++                                                     &j->req.prompt,
++                                                     loaded_common, "disk-fork");
 +                        if (can_retry && disk_cache_path &&
 +                            fork_seen_count < disk_fork_attempts) {
 +                            fork_seen[fork_seen_count++] = disk_cache_path;

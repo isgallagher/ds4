@@ -314,5 +314,5 @@ exec ./ds4-server \
   --kv-cache-min-tokens 4096 \
   --kv-cache-cold-max-tokens "$CTX" \
   --kv-cache-continued-interval-tokens "$CONTINUED" \
-  --kv-cache-evict-order "$EVICT" \
+  --kv-cache-evict-order="$EVICT" \
   --kv-cache-reject-different-quant

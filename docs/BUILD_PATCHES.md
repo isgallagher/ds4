@@ -363,6 +363,8 @@ one `pos=` line per token in the window. The header line is the self-check: `sto
 the `loaded=` of the fork line, and if it does not, the probe is reading the wrong history and
 the capture is void.
 
+**Result 2026-11-29.** The owner ran the escape-and-retry test. The **live-tier** window fired and named the cause for the first time: at token 326,350 the live history holds the cancelled assistant turn and the replay holds his next user turn, so one side has a block the other does not. The `where=disk-fork` window did not fire and was not needed — the checkpoint the search found was a valid shorter prefix, so there was no fork to walk below; the turn paid 2,113 tokens in 2.6 s against a 1,045 ms load. **The instrument earned its keep, and it also cost a turn:** the reply that decoded the base64 window into prose emitted the role delimiter verbatim and died mid-sentence, unlogged. Reading the probe's output is safe; decoding it into a report is not. Cite ids and classes.
+
 **B12 added 2026-11-01 late** (the branch the escape takes — inventory in
 `docs/RESPONSES_CACHE_MISS.md` §11). Source-mapped with no restart and no log: a
 read-only worktree at `c97964b` with the then-19-patch sequence applied, one pass to

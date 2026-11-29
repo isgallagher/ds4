@@ -1,8 +1,214 @@
+diff --git a/ds4_kvstore.c b/ds4_kvstore.c
+index 76c8b42..3de9eda 100644
+--- a/ds4_kvstore.c
++++ b/ds4_kvstore.c
+@@ -1343,12 +1343,32 @@ static int kv_text_candidate_cmp(const void *a, const void *b) {
+     return x->idx - y->idx;
+ }
+ 
++/* One request's own limits on the candidate search.  Both exist so a candidate
++ * the caller has already judged can be passed over without being destroyed:
++ * `exclude` names the files it read and rejected, by path, and `frontier_max_tokens`
++ * is the deepest frontier the caller can still resume whole.  Neither belongs to
++ * the store -- a checkpoint that is wrong for one rendering is still right for
++ * the rendering that wrote it, and it stays on disk for that request.  Owner
++ * ruling 2026-11-28 (design C11(c)): a request never destroys a checkpoint. */
++static bool kv_text_path_excluded(const ds4_kvstore_lookup_bound *bound,
++                                  const char *path) {
++    if (!bound || !path) return false;
++    for (int i = 0; i < bound->exclude_count; i++)
++        if (bound->exclude[i] && !strcmp(bound->exclude[i], path)) return true;
++    return false;
++}
++
+ /* Find the entry whose text is the longest prefix of prompt_text (more tokens
+  * on ties, then the earlier entry).  Candidates are hashed in order of text
+  * length with one running SHA-1, finalizing a copy at each length, so the
+- * prompt is read once however many checkpoints the directory holds. */
+-int ds4_kvstore_find_text_prefix(ds4_kvstore *kc, const char *prompt_text,
+-                                 int model_id, int quant_bits, int ctx_size) {
++ * prompt is read once however many checkpoints the directory holds.
++ * `bound` is the caller's own reject list and frontier ceiling: a bounded
++ * candidate is treated as absent, so the search returns the next candidate the
++ * caller can still use instead of the same file again.  That is what lets a
++ * rejected checkpoint be kept rather than unlinked.  NULL means no bound. */
++int ds4_kvstore_find_text_prefix_bound(ds4_kvstore *kc, const char *prompt_text,
++                                       int model_id, int quant_bits, int ctx_size,
++                                       const ds4_kvstore_lookup_bound *bound) {
+     if (!prompt_text) return -1;
+     const size_t prompt_bytes = strlen(prompt_text);
+     kv_cache_refresh(kc);
+@@ -1356,6 +1376,9 @@ int ds4_kvstore_find_text_prefix(ds4_kvstore *kc, const char *prompt_text,
+     int n = 0;
+     for (int i = 0; i < kc->len; i++) {
+         ds4_kvstore_entry *e = &kc->entry[i];
++        if (kv_text_path_excluded(bound, e->path)) continue;
++        if (bound && bound->frontier_max_tokens > 0 &&
++            (int)e->tokens > bound->frontier_max_tokens) continue;
+         if (e->text_bytes > prompt_bytes) continue;
+         if ((int)e->tokens < kc->opt.min_tokens) continue;
+         if (e->model_id != (uint8_t)model_id) continue;
+@@ -1390,6 +1413,12 @@ int ds4_kvstore_find_text_prefix(ds4_kvstore *kc, const char *prompt_text,
+     return best;
+ }
+ 
++int ds4_kvstore_find_text_prefix(ds4_kvstore *kc, const char *prompt_text,
++                                 int model_id, int quant_bits, int ctx_size) {
++    return ds4_kvstore_find_text_prefix_bound(kc, prompt_text, model_id,
++                                              quant_bits, ctx_size, NULL);
++}
++
+ int ds4_kvstore_try_load_text(ds4_kvstore *kc,
+                               ds4_engine *engine,
+                               ds4_session *session,
+@@ -1398,6 +1427,20 @@ int ds4_kvstore_try_load_text(ds4_kvstore *kc,
+                               ds4_kvstore_load_result *result,
+                               const ds4_kvstore_trailer_hooks *hooks,
+                               bool responses_protocol) {
++    return ds4_kvstore_try_load_text_bound(kc, engine, session, prompt_text,
++                                           effective_prompt, result, hooks,
++                                           responses_protocol, NULL);
++}
++
++int ds4_kvstore_try_load_text_bound(ds4_kvstore *kc,
++                                    ds4_engine *engine,
++                                    ds4_session *session,
++                                    const char *prompt_text,
++                                    ds4_tokens *effective_prompt,
++                                    ds4_kvstore_load_result *result,
++                                    const ds4_kvstore_trailer_hooks *hooks,
++                                    bool responses_protocol,
++                                    const ds4_kvstore_lookup_bound *bound) {
+     if (result) memset(result, 0, sizeof(*result));
+     if (effective_prompt) effective_prompt->len = 0;
+     if (!kc->enabled || !prompt_text) return 0;
+@@ -1405,8 +1448,9 @@ int ds4_kvstore_try_load_text(ds4_kvstore *kc,
+     if (!ds4_kvstore_quant_bits_supported(quant_bits)) return 0;
+     const int model_id = ds4_engine_model_id(engine);
+     const size_t prompt_bytes = strlen(prompt_text);
+-    int idx = ds4_kvstore_find_text_prefix(kc, prompt_text, model_id, quant_bits,
+-                                           ds4_session_ctx(session));
++    int idx = ds4_kvstore_find_text_prefix_bound(kc, prompt_text, model_id,
++                                                 quant_bits,
++                                                 ds4_session_ctx(session), bound);
+     if (idx < 0) return 0;
+ 
+     ds4_kvstore_entry e = kc->entry[idx];
+diff --git a/ds4_kvstore.h b/ds4_kvstore.h
+index 6504347..527c1d5 100644
+--- a/ds4_kvstore.h
++++ b/ds4_kvstore.h
+@@ -101,6 +101,25 @@ typedef struct {
+     bool reject_different_quant;
+ } ds4_kvstore_eviction_context;
+ 
++/* One request's own limits on the checkpoint search, passed to the *_bound
++ * lookups.  A candidate the caller has already judged is not a candidate for
++ * that caller, and the store keeps it for everyone else:
++ *   exclude           files the caller read and rejected on this request, by path
++ *   exclude_count     entries in that array
++ *   frontier_max_tokens  deepest frontier the caller can still resume whole, or 0
++ *                        for no ceiling.  A checkpoint's recurrent state belongs to
++ *                        its own frontier, so a file longer than the point where
++ *                        the request diverges cannot be loaded and truncated -- it
++ *                        is a miss for this request, not a shorter resume.
++ * Zeroed means "no bound", which is what every caller that has not rejected
++ * anything passes.  Owner ruling 2026-11-28 (design C11(c)): a request never
++ * destroys a checkpoint, so the rejection has to travel with the request. */
++typedef struct {
++    const char *const *exclude;
++    int exclude_count;
++    int frontier_max_tokens;
++} ds4_kvstore_lookup_bound;
++
+ typedef struct {
+     void *ud;
+     uint8_t ext_flag;
+@@ -176,6 +195,10 @@ void ds4_kvstore_evict(ds4_kvstore *kc, const ds4_tokens *live,
+                        const ds4_kvstore_eviction_context *incoming);
+ int ds4_kvstore_find_text_prefix(ds4_kvstore *kc, const char *prompt_text,
+                                  int model_id, int quant_bits, int ctx_size);
++/* Same search, with one request's reject list and frontier ceiling applied. */
++int ds4_kvstore_find_text_prefix_bound(ds4_kvstore *kc, const char *prompt_text,
++                                       int model_id, int quant_bits, int ctx_size,
++                                       const ds4_kvstore_lookup_bound *bound);
+ 
+ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
+                                         ds4_engine *engine,
+@@ -212,6 +235,17 @@ int ds4_kvstore_try_load_text(ds4_kvstore *kc,
+                               ds4_kvstore_load_result *result,
+                               const ds4_kvstore_trailer_hooks *hooks,
+                               bool responses_protocol);
++/* Same load, with one request's reject list and frontier ceiling applied, so a
++ * candidate it already rejected is skipped and stays on disk.  NULL = no bound. */
++int ds4_kvstore_try_load_text_bound(ds4_kvstore *kc,
++                                    ds4_engine *engine,
++                                    ds4_session *session,
++                                    const char *prompt_text,
++                                    ds4_tokens *effective_prompt,
++                                    ds4_kvstore_load_result *result,
++                                    const ds4_kvstore_trailer_hooks *hooks,
++                                    bool responses_protocol,
++                                    const ds4_kvstore_lookup_bound *bound);
+ void ds4_kvstore_load_result_free(ds4_kvstore_load_result *result);
+ 
+ bool ds4_kvstore_read_header(FILE *fp, ds4_kvstore_entry *e,
 diff --git a/ds4_server.c b/ds4_server.c
-index 0d21a10..98f0186 100644
+index c138c5c..413d809 100644
 --- a/ds4_server.c
 +++ b/ds4_server.c
-@@ -14252,55 +14252,79 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
+@@ -11833,7 +11833,8 @@ static int kv_cache_try_load_text(server *s, server_slot *slot,
+                                   ds4_tokens *effective_prompt,
+                                   char **loaded_path_out,
+                                   uint8_t *loaded_ext_flags_out,
+-                                  bool responses_protocol) {
++                                  bool responses_protocol,
++                                  const ds4_kvstore_lookup_bound *bound) {
+     if (!s || !slot) return 0;
+     if (loaded_path_out) *loaded_path_out = NULL;
+     if (loaded_ext_flags_out) *loaded_ext_flags_out = 0;
+@@ -11847,9 +11848,9 @@ static int kv_cache_try_load_text(server *s, server_slot *slot,
+         ds4_session_invalidate(slot->session);
+     }
+     pthread_mutex_lock(&s->kv_mu);
+-    int loaded = ds4_kvstore_try_load_text(&s->kv, s->engine, slot->session,
+-                                           prompt_text, effective_prompt, &lr,
+-                                           &hooks, responses_protocol);
++    int loaded = ds4_kvstore_try_load_text_bound(&s->kv, s->engine, slot->session,
++                                                prompt_text, effective_prompt, &lr,
++                                                &hooks, responses_protocol, bound);
+     pthread_mutex_unlock(&s->kv_mu);
+     pthread_mutex_unlock(&s->inference_mu);
+     if (loaded > 0) {
+@@ -11863,12 +11864,13 @@ static int kv_cache_try_load_text(server *s, server_slot *slot,
+ static int kv_cache_try_load(server *s, server_slot *slot, const request *req,
+                              ds4_tokens *effective_prompt,
+                              char **loaded_path_out,
+-                             uint8_t *loaded_ext_flags_out) {
++                             uint8_t *loaded_ext_flags_out,
++                             const ds4_kvstore_lookup_bound *bound) {
+     return kv_cache_try_load_text(s, slot, req ? req->prompt_text : NULL,
+                                   effective_prompt,
+                                   loaded_path_out,
+                                   loaded_ext_flags_out,
+-                                  req && req->api == API_RESPONSES);
++                                  req && req->api == API_RESPONSES, bound);
+ }
+ 
+ /* A text-only suffix tokenizer would turn image markers into literal text.
+@@ -13622,7 +13624,10 @@ static void canonicalize_tool_checkpoint(server *s, server_slot *slot,
+         ds4_tokens effective = {0};
+         int loaded = kv_cache_try_load_text(s, slot,
+                                             rendered.ptr ? rendered.ptr : "",
+-                                            &effective, &path, NULL, false);
++                                            &effective, &path, NULL, false,
++                                            /* No reject list here: this is the
++                                             * request's first lookup. */
++                                            NULL);
+         if (loaded == 0) {
+             pthread_mutex_lock(&s->inference_mu);
+             ds4_session_invalidate(slot->session);
+@@ -14262,56 +14267,121 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
          kv_cache_store_current(s, slot, "evict");
      }
      if (!multimodal && cached == 0) {
@@ -50,25 +256,45 @@ index 0d21a10..98f0186 100644
 -                    disk_cached = 0;
 -                }
 -            }
-+        /* A forked visible-keyed payload no longer ends the disk tier.
-+         * Discarding it stays (0007's protection: the forked text is a byte
-+         * prefix of every later render of this conversation, so keeping it
-+         * would re-seed the same reject on every turn), but the turn still
-+         * gets the next-shorter candidate: the refresh inside the lookup
-+         * rescans the store directory, so a discarded file is never offered
-+         * again, and every candidate gets its own lockstep check.  A
-+         * pre-fork ladder checkpoint is token-exact by construction and
-+         * loads; the prompt then re-prefills from its frontier instead of
-+         * from zero (observed 2026-10-31 19:48: a rejected 172,094-token
-+         * payload sat above 65,536-token ladder checkpoints; accepting one
-+         * would have cut a 229 s full prefill to roughly 154 s).  Bounded:
-+         * every attempt either accepts a candidate or permanently discards
-+         * one, and the loop stops at the attempt cap. */
-+        const int disk_fork_attempts = 4;
++        /* A forked visible-keyed payload no longer ends the disk tier, and it no
++         * longer destroys anything.  Owner ruling 2026-11-28 (design C11(c)): a
++         * request never destroys a checkpoint, so a fork is a miss for the request
++         * that found it.  The turn keeps the file, adds its path to its own reject
++         * list, and searches again with a ceiling at the depth where the two
++         * histories still agree.
++         * The ceiling is the part that pays.  A checkpoint's recurrent state belongs
++         * to its own frontier -- design C11's mechanism limit, 36 of the model's 49
++         * layers hold one fixed state for the whole prefix -- so a file deeper than
++         * the divergence is not a shorter resume, it is a miss, and reading it is
++         * waste.  Bounded at the fork, the search hands back the deepest checkpoint
++         * this request can resume whole and passes over every deeper one without
++         * opening it.
++         * Measured cost of the old rule, 2026-11-28 17:46:07-17:46:11: four
++         * candidates of 411,004 / 410,953 / 404,293 / 388,282 tokens all forked at
++         * token 197,991 of a 414,708-token prompt, all four were unlinked, the
++         * attempt cap was spent with nothing usable left, and the turn rebuilt
++         * 402,269 tokens in 887.697 s (453 t/s, 14.8 minutes) from the 14,336-token
++         * file the next turn found.  Under this rule the first rejection costs one
++         * payload load, the three deeper files are passed over unread, and all four
++         * survive to serve the rendering they were written under.
++         * A pre-fork ladder checkpoint is token-exact by construction and loads;
++         * the prompt then re-prefills from its frontier instead of from zero
++         * (observed 2026-10-31 19:48: a rejected 172,094-token payload sat above
++         * 65,536-token ladder checkpoints; accepting one would have cut a 229 s
++         * full prefill to roughly 154 s).
++         * Bounded: every attempt either accepts a candidate or adds one to the
++         * reject list, and the loop stops at the attempt cap. */
++        enum { disk_fork_attempts = 4 };
++        char *fork_seen[disk_fork_attempts] = {0};
++        int fork_seen_count = 0;
++        ds4_kvstore_lookup_bound disk_bound = {0};
 +        for (int disk_attempt = 0;; disk_attempt++) {
++            disk_bound.exclude = (const char *const *)fork_seen;
++            disk_bound.exclude_count = fork_seen_count;
 +            disk_cached = kv_cache_try_load(s, slot, &j->req, &effective_prompt,
 +                                            &disk_cache_path,
-+                                            &disk_cache_ext_flags);
++                                            &disk_cache_ext_flags,
++                                            &disk_bound);
 +            bool retry_shorter = false;
              if (disk_cached > 0) {
 -                cached = disk_cached;
@@ -81,9 +307,10 @@ index 0d21a10..98f0186 100644
 +                 * next turn misses at the same frozen point, re-loads the same
 +                 * payload, and the desync persists. Verify the loaded tokens are
 +                 * still a lockstep prefix of the client's canonical prompt; on a
-+                 * fork, discard the payload and heal the checkpoint from the
-+                 * client's prompt instead (prompt_for_sync stays the canonical
-+                 * full prompt).
++                 * fork, keep the payload, treat it as a miss, and search below the
++                 * fork.  Only when nothing shorter is left does the turn heal the
++                 * checkpoint from the client's prompt (prompt_for_sync stays the
++                 * canonical full prompt).
 +                 * A token-text payload is not guarded. Its stored text was just
 +                 * proven to be a byte prefix of this prompt, and the loader
 +                 * rebuilds the prompt from the stored token history plus the
@@ -102,18 +329,37 @@ index 0d21a10..98f0186 100644
 +                        ds4_session_common_prefix(slot->session, &j->req.prompt);
 +                    pthread_mutex_unlock(&s->inference_mu);
 +                    if (loaded_common < disk_cached) {
++                        /* The two histories agree for loaded_common tokens and
++                         * diverge inside this payload, so nothing deeper than that
++                         * point can be resumed from any file: it is the ceiling for
++                         * the rest of the walk.  A fork at token zero leaves no
++                         * shared prefix to resume from, so the walk stops there
++                         * instead of reading the rest of the store. */
 +                        const bool can_retry =
++                            loaded_common > 0 &&
 +                            disk_attempt + 1 < disk_fork_attempts;
 +                        server_log(DS4_LOG_KVCACHE,
-+                                   "ds4-server: responses disk checkpoint forks from client re-render RESPPROTO loaded=%d common=%d prompt=%d; discarding and %s",
++                                   "ds4-server: responses disk checkpoint forks from client re-render RESPPROTO loaded=%d common=%d prompt=%d; file kept, %s",
 +                                   disk_cached, loaded_common, j->req.prompt.len,
-+                                   can_retry ? "trying next-shorter candidate"
++                                   can_retry ? "searching below the fork"
 +                                             : "healing from canonical prompt");
-+                        kv_cache_discard_disk_entry(s, slot,
-+                                                   disk_cache_path,
-+                                                   "forked-payload");
-+                        free(disk_cache_path);
++                        /* Kept, not discarded: the file is exactly right for the
++                         * rendering it was written under, and the next request that
++                         * speaks that rendering pays one load instead of a rebuild. */
++                        kv_cache_keep_disk_entry(s, slot,
++                                                 disk_cache_path,
++                                                 "forked-payload");
++                        if (can_retry && disk_cache_path &&
++                            fork_seen_count < disk_fork_attempts) {
++                            fork_seen[fork_seen_count++] = disk_cache_path;
++                        } else {
++                            free(disk_cache_path);
++                        }
 +                        disk_cache_path = NULL;
++                        if (can_retry &&
++                            (disk_bound.frontier_max_tokens == 0 ||
++                             loaded_common < disk_bound.frontier_max_tokens))
++                            disk_bound.frontier_max_tokens = loaded_common;
 +                        ds4_tokens_free(&effective_prompt);
 +                        disk_cached = 0;
 +                        retry_shorter = can_retry;
@@ -125,7 +371,122 @@ index 0d21a10..98f0186 100644
 +                    prompt_for_sync = &effective_prompt;
 +                }
              }
-+        if (!retry_shorter) break;
++            if (!retry_shorter) break;
          }
++        for (int i = 0; i < fork_seen_count; i++) free(fork_seen[i]);
      }
      const bool responses_reasoning_state_preserved =
+         cached > 0 &&
+diff --git a/tests/test_kvstore_near_tail.c b/tests/test_kvstore_near_tail.c
+index baf999a..f9aa615 100644
+--- a/tests/test_kvstore_near_tail.c
++++ b/tests/test_kvstore_near_tail.c
+@@ -309,6 +309,100 @@ static void evict_order_case(int write_oldest,ds4_engine *e){
+     free(oa);free(ob);free(oc);
+ }
+ 
++/* Index of a stored file in the store's own inventory, so an assertion names the
++ * checkpoint it means instead of a position that moves with the directory scan. */
++static int entry_index(ds4_kvstore *k,const char *path){
++    kv_cache_refresh(k);
++    for(int i=0;i<k->len;i++)if(!strcmp(k->entry[i].path,path))return i;
++    assert(!"candidate is missing from the store inventory");
++    return -1;
++}
++
++/* C11(c) (owner ruling 2026-11-28): a request never destroys a checkpoint, so a
++ * candidate it rejects is passed over by the search instead of unlinked. For the
++ * server's fork walk the store owes two things: a reject list the request owns,
++ * and a ceiling at the depth the two histories still agree on -- a checkpoint's
++ * recurrent state belongs to its own frontier, so a deeper file is not a resume
++ * with fewer rows, it is a miss. The three fixtures are nested prefixes of one
++ * prompt at three depths, which is the 2026-11-28 17:46 shape in miniature: four
++ * candidates deeper than the divergence and the usable one far below them. */
++static void fork_walk_case(ds4_engine *e){
++    ds4_session shallow={0},mid={0},deep={0};
++    for(int i=0;i<512;i++)ds4_tokens_push(&shallow.tokens,i%26);
++    for(int i=0;i<640;i++)ds4_tokens_push(&mid.tokens,i%26);
++    for(int i=0;i<768;i++)ds4_tokens_push(&deep.tokens,i%26);
++    uint32_t state[4]={0x80000000,0x3f800001,0x7f7fffff,0x00000001};
++    memcpy(shallow.state,state,sizeof(state));
++    memcpy(mid.state,state,sizeof(state));
++    memcpy(deep.state,state,sizeof(state));
++    char dir[256];
++    strcpy(dir,"/tmp/ds4-kvstore-fork-XXXXXX");
++    assert(mkdtemp(dir));
++    ds4_kvstore k={0};
++    ds4_kvstore_options o=ds4_kvstore_default_options();
++    assert(ds4_kvstore_open(&k,dir,1024,false,o,"kvstore-fork",NULL,NULL));
++    assert(store(&k,e,&shallow,"foo","cold"));
++    assert(store(&k,e,&mid,"foo-bar","cold"));
++    assert(store(&k,e,&deep,"foo-bar-baz-qux","cold"));
++    char *short_p=key_path(&k,"foo"),*mid_p=key_path(&k,"foo-bar"),
++         *deep_p=key_path(&k,"foo-bar-baz-qux");
++    const char *prompt="foo-bar-baz-qux and the turn that follows it";
++    ds4_kvstore_lookup_bound bound={0};
++    /* Nothing rejected: the deepest checkpoint whose text is a prefix of the prompt
++     * wins. This is the candidate a re-rendered client forks inside. */
++    assert(ds4_kvstore_find_text_prefix_bound(&k,prompt,0,4,262144,&bound)
++           ==entry_index(&k,deep_p));
++    /* The reject list: "not this one" moves the search to the next candidate the
++     * request could still use, and the rejected file stays in the index and on the
++     * disk -- it is exactly right for the rendering that wrote it. */
++    const char *seen[3]={deep_p,mid_p,short_p};
++    bound.exclude=seen;bound.exclude_count=1;
++    assert(ds4_kvstore_find_text_prefix_bound(&k,prompt,0,4,262144,&bound)
++           ==entry_index(&k,mid_p));
++    assert(!access(deep_p,F_OK));
++    bound.exclude_count=2;
++    assert(ds4_kvstore_find_text_prefix_bound(&k,prompt,0,4,262144,&bound)
++           ==entry_index(&k,short_p));
++    bound.exclude_count=3;
++    assert(ds4_kvstore_find_text_prefix_bound(&k,prompt,0,4,262144,&bound)<0);
++    /* The ceiling, with nothing rejected: every checkpoint deeper than the depth
++     * the two histories agree on is passed over without being opened. */
++    bound.exclude=NULL;bound.exclude_count=0;
++    bound.frontier_max_tokens=640;
++    assert(ds4_kvstore_find_text_prefix_bound(&k,prompt,0,4,262144,&bound)
++           ==entry_index(&k,mid_p));
++    bound.frontier_max_tokens=512;
++    assert(ds4_kvstore_find_text_prefix_bound(&k,prompt,0,4,262144,&bound)
++           ==entry_index(&k,short_p));
++    bound.frontier_max_tokens=1;
++    assert(ds4_kvstore_find_text_prefix_bound(&k,prompt,0,4,262144,&bound)<0);
++    /* The load honors the same bound, and a bounded-out file is still on the disk
++     * afterwards: a miss never unlinks (the contract the trailer hooks already
++     * carry, now true for a fork as well). */
++    bound.frontier_max_tokens=640;
++    ds4_session sink={0};
++    ds4_tokens effective={0};
++    ds4_kvstore_load_result lr={0};
++    assert(ds4_kvstore_try_load_text_bound(&k,e,&sink,prompt,&effective,&lr,NULL,true,
++                                          &bound)==640);
++    assert(!access(deep_p,F_OK)&&!access(mid_p,F_OK)&&!access(short_p,F_OK));
++    ds4_kvstore_load_result_free(&lr);
++    ds4_tokens_free(&effective);
++    ds4_tokens_free(&sink.tokens);
++    /* The whole walk removed nothing from the store: six lookups, one load, three
++     * files, and the inventory still holds all three. */
++    kv_cache_refresh(&k);
++    assert(k.len==3);
++    for(int i=0;i<k.len;i++)assert(!access(k.entry[i].path,F_OK));
++    for(int i=0;i<k.len;i++)assert(!unlink(k.entry[i].path));
++    ds4_kvstore_close(&k);
++    assert(!rmdir(dir));
++    ds4_tokens_free(&shallow.tokens);
++    ds4_tokens_free(&mid.tokens);
++    ds4_tokens_free(&deep.tokens);
++    free(short_p);free(mid_p);free(deep_p);
++}
++
+ int main(void){
+     strcpy(fixture_dir,"/tmp/ds4-kvstore-tail-XXXXXX");
+     assert(mkdtemp(fixture_dir));
+@@ -609,6 +703,7 @@ int main(void){
+     assert(!mkdir(fixture_dir,0700));   /* the mock stager writes payloads here */
+     evict_order_case(0,&e);
+     evict_order_case(1,&e);
++    fork_walk_case(&e);
+     assert(!rmdir(fixture_dir));
+     puts("KV checkpoint store fixture PASS (mock payload; no model oracle)");
+     return 0;

@@ -262,9 +262,12 @@ visible bytes agreed at every frontier up to the abort.
 cancel branches remember the visible surface at the CURRENT frontier via the
 turn-end builder (strict equality then holds; KV rewind is GLM-only, so the
 handle must move to the frontier, not the frontier back to the handle) and log
-the cancel. 0012: a forked disk payload no longer ends the disk tier — the
-discard stays, the lookup retries, and the next-shorter token-exact candidate
-loads. Cost ledger for this incident: actual 229 s; 0012 alone ≈ 154 s; 0011 ≈
+the cancel. 0012: a forked disk payload no longer ends the disk tier — the lookup retries
+and the next-shorter token-exact candidate
+loads. **0012's rule changed 2026-11-28** (owner ruling, design C11(c)): the fork no longer
+discards the payload at all — the file is kept, its path joins the request's own reject
+list, and the search is bounded at the depth where the two token histories still agree.
+See `docs/BUILD_PATCHES.md` B11 for the measured cost of the old rule. Cost ledger for this incident: actual 229 s; 0012 alone ≈ 154 s; 0011 ≈
 tail only (~1 s). **Known gap:** if the client re-sends before the server
 notices the disconnect (~100 ms poll), the frontier slot is still busy and
 routing evicts it anyway — routing-level, deferred.
@@ -365,9 +368,11 @@ permanently worse than the last.
 **Fix (patch 0014, runbook B13).** Keep the payload when the sync failed because the
 client went away; keep every other part of the failure path unchanged, including the
 session invalidation, because a mid-sync session is genuinely not a usable frontier. The
-distinction is *who failed*: a forked payload is wrong for the prompt and must be deleted
-(0007/0012); a cancelled prefill is a client that left, and its checkpoint is the cheapest
-recovery for the resend that follows.
+distinction is *who failed*: a cancelled prefill is a client that left, and its checkpoint
+is the cheapest recovery for the resend that follows. A forked payload used to be the other
+half of that distinction — "wrong for the prompt, so delete it" — and that half was
+retired 2026-11-28: the payload is wrong for *this* rendering and right for the one that
+wrote it, so it is kept and the request searches below the fork (design C11(c), B11).
 
 ## 13. The same escape, four causes later: a vision conversation had no frontier at all (2026-11-14, fixed by patch 0017)
 

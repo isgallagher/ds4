@@ -98,10 +98,10 @@ index 060364b..d765600 100644
  ds4_session_rewrite_result ds4_session_rewrite_from_common(
          ds4_session *s, const ds4_tokens *prompt, int common,
 diff --git a/ds4_kvstore.c b/ds4_kvstore.c
-index 85d7097..3529223 100644
+index 3de9eda..e2c6b9d 100644
 --- a/ds4_kvstore.c
 +++ b/ds4_kvstore.c
-@@ -935,7 +935,8 @@ static void kv_cache_rewrite_trailer(ds4_kvstore *kc, const char *path,
+@@ -915,7 +915,8 @@ static void kv_cache_rewrite_trailer(ds4_kvstore *kc, const char *path,
              uint8_t h[DS4_KVSTORE_FIXED_HEADER];
              uint64_t now = (uint64_t)time(NULL);
              ds4_kvstore_fill_header(h, hdr.model_id, hdr.quant_bits, hdr.reason,
@@ -111,7 +111,7 @@ index 85d7097..3529223 100644
                                      hdr.tokens, hdr.hits, hdr.ctx_size,
                                      hdr.created_at, now, hdr.payload_bytes);
              ok = fseeko(fp, 0, SEEK_SET) == 0 &&
-@@ -1255,6 +1256,7 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
+@@ -1214,6 +1215,7 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
      const uint64_t now = (uint64_t)time(NULL);
      uint8_t h[DS4_KVSTORE_FIXED_HEADER];
      uint8_t ext_flags = trailer_est_bytes > 0 && hooks ? hooks->ext_flag : 0;
@@ -119,7 +119,7 @@ index 85d7097..3529223 100644
      if (text_override) ext_flags |= cache_text_ext;
      ds4_kvstore_fill_header(h, (uint8_t)model_id, (uint8_t)quant_bits,
                              reason_code, ext_flags,
-@@ -1507,6 +1509,28 @@ int ds4_kvstore_try_load_text(ds4_kvstore *kc,
+@@ -1495,6 +1497,28 @@ int ds4_kvstore_try_load_text_bound(ds4_kvstore *kc,
      }
      char err[160] = {0};
      int loaded = 0;
@@ -149,7 +149,7 @@ index 85d7097..3529223 100644
          ds4_session_load_payload(session, fp, hdr.payload_bytes, err, sizeof(err)) == 0)
      {
 diff --git a/ds4_kvstore.h b/ds4_kvstore.h
-index d2c0d85..5d9ff9c 100644
+index 527c1d5..85905e4 100644
 --- a/ds4_kvstore.h
 +++ b/ds4_kvstore.h
 @@ -16,6 +16,11 @@
@@ -164,7 +164,7 @@ index d2c0d85..5d9ff9c 100644
  
  typedef enum {
      DS4_KVSTORE_REASON_UNKNOWN   = 0,
-@@ -101,6 +106,18 @@ typedef struct {
+@@ -127,6 +132,18 @@ typedef struct {
      bool (*write)(void *ud, FILE *fp, const char *text, uint64_t *written_bytes);
      int (*load)(void *ud, FILE *fp, const void *wanted);
      const void *load_wanted;
@@ -184,7 +184,7 @@ index d2c0d85..5d9ff9c 100644
  
  typedef struct {
 diff --git a/ds4_server.c b/ds4_server.c
-index 7b4c967..299a274 100644
+index 96e29a3..6b0b535 100644
 --- a/ds4_server.c
 +++ b/ds4_server.c
 @@ -11580,24 +11580,244 @@ static bool kv_cache_file_size_fits(const kv_disk_cache *kc,
@@ -592,7 +592,7 @@ index 7b4c967..299a274 100644
                                    ds4_tokens *effective_prompt,
                                    char **loaded_path_out,
                                    uint8_t *loaded_ext_flags_out,
-@@ -11876,11 +12156,18 @@ static int kv_cache_try_load_text(server *s, server_slot *slot,
+@@ -11877,11 +12157,18 @@ static int kv_cache_try_load_text(server *s, server_slot *slot,
      if (loaded_path_out) *loaded_path_out = NULL;
      if (loaded_ext_flags_out) *loaded_ext_flags_out = 0;
      ds4_kvstore_load_result lr = {0};
@@ -615,10 +615,10 @@ index 7b4c967..299a274 100644
      if (ds4_session_has_vision_state(slot->session)) {
          ds4_session_invalidate(slot->session);
      }
-@@ -11888,6 +12175,12 @@ static int kv_cache_try_load_text(server *s, server_slot *slot,
-     int loaded = ds4_kvstore_try_load_text(&s->kv, s->engine, slot->session,
-                                            prompt_text, effective_prompt, &lr,
-                                            &hooks, responses_protocol);
+@@ -11889,6 +12176,12 @@ static int kv_cache_try_load_text(server *s, server_slot *slot,
+     int loaded = ds4_kvstore_try_load_text_bound(&s->kv, s->engine, slot->session,
+                                                 prompt_text, effective_prompt, &lr,
+                                                 &hooks, responses_protocol, bound);
 +    if (loaded > 0 && image_count > 0) {
 +        /* The payload covers the first `covered` images of this request and
 +         * nothing after them, so that is the whole of the session's image
@@ -628,24 +628,24 @@ index 7b4c967..299a274 100644
      pthread_mutex_unlock(&s->kv_mu);
      pthread_mutex_unlock(&s->inference_mu);
      if (loaded > 0) {
-@@ -11903,6 +12196,8 @@ static int kv_cache_try_load(server *s, server_slot *slot, const request *req,
-                              char **loaded_path_out,
-                              uint8_t *loaded_ext_flags_out) {
+@@ -11905,6 +12198,8 @@ static int kv_cache_try_load(server *s, server_slot *slot, const request *req,
+                              uint8_t *loaded_ext_flags_out,
+                              const ds4_kvstore_lookup_bound *bound) {
      return kv_cache_try_load_text(s, slot, req ? req->prompt_text : NULL,
 +                                  req ? req->images : NULL,
 +                                  req ? req->image_count : 0,
                                    effective_prompt,
                                    loaded_path_out,
                                    loaded_ext_flags_out,
-@@ -13733,6 +14028,7 @@ static void canonicalize_tool_checkpoint(server *s, server_slot *slot,
+@@ -13735,6 +14030,7 @@ static void canonicalize_tool_checkpoint(server *s, server_slot *slot,
          ds4_tokens effective = {0};
          int loaded = kv_cache_try_load_text(s, slot,
                                              rendered.ptr ? rendered.ptr : "",
 +                                            j->req.images, j->req.image_count,
-                                             &effective, &path, NULL, false);
-         if (loaded == 0) {
-             pthread_mutex_lock(&s->inference_mu);
-@@ -14358,7 +14654,7 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
+                                             &effective, &path, NULL, false,
+                                             /* No reject list here: this is the
+                                              * request's first lookup. */
+@@ -14363,7 +14659,7 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
                     heal_persists_live ? "token-text key: persist live prefix, accept byte-verified disk payload"
                                        : "visible key: skip forked evict-store, reject forked disk load");
      }
@@ -654,7 +654,7 @@ index 7b4c967..299a274 100644
          old_pos >= s->kv.opt.min_tokens &&
          (!responses_fork_heal || heal_persists_live)) {
          /* Loading a disk snapshot replaces the live Metal session.  Persist the
-@@ -14370,8 +14666,20 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
+@@ -14375,8 +14671,20 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
           * describes its own bytes, so the next owner of this conversation
           * matches it honestly and the departing client keeps a frontier
           * instead of rebuilding from zero. */
@@ -675,9 +675,9 @@ index 7b4c967..299a274 100644
 +     * from 884 t/s to 527 t/s.  Opening this again needs the marker-normalized
 +     * key and the tail splice, not just the identity. */
      if (!multimodal && cached == 0) {
-         /* A forked visible-keyed payload no longer ends the disk tier.
-          * Discarding it stays (0007's protection: the forked text is a byte
-@@ -14588,7 +14896,7 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
+         /* A forked visible-keyed payload no longer ends the disk tier, and it no
+          * longer destroys anything.  Owner ruling 2026-11-28 (design C11(c)): a
+@@ -14634,7 +14942,7 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
              return;
          }
          if (kv_cache_store_live_prefix(s, slot, prompt_for_sync,
@@ -686,7 +686,7 @@ index 7b4c967..299a274 100644
              cold_saved = true;
              kv_cache_slot_note_store(slot, cold_store_len);
              suppressed_continued_last = -1;
-@@ -14652,7 +14960,7 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
+@@ -14698,7 +15006,7 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
                 now_sec() - t0);
      if (cold_store_len == prompt_for_sync->len) {
          if (!multimodal && kv_cache_store_live_prefix(s, slot, prompt_for_sync,
@@ -695,7 +695,7 @@ index 7b4c967..299a274 100644
              cold_saved = true;
              kv_cache_slot_note_store(slot, cold_store_len);
              suppressed_continued_last = -1;
-@@ -17033,7 +17341,7 @@ int main(int argc, char **argv) {
+@@ -17077,7 +17385,7 @@ int main(int argc, char **argv) {
          server_log(DS4_LOG_KVCACHE,
                     "ds4-server: persisting resident KV cache before shutdown slot=%d tokens=%d",
                     i, tokens->len);
@@ -704,7 +704,7 @@ index 7b4c967..299a274 100644
      }
      server_close_resources(&s);
      return 0;
-@@ -25467,6 +25775,199 @@ static void test_deepseek41_live_result_order(void) {
+@@ -25534,6 +25842,199 @@ static void test_deepseek41_live_result_order(void) {
      pthread_mutex_destroy(&s.tool_mu);
  }
  
@@ -904,7 +904,7 @@ index 7b4c967..299a274 100644
  static void ds4_server_unit_tests_run(void) {
      test_deepseek41_server_stream();
      test_deepseek41_server_tools();
-@@ -25478,6 +25979,7 @@ static void ds4_server_unit_tests_run(void) {
+@@ -25545,6 +26046,7 @@ static void ds4_server_unit_tests_run(void) {
      test_server_image_embedding_cache();
      test_server_image_embedding_cache_thrash();
      test_vision_cache_mb_option();

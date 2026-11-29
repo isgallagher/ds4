@@ -1,5 +1,5 @@
 diff --git a/ds4_server.c b/ds4_server.c
-index 3864b36..03ff95c 100644
+index 122e54d..0329585 100644
 --- a/ds4_server.c
 +++ b/ds4_server.c
 @@ -10246,6 +10246,14 @@ typedef struct {
@@ -39,7 +39,27 @@ index 3864b36..03ff95c 100644
      memset(&st->images, 0, sizeof(st->images));
      st->valid = false;
      st->live_tokens = 0;
-@@ -11936,9 +11952,16 @@ static void kv_cache_maybe_store_prompt_tail(server *s, server_slot *slot,
+@@ -11922,6 +11938,19 @@ static bool kv_cache_store_live_prefix(server *s, server_slot *slot,
+                                            NULL, 0, NULL, allow_vision);
+ }
+ 
++/* The frontier length this request may trust as already on disk.  A held frontier
++ * deeper than this prompt is not coverage for it, so it is reported as cleared and
++ * the caller both voids it and prints: a conversation silently left behind its last
++ * checkpoint is the failure REQ-9 exists to ban.  Pure, so the rule is testable
++ * without a live session and a 9 GiB store. */
++static int kv_cache_prompt_tail_coverage(const server_slot *slot, int prompt_len,
++                                         int cold_saved_tokens, bool *cleared) {
++    int held = slot ? slot->neartail_last_store_tokens : 0;
++    if (cleared) *cleared = (held > prompt_len);
++    if (held > prompt_len) held = 0;
++    return held > cold_saved_tokens ? held : cold_saved_tokens;
++}
++
+ /* Persist an already reached prompt frontier before the new
+  * sampled reasoning/output can make its visible key differ from replay.
+  * The effective exact tokens remain in the payload; Responses prompt bytes
+@@ -11936,9 +11965,38 @@ static void kv_cache_maybe_store_prompt_tail(server *s, server_slot *slot,
          req->image_count > SERVER_MAX_IMAGES ||
          !req->prompt_text || !req->prompt_text[0] ||
          !prompt || prompt->len < s->kv.opt.min_tokens) return;
@@ -54,12 +74,34 @@ index 3864b36..03ff95c 100644
 +     * checkpoint at all (measured 2026-11-25: 100 minutes and 94,936 tokens of
 +     * prompt growth with no write and no line). */
 +    (void)cached;
-+    const int covered = slot->neartail_last_store_tokens > cold_saved_tokens
-+                            ? slot->neartail_last_store_tokens : cold_saved_tokens;
++    /* Coverage is a property of this conversation, never of the slot.  A frontier
++     * deeper than this prompt cannot be coverage for it -- every checkpoint is a
++     * prefix of the conversation that wrote it -- so a held value above the prompt
++     * belongs to an earlier owner of this slot, or to a history this client
++     * compacted away, and it must not suppress the write.
++     * Measured 2026-11-28: the slot remembered a 419,537-token frontier written at
++     * 18:10:57 by the conversation before it, so `prompt <= covered` held for a
++     * 255,963-token conversation across two hours and 191 turns.  No frontier was
++     * written and REQ-9's refusal line never ran, because the skip happens before
++     * the store; when the router evicted that session at 20:57:21 the conversation
++     * had nothing on disk but a 14,336-token cold file, and it rebuilt 241,540
++     * tokens in 429.626 s.  The `continued` ladder counter has been reset on a
++     * request that reuses nothing since 0012; the frontier counter never was, and
++     * that asymmetry is the whole defect. */
++    bool coverage_cleared = false;
++    const int covered = kv_cache_prompt_tail_coverage(slot, prompt->len,
++                                                     cold_saved_tokens,
++                                                     &coverage_cleared);
++    if (coverage_cleared) {
++        server_log(DS4_LOG_KVCACHE,
++                   "ds4-server: prompt frontier coverage cleared slot=%d held=%d prompt=%d reason=held-frontier-is-not-this-conversation",
++                   slot->id, slot->neartail_last_store_tokens, prompt->len);
++        slot->neartail_last_store_tokens = 0;
++    }
      uint32_t chunk = ds4_engine_prefill_chunk(s->engine);
      if (!chunk || covered < 0 || prompt->len <= covered ||
          (uint32_t)(prompt->len - covered) < chunk) return;
-@@ -11957,12 +11980,23 @@ static void kv_cache_maybe_store_prompt_tail(server *s, server_slot *slot,
+@@ -11957,12 +12015,23 @@ static void kv_cache_maybe_store_prompt_tail(server *s, server_slot *slot,
          if (!normalized) return;
          key_text = normalized;
      }
@@ -84,7 +126,7 @@ index 3864b36..03ff95c 100644
  }
  
  /* Select the disk key for the slot's current live checkpoint.  Returns the
-@@ -11986,9 +12020,22 @@ static char *kv_cache_visible_checkpoint(server *s, server_slot *slot,
+@@ -11986,9 +12055,22 @@ static char *kv_cache_visible_checkpoint(server *s, server_slot *slot,
          slot->responses_live.visible_text &&
          slot->responses_live.visible_text[0])
      {
@@ -109,7 +151,7 @@ index 3864b36..03ff95c 100644
      } else if (slot->thinking_live.valid &&
                 !slot->thinking_live.token_text_disk_key &&
                 slot->thinking_live.live_tokens == tokens->len &&
-@@ -12428,11 +12475,16 @@ typedef struct {
+@@ -12430,11 +12512,16 @@ typedef struct {
      int reuse_tokens;   /* live tokens reusable; 0 iff REUSE_NONE */
      size_t suffix_off;  /* text tiers: byte offset of the new suffix text */
      int matched_ids;    /* tool-output tiers: number of bound call ids */
@@ -127,7 +169,7 @@ index 3864b36..03ff95c 100644
      if (!s || !slot || !slot->session || !req) return pr;
      if (!ds4_session_checkpoint_valid(slot->session)) return pr;
      const ds4_tokens *live = ds4_session_tokens(slot->session);
-@@ -12477,6 +12529,7 @@ static slot_reuse slot_probe_reuse_locked(server *s, server_slot *slot,
+@@ -12479,6 +12566,7 @@ static slot_reuse slot_probe_reuse_locked(server *s, server_slot *slot,
                          pr.kind = REUSE_RESPONSES_VISIBLE;
                          pr.reuse_tokens = live_pos;
                          pr.suffix_off = lens[i];
@@ -135,7 +177,7 @@ index 3864b36..03ff95c 100644
                          free(vkey);
                          return pr;
                      }
-@@ -14588,6 +14641,14 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
+@@ -14593,6 +14681,14 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
          }
          live_materialized = true;
          cache_source = "responses-visible";
@@ -150,7 +192,7 @@ index 3864b36..03ff95c 100644
          responses_live_continuation = true;
          responses_live_match = "visible-prefix";
          if (responses_live_matches_request(s, slot,
-@@ -22683,6 +22744,57 @@ static void test_responses_stateless_tool_replay_requires_reasoning(void) {
+@@ -22723,6 +22819,57 @@ static void test_responses_stateless_tool_replay_requires_reasoning(void) {
      pthread_mutex_destroy(&s.tool_mu);
  }
  
@@ -208,11 +250,57 @@ index 3864b36..03ff95c 100644
  static void test_responses_visible_suffix_matches_client_replay(void) {
      request r;
      request_init(&r, REQ_CHAT, 128);
-@@ -26324,6 +26436,7 @@ static void ds4_server_unit_tests_run(void) {
+@@ -22758,6 +22905,44 @@ static void test_responses_visible_suffix_matches_client_replay(void) {
+ /* Parse and render both final-answer replay forms with retained images.
+  * Divergent checkpoint tokens and image token positions force the visible tier,
+  * as after a successful tool-output-ID continuation in the live reproduction. */
++/* A frontier counter is a promise about one conversation, not about a slot. The
++ * 2026-11-28 defect: slot 0 remembered a 419,537-token frontier written by the
++ * conversation before it, and a 255,963-token conversation then ran two hours and
++ * 191 turns without one checkpoint, silently, because the held value suppressed the
++ * write before the store could refuse it. */
++static void test_prompt_tail_coverage_is_the_conversations_own(void) {
++    server_slot slot = {0};
++    bool cleared = true;
++
++    /* A held frontier deeper than this prompt belongs to somebody else. Coverage is
++     * void and the caller is told, so it can both clear the counter and print. */
++    slot.neartail_last_store_tokens = 419537;
++    TEST_ASSERT(kv_cache_prompt_tail_coverage(&slot, 255963, 0, &cleared) == 0);
++    TEST_ASSERT(cleared);
++
++    /* A held frontier below the prompt is this conversation's own coverage, and it
++     * holds. This is the half that keeps a per-turn write storm away. */
++    slot.neartail_last_store_tokens = 100000;
++    cleared = false;
++    TEST_ASSERT(kv_cache_prompt_tail_coverage(&slot, 255963, 0, &cleared) == 100000);
++    TEST_ASSERT(!cleared);
++
++    /* Equal counts as covered: a replay of the same prompt writes nothing new. */
++    slot.neartail_last_store_tokens = 255963;
++    TEST_ASSERT(kv_cache_prompt_tail_coverage(&slot, 255963, 0, &cleared) == 255963);
++    TEST_ASSERT(!cleared);
++
++    /* The cold prefix this request saved is coverage on its own. */
++    slot.neartail_last_store_tokens = 0;
++    TEST_ASSERT(kv_cache_prompt_tail_coverage(&slot, 255963, 50000, &cleared) == 50000);
++    TEST_ASSERT(!cleared);
++
++    /* And the deeper of the two still wins, as it did before. */
++    slot.neartail_last_store_tokens = 120000;
++    TEST_ASSERT(kv_cache_prompt_tail_coverage(&slot, 255963, 50000, &cleared) == 120000);
++    TEST_ASSERT(!cleared);
++}
++
+ static void test_qwen_responses_final_replay_visible_frontier(void) {
+     server s = {0};
+     pthread_mutex_init(&s.tool_mu, NULL);
+@@ -26364,6 +26549,8 @@ static void ds4_server_unit_tests_run(void) {
      test_responses_live_tail_renders_tool_outputs_only();
      test_responses_tool_output_id_validation();
      test_responses_stateless_tool_replay_requires_reasoning();
 +    test_visible_checkpoint_keys_disk_by_replayed_rendering();
++    test_prompt_tail_coverage_is_the_conversations_own();
      test_responses_visible_suffix_matches_client_replay();
      test_qwen_responses_final_replay_visible_frontier();
      test_exact_dsml_tool_replay_can_be_disabled();

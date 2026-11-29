@@ -76,6 +76,8 @@ So the miss is the **first *text* turn after a run of *tool-call* turns**, and `
 
 **To run it:** restart the server with `DS4_CACHE_MISS_DEBUG=1` in its environment (operator-controlled; do not restart without the go), drive one miss (tool calls → final text turn), then `grep CACHEMISS_DEBUG <log>`. The `first_diff=` line and the `!=` rows name the divergent item exactly.
 
+**Second call site, added 2026-11-29 (`0012`/B11, same env gate):** the window now also prints where a **disk checkpoint** forks from the request that just loaded it, tagged `where=disk-fork` (`stored=` instead of `live=`, because the two histories are the stored payload and the request). The live-tier window answers "why did the resident KV not match"; this one answers "why did the file on disk not match", which is the question the re-prefill cost actually turns on — measured 2026-11-28, one conversation forked the same 382,563-token file at token 340,406 twice, and the fork line gave the depth with no content, so nothing could be concluded from it. The live-tier site keeps its own inline loop rather than calling the shared helper: editing `0003` would re-anchor `0004`–`0020` for no functional gain. The helper's own header line is the self-check — `stored_len` equals the fork line's `loaded=` — so a probe reading the wrong history says so on its first line.
+
 **NOT yet done (do not assume it is):**
 - [x] Debug log at the mismatch site (built, `c13f616`).
 - [x] Live miss captured through the probe — done 2026-10-06 (`force_http.py` fork repro; `server-capture.log` shows `reason=token-mismatch` + the ±32 window naming the fork). See `RESPONSES_REPLAY_MISS_TEST.md` § Calibration.

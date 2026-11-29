@@ -1,38 +1,64 @@
+diff --git a/ds4_server.c b/ds4_server.c
+index d5da340..13ea6ba 100644
 --- a/ds4_server.c
 +++ b/ds4_server.c
-@@ -11799,6 +11799,31 @@
-     pthread_mutex_unlock(&s->inference_mu);
+@@ -11780,32 +11780,32 @@ static void kv_cache_slot_restore_suppressed(server_slot *slot,
+     }
  }
  
-+/* A cancelled prefill is not a corrupt checkpoint.  The sync failed because the
-+ * client went away, so the payload on disk is still byte-valid and is the
-+ * cheapest recovery available to the next request -- which is often the resend
-+ * that follows the very same interrupt.  Keep the payload, but run the session
-+ * and schedule bookkeeping exactly as the failure path does today: the live
-+ * session is mid-sync and must not be treated as a usable frontier.  Observed
-+ * 2026-11-01 10:16: the file that had just served a 65,536-token hit was
-+ * unlinked after a cancelled prefill, so the next request could only resume at
-+ * 30,985 tokens and re-prefilled 112,866 (~5 min).  Every interrupt made the
-+ * cache permanently worse, which is the escalation this function exists to stop. */
+-/* Drop a disk payload this request could not use, with the live state loaded
+- * from it.  The reason names the decision site, because the sites mean
+- * different things to an operator: a forked payload is a deliberate policy
+- * discard of a checkpoint that is still valid for its own owner, a sync
+- * failure is an engine error, and a cancelled job is a client that stopped
+- * reading.  One label for all three made a cancelled turn read like cache
+- * corruption. */
+-static void kv_cache_discard_disk_entry(server *s, server_slot *slot,
+-                                        const char *path,
+-                                        const char *reason) {
+-    if (!s || !slot || !path) return;
+-    pthread_mutex_lock(&s->kv_mu);
+-    if (unlink(path) == 0) {
++/* A request does not delete a checkpoint.  Owner ruling 2026-11-28: a file leaves
++ * the disk for two reasons only -- the store ran out of room under
++ * --kv-disk-space-mb, or the startup sweep found a header this build can never
++ * load (version, payload format, provenance frame, unreadable).  Everything else
++ * is a miss, and a miss leaves the file for the rendering that wrote it.  The
++ * first site this applied to was a cancelled prefill: the sync failed because the
++ * client went away, so the payload stayed byte-valid and was the cheapest
++ * recovery available to the resend that follows the same interrupt.  Observed
++ * 2026-11-01 10:16: the file that had just served a 65,536-token hit was unlinked
++ * after a cancelled prefill, so the next request could only resume at 30,985
++ * tokens and re-prefilled 112,866 (~5 min).  Every interrupt made the cache
++ * permanently worse.  The session and schedule bookkeeping still run here, because
++ * a mid-sync session is not a usable frontier. */
 +static void kv_cache_keep_disk_entry(server *s, server_slot *slot,
 +                                     const char *path, const char *reason) {
 +    if (!s || !slot) return;
 +    if (path)
-+        server_log(DS4_LOG_KVCACHE,
+         server_log(DS4_LOG_KVCACHE,
+-                   "ds4-server: kv cache discarded reason=%s file=%s",
 +                   "ds4-server: kv cache entry kept reason=%s file=%s",
-+                   reason, path);
-+    slot->continued_last_store_tokens = 0;
+                    reason, path);
+-    } else if (errno != ENOENT) {
+-        server_log(DS4_LOG_WARNING,
+-                   "ds4-server: kv cache failed to discard entry (%s) file=%s: %s",
+-                   reason, path, strerror(errno));
+-    }
+-    pthread_mutex_unlock(&s->kv_mu);
+     slot->continued_last_store_tokens = 0;
+-    pthread_mutex_lock(&s->inference_mu);
+-    ds4_session_invalidate(slot->session);
+-    pthread_mutex_unlock(&s->inference_mu);
 +    if (slot->session) {
 +        pthread_mutex_lock(&s->inference_mu);
 +        ds4_session_invalidate(slot->session);
 +        pthread_mutex_unlock(&s->inference_mu);
 +    }
-+}
-+
+ }
+ 
  static void kv_cache_maybe_store_continued(server *s, server_slot *slot) {
-     if (!s || !slot) return;
-     kv_disk_cache *kc = &s->kv;
-@@ -14524,16 +14549,17 @@
+@@ -14580,16 +14580,22 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
              ds4_session_set_display_progress(slot->session, NULL, NULL);
              kv_cache_slot_restore_suppressed(slot, suppressed_continued_last,
                                               cold_store_len);
@@ -49,13 +75,18 @@
                  trace_event(s, trace_id, "cancelled during prefill");
                  return;
              }
-+            kv_cache_discard_disk_entry(s, slot, disk_cache_path,
-+                                        "cold-prefix-sync-failed");
++            /* Kept, not deleted (owner ruling 2026-11-28): a request never
++             * destroys a checkpoint.  A failed sync is an engine outcome --
++             * context overflow, a graph the session could not take -- and the
++             * file is proven byte-valid by the loader before this point is
++             * reachable.  Only capacity and the startup sweep remove a file. */
++            kv_cache_keep_disk_entry(s, slot, disk_cache_path,
++                                     "cold-prefix-sync-failed");
 +            free(disk_cache_path);
              trace_event(s, trace_id, "prefill failed: %s", err);
              send_prefill_failure_response(s, j, &progress, ctx_span, req_flags, err);
              return;
-@@ -14562,16 +14588,17 @@
+@@ -14618,16 +14624,20 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
          ds4_session_set_display_progress(slot->session, NULL, NULL);
          kv_cache_slot_restore_suppressed(slot, suppressed_continued_last,
                                           cold_store_len);
@@ -72,8 +103,11 @@
              trace_event(s, trace_id, "cancelled during prefill");
              return;
          }
-+        kv_cache_discard_disk_entry(s, slot, disk_cache_path,
-+                                    "prompt-sync-failed");
++        /* Kept, for the same reason as the cold-prefix site: the payload is
++         * valid, the sync is what failed, and the next request may sync it
++         * fine.  The failure still reaches the client as a prefill failure. */
++        kv_cache_keep_disk_entry(s, slot, disk_cache_path,
++                                 "prompt-sync-failed");
 +        free(disk_cache_path);
          trace_event(s, trace_id, "prefill failed: %s", err);
          send_prefill_failure_response(s, j, &progress, ctx_span, req_flags, err);

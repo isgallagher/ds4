@@ -1,3 +1,40 @@
+diff --git a/docs/KV_PROFILE_ISOLATION.md b/docs/KV_PROFILE_ISOLATION.md
+index 75ac785..0f7fd55 100644
+--- a/docs/KV_PROFILE_ISOLATION.md
++++ b/docs/KV_PROFILE_ISOLATION.md
+@@ -51,6 +51,32 @@ search for `rope`, `yarn`, `rotary`, `mscale` across `ds4_server.c` and
+ `ds4_kvstore.c` returns zero hits: nothing in the server or the store path knows
+ the setting exists.
+ 
++### 1a. What the frame digest covers now (patch `0020`, and the 2026-11-29 additions)
++
++`kv_cache_frame_id` (`ds4_server.c`) hashes the rope frame bytes, the model id, the
++routed-expert quantization, the context, the model file size and its GGUF header
++into a 24-bit id stored in header bytes 21-23. The startup sweep deletes any file
++whose id differs, so a shared directory is a warmth question, not a correctness one.
++
++**Two settings were missing from that list until 2026-11-29, and both are in now:**
++
++- **The compartment format.** A checkpoint is now a *manifest* (`KV_CACHE_VERSION`
++  stays 2 for a whole-payload file; `DS4_KVSTORE_VERSION_MANIFEST` is 3), and the
++  sweep accepts **only version 3**. Every version-2 file in the directory is deleted
++  at the first start of a manifest build — the sacrifice the owner accepted on
++  2026-11-29, so the profile stores are wiped once rather than twice.
++- **The drift-patch flags.** `ds4_gpu_drift_flags()` (`ds4_metal.m`) packs the five
++  env settings and the tensor-API capability into one word, and that word goes into
++  the digest. It is the same word the shader library is compiled from and the same
++  one the startup line prints, so a checkpoint can never be accepted under one rule
++  and rejected under another. Booting with `DS4_METAL_MATH_SAFE=1` therefore wipes a
++  store built without it — as it should: the rows are different numbers.
++
++The startup line reports both: `kv cache sweep ... version=3 ... removed=N ...
++segments=N orphan_segments=N`, and `ds4: drift-patch flags packed for the checkpoint
++frame: 0xNN`.
++
++
+ ## 2. Why the setting changes the payload
+ 
+ `qwen4_rope_configure` (`ds4.c:6976-7002`) reads `DS4_QWEN4_YARN_FACTOR` and,
 diff --git a/ds4.c b/ds4.c
 index 7d82145..7237073 100644
 --- a/ds4.c
@@ -665,7 +702,7 @@ index 7d82145..7237073 100644
      if (!s || !fp) {
          payload_set_err(err, errlen, "invalid session payload load");
 diff --git a/ds4.h b/ds4.h
-index d765600..2f061ed 100644
+index d765600..c7e3bc1 100644
 --- a/ds4.h
 +++ b/ds4.h
 @@ -262,6 +262,10 @@ uint64_t ds4_engine_hidden_f32_values(ds4_engine *e);
@@ -679,10 +716,26 @@ index d765600..2f061ed 100644
  int ds4_engine_vision_encode_file(ds4_engine *e,
                                    const char *path,
                                    ds4_vision_embedding *out,
-@@ -669,6 +673,11 @@ int ds4_session_eval_output_head_from_hc(ds4_session *s,
+@@ -669,6 +673,27 @@ int ds4_session_eval_output_head_from_hc(ds4_session *s,
  #define DS4_SESSION_PAYLOAD_MAGIC UINT32_C(0x34565344) /* "DSV4" */
  #define DS4_SESSION_PAYLOAD_VERSION UINT32_C(2)
  #define DS4_SESSION_PAYLOAD_U32_FIELDS 13u
++
++/* The shader-library settings that change the numbers a checkpoint holds, packed
++ * into one word.  ds4_gpu_drift_flags() in the GPU layer is the only place that
++ * computes them: the same word compiles the shader, prints the startup line, and
++ * enters the store's provenance frame digest.  A second copy of that arithmetic
++ * could disagree with the macros the shader was built from, which is worse for the
++ * store than not covering them at all.  See ds4_metal.m for why the two defaults
++ * that ship on are read differently from the three that ship off. */
++#define DS4_DRIFT_FLAG_HC_STABLE       (1ull << 0)
++#define DS4_DRIFT_FLAG_NORM_UNIFY      (1ull << 1)
++#define DS4_DRIFT_FLAG_KV_RAW_F32      (1ull << 2)
++#define DS4_DRIFT_FLAG_ROPE_EXP2_LOG2  (1ull << 3)
++#define DS4_DRIFT_FLAG_MATH_SAFE       (1ull << 4)
++#define DS4_DRIFT_FLAG_TENSOR_MATMUL   (1ull << 5)   /* device capability, not env */
++
++uint64_t ds4_gpu_drift_flags(void);
 +/* The compartment row loader needs the predictor prefix, which is not part of the
 + * fixed header: h[0..12] mirrors the payload header and these two slots carry it. */
 +#define DS4_QWEN4_PAYLOAD_HEADER_MTP_ROWS 13u
@@ -691,7 +744,7 @@ index d765600..2f061ed 100644
  #define DS4_SESSION_LAYER_PAYLOAD_MAGIC UINT32_C(0x4c565344) /* "DSVL" */
  #define DS4_SESSION_LAYER_PAYLOAD_VERSION UINT32_C(1)
  #define DS4_SESSION_LAYER_PAYLOAD_U32_FIELDS 14u
-@@ -681,6 +690,36 @@ int ds4_session_write_staged_payload(const ds4_session_payload_file *payload,
+@@ -681,6 +706,36 @@ int ds4_session_write_staged_payload(const ds4_session_payload_file *payload,
  void ds4_session_payload_file_free(ds4_session_payload_file *payload);
  int ds4_session_save_payload(ds4_session *s, FILE *fp, char *err, size_t errlen);
  int ds4_session_load_payload(ds4_session *s, FILE *fp, uint64_t payload_bytes, char *err, size_t errlen);
@@ -743,7 +796,7 @@ index d43717f..0b79f6d 100644
      opt(fp, c, "--tool-memory-max-ids N", "Exact tool-call IDs kept in RAM. Default: 100000");
      fputc('\n', fp);
 diff --git a/ds4_kvstore.c b/ds4_kvstore.c
-index 27305f2..40ce51a 100644
+index 27305f2..e5e4e45 100644
 --- a/ds4_kvstore.c
 +++ b/ds4_kvstore.c
 @@ -25,7 +25,7 @@
@@ -1135,7 +1188,7 @@ index 27305f2..40ce51a 100644
              kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
                      "%s: kv cache evicted reason=disk-cache-full tokens=%u hits=%u size=%.2f MiB file=%s",
                      kv_log_name(kc),
-@@ -583,20 +858,208 @@ void ds4_kvstore_evict(ds4_kvstore *kc, const ds4_tokens *live,
+@@ -583,20 +858,214 @@ void ds4_kvstore_evict(ds4_kvstore *kc, const ds4_tokens *live,
                      e.hits,
                      (double)e.file_size / (1024.0 * 1024.0),
                      e.path ? e.path : "?");
@@ -1245,8 +1298,14 @@ index 27305f2..40ce51a 100644
 +            continue;
 +        }
 +        const char *why = NULL;
-+        if (h[3] != (uint8_t)KV_CACHE_VERSION && h[3] != (uint8_t)DS4_KVSTORE_VERSION_MANIFEST)
-+            { why = "version"; n_version++; }
++        /* Only a manifest is restorable by this build.  A whole-payload file still
++         * parses -- the reader accepts both envelopes, and ds4-agent writes
++         * whole-payload files -- but the compartment format changed what a
++         * checkpoint is made of and the drift-flag frame changed what the rows
++         * mean, so the store this build inherits is the store it must not read.
++         * Owner ruling 2026-11-29: sacrifice the current cache files, once, for
++         * both changes. */
++        if (h[3] != (uint8_t)DS4_KVSTORE_VERSION_MANIFEST) { why = "version"; n_version++; }
 +        else if (h[20] != (uint8_t)KV_CACHE_PAYLOAD_ABI) { why = "payload-abi"; n_abi++; }
 +        else if (((uint32_t)h[21] | ((uint32_t)h[22] << 8) | ((uint32_t)h[23] << 16)) !=
 +                 (kc->frame_id & 0xffffffu)) { why = "frame"; n_frame++; }
@@ -1334,7 +1393,7 @@ index 27305f2..40ce51a 100644
 +    kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
 +            "%s: kv cache sweep dir=%s mode=%s version=%u payload_abi=%u frame=%06x removed=%d would_remove=%d kept=%d segments=%d orphan_segments=%d freed=%llu bytes (%.2f GiB) (unreadable=%d bad-magic=%d version=%d payload-abi=%d frame=%d index=%d)",
 +            kv_log_name(kc), kc->dir, kc->sweep_enforce ? "enforce" : "report-only",
-+            (unsigned)KV_CACHE_VERSION,
++            (unsigned)DS4_KVSTORE_VERSION_MANIFEST,
 +            (unsigned)KV_CACHE_PAYLOAD_ABI, (unsigned)(kc->frame_id & 0xffffffu), removed, would, kept,
 +            n_segment, n_orphan,
 +            (unsigned long long)*freed,
@@ -1349,7 +1408,7 @@ index 27305f2..40ce51a 100644
                        const char *log_name,
                        void (*log)(void *ud, ds4_kvstore_log_type type, const char *msg),
                        void *log_ud) {
-@@ -615,15 +1078,23 @@ bool ds4_kvstore_open(ds4_kvstore *kc, const char *dir, uint64_t budget_mb,
+@@ -615,15 +1084,23 @@ bool ds4_kvstore_open(ds4_kvstore *kc, const char *dir, uint64_t budget_mb,
      kc->dir = kv_xstrdup(dir);
      if (budget_mb == 0) budget_mb = DS4_KVSTORE_DEFAULT_MB;
      kc->budget_bytes = budget_mb * 1024ull * 1024ull;
@@ -1376,7 +1435,7 @@ index 27305f2..40ce51a 100644
              kc->opt.min_tokens,
              kc->opt.cold_max_tokens,
              kc->opt.continued_interval_tokens,
-@@ -925,12 +1396,14 @@ static bool kv_cache_existing_compatible(ds4_kvstore *kc, const char *path,
+@@ -925,12 +1402,14 @@ static bool kv_cache_existing_compatible(ds4_kvstore *kc, const char *path,
                                           const char sha[41],
                                           const char *text, size_t text_len,
                                           int model_id, int quant_bits, int ctx_size) {
@@ -1393,7 +1452,7 @@ index 27305f2..40ce51a 100644
                        e.ctx_size <= (uint32_t)ctx_size &&
                        kv_cache_file_text_matches(path, sha, text, text_len);
      ds4_kvstore_entry_free(&e);
-@@ -992,6 +1465,7 @@ static void kv_cache_rewrite_trailer(ds4_kvstore *kc, const char *path,
+@@ -992,6 +1471,7 @@ static void kv_cache_rewrite_trailer(ds4_kvstore *kc, const char *path,
                                                hooks->extra_ext_flags),
                                      hdr.tokens, hdr.hits, hdr.ctx_size,
                                      hdr.created_at, now, hdr.payload_bytes);
@@ -1401,7 +1460,7 @@ index 27305f2..40ce51a 100644
              ok = fseeko(fp, 0, SEEK_SET) == 0 &&
                   fwrite(h, 1, sizeof(h), fp) == sizeof(h) &&
                   fflush(fp) == 0;
-@@ -1007,12 +1481,21 @@ static void kv_cache_rewrite_trailer(ds4_kvstore *kc, const char *path,
+@@ -1007,12 +1487,21 @@ static void kv_cache_rewrite_trailer(ds4_kvstore *kc, const char *path,
   * 16 GiB per resident session, and at most two per session. Existing atomic
   * publication completes before pruning.
   * A replacement temporarily needs room for both old and new published files. */
@@ -1423,7 +1482,7 @@ index 27305f2..40ce51a 100644
      for (;;) {
          errno = 0;
          de = readdir(dir);
-@@ -1021,12 +1504,54 @@ static bool kv_cache_refresh_checked(ds4_kvstore *kc) {
+@@ -1021,12 +1510,54 @@ static bool kv_cache_refresh_checked(ds4_kvstore *kc) {
          if (!ds4_kvstore_sha_hex_name(de->d_name, sha)) continue;
          char *path = ds4_kvstore_path_join(kc->dir, de->d_name);
          ds4_kvstore_entry entry = {0};
@@ -1480,7 +1539,7 @@ index 27305f2..40ce51a 100644
      return ok;
  }
  
-@@ -1050,6 +1575,580 @@ static bool kv_cache_tail_promote(const char *path, uint8_t reason) {
+@@ -1050,6 +1581,580 @@ static bool kv_cache_tail_promote(const char *path, uint8_t reason) {
      return ok;
  }
  
@@ -2061,7 +2120,7 @@ index 27305f2..40ce51a 100644
  bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
                                          ds4_engine *engine,
                                          ds4_session *session,
-@@ -1132,7 +2231,6 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
+@@ -1132,7 +2237,6 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
              ds4_kvstore_entry entry = {0};
              bool compatible = ds4_kvstore_read_entry_file(path, sha, &entry) &&
                  entry.model_id == (uint8_t)model_id &&
@@ -2069,7 +2128,7 @@ index 27305f2..40ce51a 100644
                  entry.ctx_size <= (uint32_t)ds4_session_ctx(session) &&
                  kv_cache_file_text_matches(path, sha, text, text_len);
              ds4_kvstore_entry_free(&entry);
-@@ -1225,7 +2323,6 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
+@@ -1225,7 +2329,6 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
          .model_id = (uint8_t)model_id,
          .quant_bits = (uint8_t)quant_bits,
          .ctx_size = (uint32_t)ds4_session_ctx(session),
@@ -2077,7 +2136,7 @@ index 27305f2..40ce51a 100644
      };
      /* One admission rule for every checkpoint, the frontier included: the store
       * fills to --kv-disk-space-mb and the exit order then frees room. There is
-@@ -1295,6 +2392,7 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
+@@ -1295,6 +2398,7 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
                              (uint32_t)store_tokens.len, 0,
                              (uint32_t)ds4_session_ctx(session),
                              now, now, payload_bytes);
@@ -2085,7 +2144,7 @@ index 27305f2..40ce51a 100644
      uint8_t tb[4];
      ds4_kvstore_le_put32(tb, (uint32_t)text_len);
      uint64_t trailer_bytes = 0;
-@@ -1444,6 +2542,7 @@ static bool kv_text_path_excluded(const ds4_kvstore_lookup_bound *bound,
+@@ -1444,6 +2548,7 @@ static bool kv_text_path_excluded(const ds4_kvstore_lookup_bound *bound,
  int ds4_kvstore_find_text_prefix_bound(ds4_kvstore *kc, const char *prompt_text,
                                         int model_id, int quant_bits, int ctx_size,
                                         const ds4_kvstore_lookup_bound *bound) {
@@ -2093,7 +2152,7 @@ index 27305f2..40ce51a 100644
      if (!prompt_text) return -1;
      const size_t prompt_bytes = strlen(prompt_text);
      kv_cache_refresh(kc);
-@@ -1458,7 +2557,6 @@ int ds4_kvstore_find_text_prefix_bound(ds4_kvstore *kc, const char *prompt_text,
+@@ -1458,7 +2563,6 @@ int ds4_kvstore_find_text_prefix_bound(ds4_kvstore *kc, const char *prompt_text,
          if ((int)e->tokens < kc->opt.min_tokens) continue;
          if (e->model_id != (uint8_t)model_id) continue;
          if ((uint32_t)ctx_size < e->ctx_size) continue;
@@ -2101,7 +2160,7 @@ index 27305f2..40ce51a 100644
          cand[n++] = (kv_text_candidate){ e->text_bytes, i };
      }
      qsort(cand, (size_t)n, sizeof(cand[0]), kv_text_candidate_cmp);
-@@ -1507,6 +2605,74 @@ int ds4_kvstore_try_load_text(ds4_kvstore *kc,
+@@ -1507,6 +2611,74 @@ int ds4_kvstore_try_load_text(ds4_kvstore *kc,
                                             responses_protocol, NULL);
  }
  
@@ -2176,7 +2235,7 @@ index 27305f2..40ce51a 100644
  int ds4_kvstore_try_load_text_bound(ds4_kvstore *kc,
                                      ds4_engine *engine,
                                      ds4_session *session,
-@@ -1539,7 +2705,9 @@ int ds4_kvstore_try_load_text_bound(ds4_kvstore *kc,
+@@ -1539,7 +2711,9 @@ int ds4_kvstore_try_load_text_bound(ds4_kvstore *kc,
      uint32_t text_bytes = 0;
      ds4_kvstore_entry hdr = {0};
      const char *fail_reason = "invalid header";
@@ -2187,7 +2246,7 @@ index 27305f2..40ce51a 100644
      char *cached_text = NULL;
      if (header_ok) {
          if (hdr.model_id != (uint8_t)model_id) {
-@@ -1550,7 +2718,10 @@ int ds4_kvstore_try_load_text_bound(ds4_kvstore *kc,
+@@ -1550,7 +2724,10 @@ int ds4_kvstore_try_load_text_bound(ds4_kvstore *kc,
              fail_reason = "cached text is longer than prompt";
          } else {
              cached_text = kv_xmalloc((size_t)text_bytes + 1);
@@ -2199,7 +2258,7 @@ index 27305f2..40ce51a 100644
                  header_ok = false;
                  fail_reason = "truncated cached text";
              } else {
-@@ -1587,14 +2758,15 @@ int ds4_kvstore_try_load_text_bound(ds4_kvstore *kc,
+@@ -1587,14 +2764,15 @@ int ds4_kvstore_try_load_text_bound(ds4_kvstore *kc,
          fclose(fp);
          free(cached_text);
          free(path);
@@ -2218,7 +2277,7 @@ index 27305f2..40ce51a 100644
      {
          const ds4_tokens *loaded_tokens = ds4_session_tokens(session);
          if (loaded_tokens && loaded_tokens->len == (int)hdr.tokens) {
-@@ -1647,6 +2819,14 @@ int ds4_kvstore_try_load_text_bound(ds4_kvstore *kc,
+@@ -1647,6 +2825,14 @@ int ds4_kvstore_try_load_text_bound(ds4_kvstore *kc,
          } else {
              ds4_session_invalidate(session);
              unlink(path);
@@ -2233,7 +2292,7 @@ index 27305f2..40ce51a 100644
              kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
                      "%s: kv cache discarded corrupt text-prefix payload%s%s %s",
                      kv_log_name(kc),
-@@ -1689,6 +2869,7 @@ int ds4_kvstore_try_load_text_bound(ds4_kvstore *kc,
+@@ -1689,6 +2875,7 @@ int ds4_kvstore_try_load_text_bound(ds4_kvstore *kc,
      }
      free(cached_text);
      free(path);
@@ -2426,11 +2485,84 @@ index 89052ca..cc3fcbe 100644
  char *ds4_kvstore_path_join(const char *dir, const char *name);
  char *ds4_kvstore_path_for_sha(ds4_kvstore *kc, const char sha[41]);
  void ds4_kvstore_le_put32(uint8_t *p, uint32_t v);
+diff --git a/ds4_metal.m b/ds4_metal.m
+index e970477..6846565 100644
+--- a/ds4_metal.m
++++ b/ds4_metal.m
+@@ -2778,6 +2778,39 @@ static int ds4_gpu_env_bool(const char *name) {
+     return 1;
+ }
+ 
++/* The settings that change what the shader library computes, in one place.
++ *
++ * These are the reason a checkpoint can be restored at all: a different set of
++ * drift patches means different numbers for the same tokens, and a checkpoint
++ * written under one set and read under the other resumes into a model that agrees
++ * with nothing. The store's provenance frame digest covered the rope mapping, the
++ * model, the quantization and the context; it did not cover these. Owner ruling
++ * 2026-11-29 adds them, in the same bump as the compartment format, so the store
++ * is wiped once instead of twice.
++ *
++ * The defaults are not uniform, and the rule below is the loader's own: the two
++ * that ship on are tested against "unset reads as -1", the three that ship off
++ * are tested for an explicit true. A digest computed by a second copy of this
++ * arithmetic could disagree with the macros the shader was built from, which is
++ * worse than not covering them at all -- so the loader reads these bits instead of
++ * recomputing them, and the print line and the digest can never disagree.
++ *
++ * DS4_DRIFT_FLAG_TENSOR_MATMUL is not an env setting: it is a capability of the
++ * device and the OS, settled during GPU init. It belongs in the digest for the
++ * same reason -- it selects a different matmul path -- and it is why the digest
++ * must be computed after the engine is created, which is where the server does it.
++ */
++uint64_t ds4_gpu_drift_flags(void) {
++    uint64_t bits = 0;
++    if (ds4_gpu_env_bool("DS4_METAL_HC_STABLE") != 0)           bits |= DS4_DRIFT_FLAG_HC_STABLE;
++    if (ds4_gpu_env_bool("DS4_METAL_NORM_RSQRT_DISABLE") != 0)  bits |= DS4_DRIFT_FLAG_NORM_UNIFY;
++    if (ds4_gpu_env_bool("DS4_METAL_KV_RAW_F32") > 0)           bits |= DS4_DRIFT_FLAG_KV_RAW_F32;
++    if (ds4_gpu_env_bool("DS4_METAL_ROPE_EXP2_LOG2") > 0)       bits |= DS4_DRIFT_FLAG_ROPE_EXP2_LOG2;
++    if (ds4_gpu_env_bool("DS4_METAL_MATH_SAFE") > 0)            bits |= DS4_DRIFT_FLAG_MATH_SAFE;
++    if (g_metal4_tensor_api_enabled)                            bits |= DS4_DRIFT_FLAG_TENSOR_MATMUL;
++    return bits;
++}
++
+ static uint64_t ds4_gpu_env_u64(const char *name,
+                                 uint64_t    fallback,
+                                 uint64_t    min_value,
+@@ -7036,11 +7069,14 @@ int ds4_gpu_init(void) {
+             fprintf(stderr, "ds4: Metal 4 tensor API enabled for Tensor kernels\n");
+         }
+ 
+-        const int drift_hc_stable        = ds4_gpu_env_bool("DS4_METAL_HC_STABLE")          != 0; // default ON
+-        const int drift_norm_unify       = ds4_gpu_env_bool("DS4_METAL_NORM_RSQRT_DISABLE") != 0; // default ON
+-        const int drift_kv_raw_f32       = ds4_gpu_env_bool("DS4_METAL_KV_RAW_F32")         >  0; // default OFF
+-        const int drift_rope_exp2_log2   = ds4_gpu_env_bool("DS4_METAL_ROPE_EXP2_LOG2")     >  0; // default OFF
+-        const int drift_math_safe        = ds4_gpu_env_bool("DS4_METAL_MATH_SAFE")          >  0; // default OFF
++        /* One source of truth: the same bits the store hashes into its provenance
++         * frame, read back out into the macros the shader is compiled with. */
++        const uint64_t drift_bits = ds4_gpu_drift_flags();
++        const int drift_hc_stable  = (drift_bits & DS4_DRIFT_FLAG_HC_STABLE) != 0;
++        const int drift_norm_unify = (drift_bits & DS4_DRIFT_FLAG_NORM_UNIFY) != 0;
++        const int drift_kv_raw_f32 = (drift_bits & DS4_DRIFT_FLAG_KV_RAW_F32) != 0;
++        const int drift_rope_exp2_log2 = (drift_bits & DS4_DRIFT_FLAG_ROPE_EXP2_LOG2) != 0;
++        const int drift_math_safe  = (drift_bits & DS4_DRIFT_FLAG_MATH_SAFE) != 0;
+         g_metal_math_safe = drift_math_safe;
+ 
+         if (drift_math_safe) {
+@@ -7076,6 +7112,8 @@ int ds4_gpu_init(void) {
+                 drift_rope_exp2_log2 ? "on"  : "off",
+                 drift_math_safe      ? "on"  : "off",
+                 g_metal4_tensor_api_enabled ? "on" : "off");
++        fprintf(stderr, "ds4: drift-patch flags packed for the checkpoint frame: 0x%02llx\n",
++                (unsigned long long)drift_bits);
+         options.preprocessorMacros = macros;
+         id<MTLLibrary> library = [g_device newLibraryWithSource:source options:options error:&error];
+         if (!library) {
 diff --git a/ds4_server.c b/ds4_server.c
-index baeda11..fe0163c 100644
+index baeda11..207a9cc 100644
 --- a/ds4_server.c
 +++ b/ds4_server.c
-@@ -11575,9 +11575,47 @@ static void kv_cache_log_cb(void *ud, ds4_kvstore_log_type type, const char *msg
+@@ -11575,9 +11575,66 @@ static void kv_cache_log_cb(void *ud, ds4_kvstore_log_type type, const char *msg
      server_log(stype, "%s", msg);
  }
  
@@ -2445,6 +2577,17 @@ index baeda11..fe0163c 100644
 + * mtime, because moving a model file must not invalidate a store.  Owner ruling
 + * 2026-11-26, after a launcher bug wrote 83 GiB of native-frame rows into a
 + * directory labelled YaRN and no reader could tell the difference. */
++static uint64_t kv_cache_drift_flag_bits(void) {
++#ifdef DS4_NO_GPU
++    /* No shader library, so no shader settings to distinguish. A build that
++     * compiles no kernels cannot restore rows that only a kernel could produce,
++     * and it does not open a checkpoint directory in the first place. */
++    return 0;
++#else
++    return ds4_gpu_drift_flags();
++#endif
++}
++
 +static uint32_t kv_cache_frame_id(ds4_engine *engine, const char *model_path,
 +                                  int ctx_size) {
 +    uint8_t rope[160];
@@ -2457,6 +2600,14 @@ index baeda11..fe0163c 100644
 +    buf[n++] = (uint8_t)ds4_engine_routed_quant_bits(engine);
 +    const uint32_t ctx = (uint32_t)ctx_size;
 +    for (int i = 0; i < 4; i++) buf[n++] = (uint8_t)((ctx >> (8 * i)) & 0xffu);
++    /* The drift patches decide what the rows mean, so they decide whether a
++     * checkpoint is restorable here.  Added with the compartment format on the
++     * owner's ruling of 2026-11-29, in the same version bump, so the store is
++     * wiped once for both changes rather than once for each.  This is read after
++     * the engine is created, because the tensor path is a device capability that
++     * GPU init settles -- the same value the shader library was compiled with. */
++    const uint64_t drift = kv_cache_drift_flag_bits();
++    for (int i = 0; i < 8; i++) buf[n++] = (uint8_t)((drift >> (8 * i)) & 0xffu);
 +    uint64_t size = 0;
 +    struct stat st;
 +    if (model_path && stat(model_path, &st) == 0) size = (uint64_t)st.st_size;
@@ -2480,7 +2631,31 @@ index baeda11..fe0163c 100644
                              "ds4-server", kv_cache_log_cb, NULL);
  }
  
-@@ -16936,7 +16974,9 @@ typedef struct {
+@@ -11970,13 +12027,21 @@ static bool kv_cache_store_live_prefix_text(server *s, server_slot *slot,
+     }
+     ds4_kvstore_trailer_hooks hooks = kv_cache_store_hooks(&ctx, NULL, NULL);
+     pthread_mutex_lock(&s->kv_mu);
+-    bool ok = ds4_kvstore_store_live_prefix_text(&s->kv, s->engine,
++    /* Compartments (M25 step 3): the state segment plus the row ranges this
++     * checkpoint needs, instead of one file holding the whole conversation again.
++     * The range size is the store's constant, not a flag -- a knob the launcher
++     * passes and the server rejects is the seam failure of 2026-11-28, and the
++     * value 32,768 is decided in the design (a multiple of the 8,192-token prefill
++     * chunk, about 1.08 GiB). */
++    bool ok = ds4_kvstore_store_live_prefix_segments(&s->kv, s->engine,
+                                                   slot->session,
+                                                   tokens, store_len, reason,
+                                                   cache_text_override,
+                                                   cache_text_ext,
+                                                   cache_text_key,
+-                                                  &hooks, err, sizeof(err));
++                                                  &hooks,
++                                                  DS4_KVSTORE_SEGMENT_TOKENS,
++                                                  err, sizeof(err));
+     pthread_mutex_unlock(&s->kv_mu);
+     pthread_mutex_unlock(&s->inference_mu);
+     return ok;
+@@ -16936,7 +17001,9 @@ typedef struct {
      const char *kv_disk_dir;
      uint64_t kv_disk_space_mb;
      kv_cache_options kv_cache;
@@ -2491,7 +2666,7 @@ index baeda11..fe0163c 100644
      bool disable_exact_dsml_tool_replay;
      int tool_memory_max_ids;
      bool enable_cors;
-@@ -17205,7 +17245,24 @@ static server_config parse_options(int argc, char **argv) {
+@@ -17205,7 +17272,24 @@ static server_config parse_options(int argc, char **argv) {
          } else if (!strcmp(arg, "--kv-cache-boundary-align-tokens")) {
              c.kv_cache.boundary_align_tokens = parse_nonneg_int_arg(need_arg(&i, argc, argv, arg), arg);
          } else if (!strcmp(arg, "--kv-cache-reject-different-quant")) {
@@ -2517,7 +2692,7 @@ index baeda11..fe0163c 100644
          } else if (!strncmp(arg, "--kv-cache-evict-order=",
                              strlen("--kv-cache-evict-order="))) {
              /* Which checkpoint leaves when the store runs out of room. `read` is
-@@ -17521,8 +17578,13 @@ int main(int argc, char **argv) {
+@@ -17521,8 +17605,13 @@ int main(int argc, char **argv) {
      }
  
      if (cfg.kv_disk_dir) {
@@ -2532,7 +2707,7 @@ index baeda11..fe0163c 100644
          /* The supplementary checkpoint pool is sized per resident session, so it
           * needs the slot count the server actually allocated, not a value the
           * operator has to keep in sync with --batched-session by hand. */
-@@ -25229,7 +25291,6 @@ static void test_kv_cache_eviction_gives_no_priority_to_superseded_prefix(void)
+@@ -25229,7 +25318,6 @@ static void test_kv_cache_eviction_gives_no_priority_to_superseded_prefix(void)
          .model_id = 0,
          .quant_bits = 2,
          .ctx_size = 32768,
@@ -2540,7 +2715,7 @@ index baeda11..fe0163c 100644
      };
      kv_cache_evict(&kc, NULL, incoming_bytes, &incoming);
  
-@@ -25283,7 +25344,6 @@ static void test_kv_cache_eviction_breaks_a_tie_by_freeing_the_bigger_file(void)
+@@ -25283,7 +25371,6 @@ static void test_kv_cache_eviction_breaks_a_tie_by_freeing_the_bigger_file(void)
          .model_id = 0,
          .quant_bits = 2,
          .ctx_size = 65536,
@@ -2549,7 +2724,7 @@ index baeda11..fe0163c 100644
      kv_cache_evict(&kc, NULL, incoming_bytes, &incoming);
  
 diff --git a/tests/test_kvstore_near_tail.c b/tests/test_kvstore_near_tail.c
-index b6ccb6f..60dd906 100644
+index b6ccb6f..0d745dd 100644
 --- a/tests/test_kvstore_near_tail.c
 +++ b/tests/test_kvstore_near_tail.c
 @@ -81,6 +81,42 @@ void ds4_tokens_free(ds4_tokens *t){
@@ -2606,7 +2781,7 @@ index b6ccb6f..60dd906 100644
  }
  int ds4_session_stage_payload(ds4_session *s,ds4_session_payload_file *out,char *err,size_t cap){
      (void)err;
-@@ -314,10 +352,308 @@ static void evict_order_case(int write_oldest,ds4_engine *e){
+@@ -314,10 +352,323 @@ static void evict_order_case(int write_oldest,ds4_engine *e){
  static int entry_index(ds4_kvstore *k,const char *path){
      kv_cache_refresh(k);
      for(int i=0;i<k->len;i++)if(!strcmp(k->entry[i].path,path))return i;
@@ -2882,6 +3057,21 @@ index b6ccb6f..60dd906 100644
 +     * charges what the index says and errs on the side of holding less, not more. */
 +    assert(sw.len == 2 && sw.bytes_held == dir_bytes(dir) + tail_bytes);
 +    ds4_kvstore_close(&sw);
++
++    /* A different frame is a different server, and the wipe reaches the segments.
++     * The manifest goes on the frame rule; every file it named is then unclaimed,
++     * so the same sweep takes the payload with it. This is the whole point of the
++     * field id -- the 512k launcher bug wrote 83 GiB of native-frame rows into a
++     * YaRN directory and no reader could tell. */
++    sweep_log_reset();
++    ds4_kvstore xf = {0};
++    ds4_kvstore_options xopt = o;
++    xopt.frame_id = 0x000001;         /* these manifests were written under frame 0 */
++    assert(ds4_kvstore_open(&xf, dir, 1024, true, xopt, "kvstore-seg", sweep_log, NULL));
++    assert(strstr(sweep_log_buf, "reason=frame"));
++    assert(kv_file_count(dir) == 0);
++    ds4_kvstore_close(&xf);
++
 +    free(shallow_p); free(mid_p); free(deep_p); free(tail_path);
 +    ds4_tokens_free(&shallow.tokens);
 +    ds4_tokens_free(&mid.tokens);
@@ -2915,7 +3105,7 @@ index b6ccb6f..60dd906 100644
  /* C11(c) (owner ruling 2026-11-28): a request never destroys a checkpoint, so a
   * candidate it rejects is passed over by the search instead of unlinked. For the
   * server's fork walk the store owes two things: a reject list the request owns,
-@@ -820,6 +1156,139 @@ int main(void){
+@@ -820,6 +1171,152 @@ int main(void){
          assert(!rmdir(vdir));
          assert(!rmdir(fixture_dir));
      }
@@ -2962,10 +3152,18 @@ index b6ccb6f..60dd906 100644
 +               !access(other_frame, F_OK) && !access(dead_abi, F_OK) && !access(junk, F_OK));
 +        assert(strstr(sweep_log_buf, "mode=report-only"));
 +        assert(strstr(sweep_log_buf, " removed=0"));
-+        assert(strstr(sweep_log_buf, "would_remove=5"));
-+        assert(strstr(sweep_log_buf, "reason=version") && strstr(sweep_log_buf, "reason=payload-abi") &&
-+               strstr(sweep_log_buf, "reason=frame") &&
++        /* Six, not five: a whole-payload envelope is swept too now. This build
++         * restores manifests only, so the store it inherits is the store it must
++         * not read -- the sacrifice the owner accepted on 2026-11-29 for the
++         * compartment format and the drift-flag frame in one wipe. */
++        assert(strstr(sweep_log_buf, "would_remove=6"));
++        assert(strstr(sweep_log_buf, "reason=version") &&
 +               strstr(sweep_log_buf, "reason=segment-orphan"));
++        /* The ABI and frame reasons cannot fire for these files: version is judged
++         * first, and every one of them is a version-2 envelope. They are proven
++         * where they belong -- on a manifest, in compartment_case, where a foreign
++         * frame deletes the checkpoint and its segments follow as orphans. */
++        assert(strstr(sweep_log_buf, "payload-abi=0 frame=0"));
 +        /* A file with our name and no envelope is judged as a segment: it goes
 +         * because no manifest claims it, and the summary still says why it was not
 +         * read as a checkpoint. */
@@ -2973,41 +3171,39 @@ index b6ccb6f..60dd906 100644
 +        assert(strstr(sweep_log_buf, "frame=0abcde"));
 +        ds4_kvstore_close(&rk);
 +
-+        /* Enforce: four envelope failures and one foreign frame go, the matching
-+         * checkpoint stays, and the unparseable file is never named ours. */
++        /* Enforce: every whole-payload envelope goes, whatever its frame or ABI,
++         * because none of them is a manifest. The unparseable file is never named
++         * ours either. */
 +        sweep_log_reset();
 +        ds4_kvstore sk = {0};
 +        assert(ds4_kvstore_open(&sk, sdir, 1024, true, ropt, "sweep-test", sweep_log, NULL));
-+        assert(!access(good, F_OK));
++        assert(access(good, F_OK) != 0);          /* version 2: this build reads manifests */
 +        assert(access(stale, F_OK) != 0 && access(newer, F_OK) != 0);
 +        assert(access(other_frame, F_OK) != 0 && access(dead_abi, F_OK) != 0);
 +        assert(access(junk, F_OK) != 0);
 +        assert(!access(alien, F_OK));            /* not our name pattern, not ours to delete */
 +        assert(strstr(sweep_log_buf, "mode=enforce"));
-+        assert(strstr(sweep_log_buf, " removed=5"));
++        assert(strstr(sweep_log_buf, " removed=6"));
 +        assert(strstr(sweep_log_buf, "would_remove=0"));
-+        assert(strstr(sweep_log_buf, "kept=1"));
-+        /* The summary's byte total is exactly what left the disk: five files,
-+         * four of them header + body, one of them the 14-byte junk file. */
++        assert(strstr(sweep_log_buf, "kept=0"));
++        /* The summary's byte total is exactly what left the disk: five envelopes
++         * of header + body, plus the 14-byte junk file. */
 +        char expect[64];
 +        snprintf(expect, sizeof(expect), "freed=%llu bytes",
-+                 (unsigned long long)(4ull * (48ull + pad) + 14ull));
++                 (unsigned long long)(5ull * (48ull + pad) + 14ull));
 +        assert(strstr(sweep_log_buf, expect));
 +        ds4_kvstore_close(&sk);
 +
-+        /* A different frame is a different server: the file that survived the
-+         * sweep above is deleted the moment a process that speaks another
-+         * rotary frame opens the same directory.  This is the whole point of
-+         * the field id -- the 512k launcher bug wrote 83 GiB of native-frame
-+         * rows into a YaRN directory and no reader could tell. */
++        /* A second boot of the same frame, on a directory the sweep emptied,
++         * removes nothing. The frame rule itself is proven on real manifests in
++         * compartment_case, where a foreign frame deletes the manifest and the
++         * segments it named go as orphans in the same pass. */
 +        sweep_log_reset();
 +        ds4_kvstore fk = {0};
 +        ds4_kvstore_options fopt = ds4_kvstore_default_options();
-+        fopt.frame_id = mine ^ 0x000002;
++        fopt.frame_id = mine;
 +        assert(ds4_kvstore_open(&fk, sdir, 1024, true, fopt, "sweep-test", sweep_log, NULL));
-+        assert(access(good, F_OK) != 0);
-+        assert(strstr(sweep_log_buf, " removed=1") && strstr(sweep_log_buf, "reason=frame"));
-+        assert(strstr(sweep_log_buf, "frame=0abcdc"));
++        assert(strstr(sweep_log_buf, " removed=0") && strstr(sweep_log_buf, "would_remove=0"));
 +        ds4_kvstore_close(&fk);
 +
 +        /* What the sweep writes is what the sweep keeps: a store opened by the
@@ -3032,11 +3228,18 @@ index b6ccb6f..60dd906 100644
 +        fclose(sfp);
 +        assert(((uint32_t)sh[21] | ((uint32_t)sh[22] << 8) | ((uint32_t)sh[23] << 16)) == mine);
 +        assert(sh[3] == (uint8_t)KV_CACHE_VERSION);
++        /* And that whole-payload file is itself swept at the next boot of the same
++         * frame: not foreign, not corrupt, simply not a manifest. This is the wipe
++         * the owner accepted, seen from the side of a file this very process wrote. */
++        ds4_kvstore_close(&kk);
++        sweep_log_reset();
++        ds4_kvstore wk = {0};
++        assert(ds4_kvstore_open(&wk, sdir, 1024, true, kopt, "sweep-test", sweep_log, NULL));
++        assert(access(spath, F_OK) != 0);
++        assert(strstr(sweep_log_buf, " removed=1") && strstr(sweep_log_buf, "reason=version"));
++        ds4_kvstore_close(&wk);
 +        free(spath);
 +        ds4_tokens_free(&ks.tokens);
-+        kv_cache_refresh(&kk);
-+        for (int i = 0; i < kk.len; i++) assert(!unlink(kk.entry[i].path));
-+        ds4_kvstore_close(&kk);
 +        assert(!rmdir(fixture_dir));
 +        assert(!unlink(alien));
 +        DIR *sd = opendir(sdir);
@@ -3055,7 +3258,7 @@ index b6ccb6f..60dd906 100644
      /* C10: the operator's --kv-disk-space-mb is the only ceiling, and the exit
       * order is the store's own, chosen by --kv-cache-evict-order. Both orders run
       * against real files in their own directory, and the two must disagree. */
-@@ -827,6 +1296,8 @@ int main(void){
+@@ -827,6 +1324,8 @@ int main(void){
      evict_order_case(0,&e);
      evict_order_case(1,&e);
      fork_walk_case(&e);
@@ -3065,7 +3268,7 @@ index b6ccb6f..60dd906 100644
      puts("KV checkpoint store fixture PASS (mock payload; no model oracle)");
      return 0;
 diff --git a/tests/test_qwen4_prompt_checkpoint.c b/tests/test_qwen4_prompt_checkpoint.c
-index d72bb63..51c8fb0 100644
+index d72bb63..e4678c9 100644
 --- a/tests/test_qwen4_prompt_checkpoint.c
 +++ b/tests/test_qwen4_prompt_checkpoint.c
 @@ -20,6 +20,8 @@
@@ -3144,10 +3347,42 @@ index d72bb63..51c8fb0 100644
      ds4_engine_options options = {
          .model_path = argv[1], .backend = DS4_BACKEND_METAL, .n_threads = 1,
          .context_size = 262144, .prefill_chunk = 8192, .warm_weights = true,
-@@ -205,6 +254,119 @@ int main(int argc, char **argv) {
+@@ -205,6 +254,151 @@ int main(int argc, char **argv) {
            ds4_session_tokens(session)->len == frontier.len, "restored frontier tokens");
      save_payload(session, loaded_path);
      equal_payloads(before, loaded_path);
++
++    /* The production path on the model (M25 step 3).  Everything above writes and
++     * reads one whole-payload file; the server now writes a manifest whose payload
++     * lives in separate segment files.  This is the only place that can prove the
++     * segments rebuild the same session: the same frontier, the same logits, and a
++     * whole-payload save byte-identical to the one taken before anything was
++     * written.  A failure here is a wrong checkpoint in production, so it is
++     * asserted rather than measured. */
++    {
++        const char *seg_key = "Qwen synthetic compartment prefix";
++        const ds4_tokens *now_tokens = ds4_session_tokens(session);
++        check(ds4_kvstore_store_live_prefix_segments(&store, engine, session,
++              now_tokens, now_tokens->len, "near-tail", seg_key,
++              DS4_KVSTORE_EXT_RESPONSES_VISIBLE, "responses-prompt", &hooks,
++              DS4_KVSTORE_SEGMENT_TOKENS, err, sizeof(err)), err);
++        ds4_session *from_segments = NULL;
++        check(!ds4_session_create(&from_segments, engine, 262144), "segment store session");
++        ds4_tokens seg_effective = {0};
++        ds4_kvstore_load_result seg_loaded = {0};
++        char seg_incoming[128];
++        snprintf(seg_incoming, sizeof(seg_incoming), "%s suffix", seg_key);
++        check(ds4_kvstore_try_load_text(&store, engine, from_segments, seg_incoming,
++              &seg_effective, &seg_loaded, &hooks, true) == frontier.len,
++              "a checkpoint written as segments did not load back");
++        logits(from_segments, b, vocab);
++        check(!memcmp(start, b, row_bytes), "segment restore changed the frontier logits");
++        save_payload(from_segments, joined_again);
++        equal_files(before, joined_again, "a checkpoint restored from segments is not the same session");
++        ds4_kvstore_load_result_free(&seg_loaded);
++        ds4_tokens_free(&seg_effective);
++        ds4_session_free(from_segments);
++    }
 +
 +    /* Compartments (M25 step 1).  The state segment plus the row segments of
 +     * [0, rows) cover every payload byte exactly once, and a session rebuilt from

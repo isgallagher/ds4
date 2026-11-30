@@ -2536,7 +2536,7 @@ index e970477..6846565 100644
          id<MTLLibrary> library = [g_device newLibraryWithSource:source options:options error:&error];
          if (!library) {
 diff --git a/ds4_server.c b/ds4_server.c
-index baeda11..207a9cc 100644
+index baeda11..f68fce1 100644
 --- a/ds4_server.c
 +++ b/ds4_server.c
 @@ -11575,9 +11575,66 @@ static void kv_cache_log_cb(void *ud, ds4_kvstore_log_type type, const char *msg
@@ -2632,7 +2632,26 @@ index baeda11..207a9cc 100644
      pthread_mutex_unlock(&s->kv_mu);
      pthread_mutex_unlock(&s->inference_mu);
      return ok;
-@@ -16936,7 +17001,9 @@ typedef struct {
+@@ -12049,9 +12114,16 @@ static void kv_cache_maybe_store_prompt_tail(server *s, server_slot *slot,
+                    slot->id, slot->neartail_last_store_tokens, prompt->len);
+         slot->neartail_last_store_tokens = 0;
+     }
++    /* M25 step 4: the frontier is written on every turn that grows the prompt
++     * past the last stored frontier, not when the growth reaches a prefill
++     * chunk.  The cadence held the frontier behind the conversation's true
++     * depth and a handoff turn re-prefills that gap (1,822 tokens, 4.16 s,
++     * measured 2026-11-29); with compartments the write carries the state
++     * segment plus this turn's rows only, so the per-turn write is what the
++     * format pays for.  chunk still names the prefill chunk on the refusal
++     * line below. */
+     uint32_t chunk = ds4_engine_prefill_chunk(s->engine);
+-    if (!chunk || covered < 0 || prompt->len <= covered ||
+-        (uint32_t)(prompt->len - covered) < chunk) return;
++    if (covered < 0 || prompt->len <= covered) return;
+     /* A multimodal prompt is keyed by its text with every image marker masked
+      * to \036 -- the normalization the live tiers already use and the load side
+      * reproduces.  The raw text cannot serve as a key: the marker carries a
+@@ -16936,7 +17008,9 @@ typedef struct {
      const char *kv_disk_dir;
      uint64_t kv_disk_space_mb;
      kv_cache_options kv_cache;
@@ -2643,7 +2662,7 @@ index baeda11..207a9cc 100644
      bool disable_exact_dsml_tool_replay;
      int tool_memory_max_ids;
      bool enable_cors;
-@@ -17205,7 +17272,24 @@ static server_config parse_options(int argc, char **argv) {
+@@ -17205,7 +17279,24 @@ static server_config parse_options(int argc, char **argv) {
          } else if (!strcmp(arg, "--kv-cache-boundary-align-tokens")) {
              c.kv_cache.boundary_align_tokens = parse_nonneg_int_arg(need_arg(&i, argc, argv, arg), arg);
          } else if (!strcmp(arg, "--kv-cache-reject-different-quant")) {
@@ -2669,7 +2688,7 @@ index baeda11..207a9cc 100644
          } else if (!strncmp(arg, "--kv-cache-evict-order=",
                              strlen("--kv-cache-evict-order="))) {
              /* Which checkpoint leaves when the store runs out of room. `read` is
-@@ -17521,8 +17605,13 @@ int main(int argc, char **argv) {
+@@ -17521,8 +17612,13 @@ int main(int argc, char **argv) {
      }
  
      if (cfg.kv_disk_dir) {
@@ -2684,7 +2703,7 @@ index baeda11..207a9cc 100644
          /* The supplementary checkpoint pool is sized per resident session, so it
           * needs the slot count the server actually allocated, not a value the
           * operator has to keep in sync with --batched-session by hand. */
-@@ -25229,7 +25318,6 @@ static void test_kv_cache_eviction_gives_no_priority_to_superseded_prefix(void)
+@@ -25229,7 +25325,6 @@ static void test_kv_cache_eviction_gives_no_priority_to_superseded_prefix(void)
          .model_id = 0,
          .quant_bits = 2,
          .ctx_size = 32768,
@@ -2692,7 +2711,7 @@ index baeda11..207a9cc 100644
      };
      kv_cache_evict(&kc, NULL, incoming_bytes, &incoming);
  
-@@ -25283,7 +25371,6 @@ static void test_kv_cache_eviction_breaks_a_tie_by_freeing_the_bigger_file(void)
+@@ -25283,7 +25378,6 @@ static void test_kv_cache_eviction_breaks_a_tie_by_freeing_the_bigger_file(void)
          .model_id = 0,
          .quant_bits = 2,
          .ctx_size = 65536,

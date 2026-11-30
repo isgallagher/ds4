@@ -1,0 +1,63 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  The launchd job that serves the 512k profile.
+
+  This file is the template. ./ds4srv install copies it to
+  ~/Library/LaunchAgents/com.ds4.serve-512k.plist and loads it; ./ds4srv is the
+  only thing you should need to type after that.
+
+  Three settings are load-bearing and one of them is easy to miss:
+
+  WorkingDirectory — the server reads its Metal kernel sources from the directory
+  it runs in, so a job that starts in $HOME boots a server with the wrong kernels.
+  This is the same reason build.sh moves the kernel sources with the binary.
+
+  KeepAlive — a crash comes back on its own, which is the whole point of the job.
+  It also means `kill` never stops the server: launchd restarts it within
+  ThrottleInterval seconds. Stop means ./ds4srv stop, which takes the job out
+  entirely, and ./ds4srv start puts it back.
+
+  StandardOutPath / StandardErrorPath — the same log the profile is already watched
+  in, so the existing grep and turn-cost commands keep working.
+
+  No EnvironmentVariables: the flags and the drift-patch settings belong to
+  start-qwen38-512k.sh. A second place that sets them is a second place that can
+  disagree with the checkpoint format the rows were written under.
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.ds4.serve-512k</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/bash</string>
+    <string>/Users/ian/repos/ds4/serve-qwen38-512k.sh</string>
+  </array>
+
+  <key>WorkingDirectory</key>
+  <string>/Users/ian/repos/ds4</string>
+
+  <key>RunAtLoad</key>
+  <true/>
+
+  <key>KeepAlive</key>
+  <true/>
+
+  <key>ThrottleInterval</key>
+  <integer>10</integer>
+
+  <key>ExitTimeOut</key>
+  <integer>90</integer>
+
+  <key>StandardOutPath</key>
+  <string>/Users/ian/ds4-512k.log</string>
+
+  <key>StandardErrorPath</key>
+  <string>/Users/ian/ds4-512k.log</string>
+
+  <key>ProcessType</key>
+  <string>Interactive</string>
+</dict>
+</plist>

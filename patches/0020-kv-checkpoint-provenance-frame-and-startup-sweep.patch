@@ -1,5 +1,5 @@
 diff --git a/ds4.c b/ds4.c
-index 7d82145..7237073 100644
+index 7d82145..df71589 100644
 --- a/ds4.c
 +++ b/ds4.c
 @@ -7088,6 +7088,26 @@ static bool g_qwen4_rope_yarn = false;
@@ -234,7 +234,7 @@ index 7d82145..7237073 100644
      free(buf);
      return rc;
  }
-@@ -65767,6 +65892,244 @@ static int qwen4_session_load_payload(ds4_session *s, FILE *fp, const uint32_t *
+@@ -65767,6 +65892,243 @@ static int qwen4_session_load_payload(ds4_session *s, FILE *fp, const uint32_t *
      s->qwen4_rewound = false;
      return 0;
  }
@@ -297,11 +297,14 @@ index 7d82145..7237073 100644
 +        token_vec_free(&new_checkpoint);
 +        return 1;
 +    }
-+    /* The predictor prefix sits behind the token list and the logits row.  It is read
-+     * by a forward peek and the position is restored, because the row segments need
-+     * these two values and the state body must still consume, in one pass, the byte
-+     * count it validates. */
-+    const off_t tensors_at = ftello(fp);
++    /* The predictor prefix sits behind the token list and the logits row, and it is
++     * read in place, the way the whole-payload reader reads it: the row segments
++     * need these two values, and the state body that follows must be read from the
++     * position it was written, which is right after them.  An earlier version peeked
++     * the two fields and rewound to BEFORE them, so every body read -- and the
++     * ple_prev the n-gram check validates -- landed 8 bytes early, inside the
++     * ple_hist floats, and every compartment load was refused on a value the
++     * writer never wrote. */
 +    uint32_t mtp_rows = 0, tail = 0;
 +    int rc = 0;
 +    if (rc == 0) rc = payload_read_u32(fp, &mtp_rows, &remaining, err, errlen);
@@ -317,10 +320,6 @@ index 7d82145..7237073 100644
 +     * whole-payload reader makes against tensor_bytes. */
 +    if (rc == 0 && remaining != qwen4_payload_state_bytes(tail != 0) - 2u * sizeof(uint32_t)) {
 +        payload_set_err(err, errlen, "Qwen3.8 checkpoint state length does not match its layout");
-+        rc = 1;
-+    }
-+    if (rc == 0 && fseeko(fp, tensors_at, SEEK_SET) != 0) {
-+        payload_set_err(err, errlen, "failed to rewind the Qwen3.8 state segment");
 +        rc = 1;
 +    }
 +    if (rc == 0 && ds4_gpu_synchronize() == 0) {
@@ -479,7 +478,7 @@ index 7d82145..7237073 100644
  #endif
  
  int ds4_session_save_payload(ds4_session *s, FILE *fp, char *err, size_t errlen) {
-@@ -66120,6 +66483,184 @@ int ds4_session_save_payload(ds4_session *s, FILE *fp, char *err, size_t errlen)
+@@ -66120,6 +66482,184 @@ int ds4_session_save_payload(ds4_session *s, FILE *fp, char *err, size_t errlen)
  #endif
  }
  
@@ -759,7 +758,7 @@ index d43717f..0b79f6d 100644
      opt(fp, c, "--tool-memory-max-ids N", "Exact tool-call IDs kept in RAM. Default: 100000");
      fputc('\n', fp);
 diff --git a/ds4_kvstore.c b/ds4_kvstore.c
-index 27305f2..8ec5aa3 100644
+index 27305f2..96502d8 100644
 --- a/ds4_kvstore.c
 +++ b/ds4_kvstore.c
 @@ -25,7 +25,7 @@
@@ -1177,11 +1176,14 @@ index 27305f2..8ec5aa3 100644
 +            memmove(kc->entry + victim, kc->entry + victim + 1,
 +                    (size_t)(kc->len - victim - 1) * sizeof(kc->entry[0]));
 +            kc->len--;
-+        }
-+        ds4_kvstore_entry_free(&e);
-+    }
-+}
-+
+         }
+         ds4_kvstore_entry_free(&e);
+-        memmove(kc->entry + victim, kc->entry + victim + 1,
+-                (size_t)(kc->len - victim - 1) * sizeof(kc->entry[0]));
+-        kc->len--;
+     }
+ }
+ 
 +/* A file with no readable envelope, waiting for pass two to say whether a
 + * surviving manifest names it. */
 +typedef struct {
@@ -1291,11 +1293,8 @@ index 27305f2..8ec5aa3 100644
 +            for (int i = 0; i < e.segment_count; i++)
 +                memcpy(names + names_n++ * DS4_KVSTORE_SEGMENT_NAME, e.rows[i].name,
 +                       DS4_KVSTORE_SEGMENT_NAME);
-         }
-         ds4_kvstore_entry_free(&e);
--        memmove(kc->entry + victim, kc->entry + victim + 1,
--                (size_t)(kc->len - victim - 1) * sizeof(kc->entry[0]));
--        kc->len--;
++        }
++        ds4_kvstore_entry_free(&e);
 +        if (!why) { kept++; free(path); continue; }
 +        if (!kc->sweep_enforce) {
 +            would++;
@@ -1350,7 +1349,7 @@ index 27305f2..8ec5aa3 100644
 +                    kv_log_name(kc), segs[i].path, strerror(errno));
 +        }
 +        free(segs[i].path);
-     }
++    }
 +    free(segs);
 +    free(names);
 +    kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
@@ -1363,8 +1362,8 @@ index 27305f2..8ec5aa3 100644
 +            (double)*freed / (1024.0 * 1024.0 * 1024.0),
 +            n_short, n_magic, n_version, n_abi, n_frame, n_index);
 +    return removed;
- }
- 
++}
++
  bool ds4_kvstore_open(ds4_kvstore *kc, const char *dir, uint64_t budget_mb,
 -                      bool reject_different_quant, ds4_kvstore_options opt,
 +                      bool sweep_enforce, ds4_kvstore_options opt,
@@ -2214,15 +2213,37 @@ index 27305f2..8ec5aa3 100644
                  header_ok = false;
                  fail_reason = "truncated cached text";
              } else {
-@@ -1587,14 +2757,15 @@ int ds4_kvstore_try_load_text_bound(ds4_kvstore *kc,
+@@ -1573,9 +2743,7 @@ int ds4_kvstore_try_load_text_bound(ds4_kvstore *kc,
+     bool tail_rebuild_failed = false;
+     /* The trailer authenticates a payload *before* any of it becomes live
+      * state.  A checkpoint this request cannot match is a miss and is never
+-     * discarded: it stays exactly right for the request that wrote it.  The
+-     * explicit seek follows, because the verification reads elsewhere in the
+-     * file and the payload loader continues from the current position. */
++     * discarded: it stays exactly right for the request that wrote it. */
+     if (header_ok && hooks && hooks->verify &&
+         !hooks->verify(hooks->ud, fp, &hdr, text_bytes, hooks->verify_wanted)) {
+         kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
+@@ -1587,14 +2755,25 @@ int ds4_kvstore_try_load_text_bound(ds4_kvstore *kc,
          fclose(fp);
          free(cached_text);
          free(path);
 +        ds4_kvstore_entry_free(&hdr);
          return 0;
      }
-     if (header_ok && hooks && hooks->verify &&
+-    if (header_ok && hooks && hooks->verify &&
 -        fseeko(fp, (off_t)(DS4_KVSTORE_FIXED_HEADER + 4ull + text_bytes),
++    /* Point the stream at the trailer before the payload load: the index read
++     * inside the header (manifest) or the text read above leaves it elsewhere,
++     * and the trailer load reads from the current position.  For a whole file
++     * the target is where the stream already sits, and the payload loader
++     * continues from it.  It runs for any hook set, not only one that
++     * verifies, because the trailer read must not depend on the verify hook.
++     * A manifest's trailer sits behind its index; the old gate on hooks->verify
++     * only held because the server always passes a verify hook on the load
++     * path, and every other caller read the index magic instead of the
++     * trailer. */
++    if (header_ok && hooks &&
 +        fseeko(fp, (off_t)(DS4_KVSTORE_FIXED_HEADER + 4ull + text_bytes +
 +                           (hdr.version == DS4_KVSTORE_VERSION_MANIFEST ? hdr.index_bytes : 0)),
                 SEEK_SET) != 0)
@@ -2233,7 +2254,7 @@ index 27305f2..8ec5aa3 100644
      {
          const ds4_tokens *loaded_tokens = ds4_session_tokens(session);
          if (loaded_tokens && loaded_tokens->len == (int)hdr.tokens) {
-@@ -1647,6 +2818,14 @@ int ds4_kvstore_try_load_text_bound(ds4_kvstore *kc,
+@@ -1647,6 +2826,14 @@ int ds4_kvstore_try_load_text_bound(ds4_kvstore *kc,
          } else {
              ds4_session_invalidate(session);
              unlink(path);
@@ -2248,7 +2269,7 @@ index 27305f2..8ec5aa3 100644
              kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
                      "%s: kv cache discarded corrupt text-prefix payload%s%s %s",
                      kv_log_name(kc),
-@@ -1689,6 +2868,7 @@ int ds4_kvstore_try_load_text_bound(ds4_kvstore *kc,
+@@ -1689,6 +2876,7 @@ int ds4_kvstore_try_load_text_bound(ds4_kvstore *kc,
      }
      free(cached_text);
      free(path);
@@ -3283,7 +3304,7 @@ index b6ccb6f..4a0d2c1 100644
      puts("KV checkpoint store fixture PASS (mock payload; no model oracle)");
      return 0;
 diff --git a/tests/test_qwen4_prompt_checkpoint.c b/tests/test_qwen4_prompt_checkpoint.c
-index d72bb63..e4678c9 100644
+index d72bb63..c665435 100644
 --- a/tests/test_qwen4_prompt_checkpoint.c
 +++ b/tests/test_qwen4_prompt_checkpoint.c
 @@ -20,6 +20,8 @@
@@ -3295,7 +3316,7 @@ index d72bb63..e4678c9 100644
  #include <sys/stat.h>
  
  static void check(int ok, const char *why) {
-@@ -83,6 +85,47 @@ static void equal_payloads(const char *a, const char *b) {
+@@ -83,6 +85,49 @@ static void equal_payloads(const char *a, const char *b) {
      check(!fclose(fa) && !fclose(fb), "payload compare close");
  }
  
@@ -3306,7 +3327,9 @@ index d72bb63..e4678c9 100644
 +}
 +
 +static void copy_prefix(const char *src_path, const char *dst, uint64_t bytes) {
-+    FILE *in = fopen(src_path, "rb"), *out = fopen(dst, "wbx");
++    /* The destination is a scratch buffer this test reuses between fixtures,
++     * so the open truncates instead of demanding a fresh path. */
++    FILE *in = fopen(src_path, "rb"), *out = fopen(dst, "wb");
 +    check(in && out, "truncation open");
 +    unsigned char buffer[65536];
 +    while (bytes > 0) {
@@ -3343,7 +3366,7 @@ index d72bb63..e4678c9 100644
  static bool trailer_size(void *ud, const char *text, uint64_t *bytes) {
      (void)ud; (void)text;
      *bytes = 8;
-@@ -113,12 +156,18 @@ int main(int argc, char **argv) {
+@@ -113,12 +158,18 @@ int main(int argc, char **argv) {
            (append == 1 || append == 8 || append == 8192), "arguments");
      check(!mkdir(argv[5], 0700), "new output directory only");
      char cache[4096], before[4096], after[4096], expected[4096], restored[4096], loaded_path[4096];
@@ -3362,7 +3385,7 @@ index d72bb63..e4678c9 100644
      ds4_engine_options options = {
          .model_path = argv[1], .backend = DS4_BACKEND_METAL, .n_threads = 1,
          .context_size = 262144, .prefill_chunk = 8192, .warm_weights = true,
-@@ -205,6 +254,151 @@ int main(int argc, char **argv) {
+@@ -205,6 +256,163 @@ int main(int argc, char **argv) {
            ds4_session_tokens(session)->len == frontier.len, "restored frontier tokens");
      save_payload(session, loaded_path);
      equal_payloads(before, loaded_path);
@@ -3444,7 +3467,16 @@ index d72bb63..e4678c9 100644
 +        ds4_session *probe = NULL;
 +        check(!ds4_session_create(&probe, engine, 262144), "compartment probe session");
 +        uint32_t header[DS4_QWEN4_PAYLOAD_HEADER_FIELDS] = {0};
-+        copy_prefix(state_path, scratch, state_bytes + 1u);
++        /* The state file holds exactly state_bytes, so the trailing-byte
++         * fixture is the whole file plus one written byte: a prefix copy of
++         * state_bytes + 1 asks the file for a byte it does not have, and the
++         * copy is what fails, not the reader the check exists to refuse. */
++        copy_prefix(state_path, scratch, state_bytes);
++        {
++            FILE *fa = fopen(scratch, "ab");
++            check(fa != NULL, "trailing state append open");
++            check(fputc(0, fa) == 0 && !fclose(fa), "trailing state append");
++        }
 +        fp = fopen(scratch, "rb");
 +        check(fp != NULL, "trailing state open");
 +        check(ds4_session_load_state_payload(probe, fp, state_bytes + 1u, header,
@@ -3507,6 +3539,9 @@ index d72bb63..e4678c9 100644
 +              seg_a_bytes, header,
 +              DS4_QWEN4_PAYLOAD_HEADER_FIELDS, 0u, split_at, err, sizeof(err)), err);
 +        check(!fclose(fp), "row segment a close");
++        /* The production section above already wrote this path; the fresh-file
++         * save demands a new one, so reset it before the rebuild rewrites it. */
++        check(!unlink(joined_again), "joined_again reset");
 +        save_payload(rebuilt, joined_again);
 +        equal_files(before, joined_again, "a compartment rebuild changed the payload");
 +        ds4_session_free(rebuilt);

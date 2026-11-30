@@ -528,6 +528,37 @@ cosmetic: a copy-modified binary is SIGKILLed at startup by macOS code signing
 ("Invalid Page" inside dyld). If the kill returns *after* a re-sign, treat it as
 a machine-level issue (AMFI events, disk health) — an owner call.
 
+### Getting the previous binary back online (rollback)
+
+**The binary `build.sh` replaces is unrecoverable afterwards.** It is not in git, and
+macOS gives no way to read another process's image: measured 2026-11-29, `lldb -p
+<server pid>` fails with "attached to process, but could not pause execution", and
+`ds4-server` has no `--pid` flag (it prints help on `--help` before it reaches an
+unknown option, so an unknown-flag probe exits 0 and proves nothing). On 2026-11-29
+that cost the box its last known-good server: the running build was overwritten at
+15:32 and the process that held it died at 16:54, so nothing could be restored.
+
+`build.sh` now snapshots what it replaces, before the copy:
+
+```sh
+~/.ds4/bin/ds4-server.<YYYY-MM-DD-HHMM>      # one per install
+~/.ds4/bin/ds4-server.previous               # a link to the newest snapshot
+shasum -a 256 ~/.ds4/bin/ds4-server.previous # printed by build.sh at install time
+```
+
+Rollback is one detached command, and it re-signs (a copy is not signed):
+
+```sh
+~/.ds4/ds4-rollback.sh                    # restore ds4-server.previous
+nohup ~/.ds4/ds4-rollback.sh >~/.ds4/rollback.log 2>&1 </dev/null & disown
+```
+
+It stops the server with `TERM` and refuses to force-kill, exactly like the restart
+script, and it launches through the repo's own launcher — no ad-hoc flags. **A
+rollback inside one checkpoint format is free:** the checkpoints on disk stay warm.
+**A rollback across a `KV_CACHE_VERSION` bump costs a rebuild**, not a corrupt read —
+the older build cannot load the newer files and the version check makes that a miss.
+
 Debug run (probe + trace, capture home `~/.ds4/fc-debug/`):
 `~/.ds4/fc-debug/start-probe-trace.sh`. Its header carries the `nohup` form that
 redirects stdout into a log file; without it the miss lines and the
@@ -550,6 +581,10 @@ section. Pushing to the fork has the same SSH problem; the working form is
 
 - Don't add `patches/` or `build.sh` to `pr/responses-fork-heal` (the PR artifact
   stays a single code commit).
+- Don't hand a new serving binary to the owner for a restart without checking
+  `~/.ds4/bin/ds4-server.previous` exists. If it does not, `build.sh` has not run
+  since the last install and there is no rollback — snapshot the installed binary by
+  hand before the restart.
 - Don't commit `patches/` changes without the §Verification four-step.
 - Don't apply the raw #1206 diff. Use `pr1206-integrated.patch`; the raw one
   conflicts with #1175 and breaks one call site's arity.

@@ -445,6 +445,24 @@ apply patches/0020-kv-checkpoint-provenance-frame-and-startup-sweep.patch
 echo "building ds4-server ..."
 make -C "${WT}" -j"$(sysctl -n hw.ncpu)" CC=/usr/bin/clang ds4-server
 
+# --- 3b. Snapshot the binary we are about to replace ---
+# The server that serves this agent is built by this script, and the old binary is
+# unrecoverable once it is overwritten: it is not in git, and macOS gives no way to
+# read another process's image (measured 2026-11-29: lldb attach to the running
+# server fails with "could not pause execution", and `--pid` is not a flag). Owner
+# requirement 2026-11-29: if a new executable does not work, the previous one must be
+# back online so the agent keeps working. So every install keeps the previous binary,
+# and docs/BUILD_PATCHES.md §Swapping the live server names the rollback.
+BIN_DIR="${HOME}/.ds4/bin"
+mkdir -p "${BIN_DIR}"
+if [ -f ./ds4-server ]; then
+    STAMP=$(date '+%Y-%m-%d-%H%M')
+    cp ./ds4-server "${BIN_DIR}/ds4-server.${STAMP}"
+    ln -sf "ds4-server.${STAMP}" "${BIN_DIR}/ds4-server.previous"
+    echo "previous binary kept: ${BIN_DIR}/ds4-server.${STAMP}"
+    shasum -a 256 "${BIN_DIR}/ds4-server.${STAMP}" | sed 's| .*/|  |'
+fi
+
 # --- 4. Install the binary over ./ds4-server (run scripts exec ./ds4-server) ---
 cp "${WT}/ds4-server" ./ds4-server
 chmod +x ./ds4-server

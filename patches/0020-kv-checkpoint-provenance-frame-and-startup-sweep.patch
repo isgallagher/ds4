@@ -1,5 +1,5 @@
 diff --git a/ds4.c b/ds4.c
-index 7d82145..df3d8df 100644
+index 7d82145..0eb5ae3 100644
 --- a/ds4.c
 +++ b/ds4.c
 @@ -7088,6 +7088,26 @@ static bool g_qwen4_rope_yarn = false;
@@ -29,7 +29,7 @@ index 7d82145..df3d8df 100644
  static void qwen4_rope_configure(uint32_t native_ctx) {
      const uint32_t n_rot = DS4_N_ROT, half = n_rot / 2u;
      const double base = DS4_ROPE_FREQ_BASE;
-@@ -65551,6 +65571,106 @@ static uint64_t qwen4_payload_tensor_bytes(uint32_t rows, uint32_t mtp_rows, boo
+@@ -65551,6 +65571,112 @@ static uint64_t qwen4_payload_tensor_bytes(uint32_t rows, uint32_t mtp_rows, boo
      return bytes;
  }
  
@@ -54,9 +54,15 @@ index 7d82145..df3d8df 100644
 +    return qwen4_payload_tensor_bytes(rows, mtp_rows, tail) - qwen4_payload_row_bytes(rows);
 +}
 +
++/* A row segment's start must sit on the 4-token compressed block, because a pooled
++ * block key is written per four rows and floor(end/4) - floor(start/4) would
++ * otherwise disagree with floor((end-start)/4).  The end may stay unaligned only at
++ * the checkpoint's own frontier, which is what the whole-payload write and the last
++ * segment both use: a real conversation stops at any row count, and floor of the
++ * total is exactly what the whole payload holds. */
 +static bool qwen4_payload_row_range_ok(uint32_t rows_total, uint32_t row_start, uint32_t row_end) {
 +    return row_start <= row_end && row_end <= rows_total &&
-+           row_start % 4u == 0u && row_end % 4u == 0u;
++           row_start % 4u == 0u && (row_end % 4u == 0u || row_end == rows_total);
 +}
 +
 +/* One payload body, written as the state part and the requested row range in file
@@ -72,7 +78,7 @@ index 7d82145..df3d8df 100644
 +        g->mtp_tail_pos == rows - 1u && g->mtp_pos >= rows - 1u;
 +    const uint32_t mtp_rows = tail ? rows - 1u : 0u;
 +    if (!qwen4_payload_row_range_ok(rows, row_start, row_end)) {
-+        payload_set_err(err, errlen, "Qwen3.8 payload row range is not on a block boundary");
++        payload_set_err(err, errlen, "Qwen3.8 payload row segment start is not on a block boundary");
 +        return 1;
 +    }
 +    const bool want_state = row_start == 0u;
@@ -136,7 +142,7 @@ index 7d82145..df3d8df 100644
  static int qwen4_session_save_payload(ds4_session *s, FILE *fp, char *err, size_t errlen) {
      if (!s->qwen4_graph_ready || s->qwen4_rewound ||
          s->qwen4_graph.pos != (uint32_t)s->checkpoint.len) {
-@@ -65590,51 +65710,13 @@ static int qwen4_session_save_payload(ds4_session *s, FILE *fp, char *err, size_
+@@ -65590,51 +65716,13 @@ static int qwen4_session_save_payload(ds4_session *s, FILE *fp, char *err, size_
      }
      if (payload_write_bytes(fp, s->logits, (uint64_t)DS4_N_VOCAB * sizeof(float), err, errlen) != 0) return 1;
      uint8_t *buf = xmalloc(DS4_SESSION_IO_CHUNK);
@@ -191,7 +197,7 @@ index 7d82145..df3d8df 100644
      free(buf);
      return rc;
  }
-@@ -65767,6 +65849,241 @@ static int qwen4_session_load_payload(ds4_session *s, FILE *fp, const uint32_t *
+@@ -65767,6 +65855,241 @@ static int qwen4_session_load_payload(ds4_session *s, FILE *fp, const uint32_t *
      s->qwen4_rewound = false;
      return 0;
  }
@@ -371,7 +377,7 @@ index 7d82145..df3d8df 100644
 +        return 1;
 +    }
 +    if (!qwen4_payload_row_range_ok(rows, row_start, row_end)) {
-+        payload_set_err(err, errlen, "KV checkpoint row segment is not on a block boundary");
++        payload_set_err(err, errlen, "KV checkpoint row segment start is not on a block boundary");
 +        return 1;
 +    }
 +    const uint32_t mtp_rows = h[DS4_QWEN4_PAYLOAD_HEADER_MTP_ROWS];
@@ -433,7 +439,7 @@ index 7d82145..df3d8df 100644
  #endif
  
  int ds4_session_save_payload(ds4_session *s, FILE *fp, char *err, size_t errlen) {
-@@ -66120,6 +66437,184 @@ int ds4_session_save_payload(ds4_session *s, FILE *fp, char *err, size_t errlen)
+@@ -66120,6 +66443,184 @@ int ds4_session_save_payload(ds4_session *s, FILE *fp, char *err, size_t errlen)
  #endif
  }
  
@@ -553,7 +559,7 @@ index 7d82145..df3d8df 100644
 +    }
 +    const uint32_t rows = (uint32_t)s->checkpoint.len;
 +    if (!qwen4_payload_row_range_ok(rows, row_start, row_end)) {
-+        payload_set_err(err, errlen, "Qwen3.8 row segment is not on a block boundary");
++        payload_set_err(err, errlen, "Qwen3.8 row segment start is not on a block boundary");
 +        return 1;
 +    }
 +    if (row_end == row_start) return 0;
@@ -619,7 +625,7 @@ index 7d82145..df3d8df 100644
      if (!s || !fp) {
          payload_set_err(err, errlen, "invalid session payload load");
 diff --git a/ds4.h b/ds4.h
-index d765600..8538850 100644
+index d765600..c21a0c0 100644
 --- a/ds4.h
 +++ b/ds4.h
 @@ -262,6 +262,10 @@ uint64_t ds4_engine_hidden_f32_values(ds4_engine *e);
@@ -645,7 +651,7 @@ index d765600..8538850 100644
  #define DS4_SESSION_LAYER_PAYLOAD_MAGIC UINT32_C(0x4c565344) /* "DSVL" */
  #define DS4_SESSION_LAYER_PAYLOAD_VERSION UINT32_C(1)
  #define DS4_SESSION_LAYER_PAYLOAD_U32_FIELDS 14u
-@@ -681,6 +690,31 @@ int ds4_session_write_staged_payload(const ds4_session_payload_file *payload,
+@@ -681,6 +690,33 @@ int ds4_session_write_staged_payload(const ds4_session_payload_file *payload,
  void ds4_session_payload_file_free(ds4_session_payload_file *payload);
  int ds4_session_save_payload(ds4_session *s, FILE *fp, char *err, size_t errlen);
  int ds4_session_load_payload(ds4_session *s, FILE *fp, uint64_t payload_bytes, char *err, size_t errlen);
@@ -656,12 +662,14 @@ index d765600..8538850 100644
 + * a row segment holds the attention rows and position rows of its range.  Writing
 + * the state segment and then every range of [0, rows) in order reproduces exactly
 + * the bytes ds4_session_save_payload writes, and the split readers below rebuild a
-+ * session from that same sequence.  Row ranges must start and end on the 4-token
-+ * compressed block.  ds4_session_load_state_payload fills h[] with the header plus
-+ * the predictor prefix (15 fields, see DS4_QWEN4_PAYLOAD_HEADER_FIELDS), which every
-+ * row load of that checkpoint must be handed back.  A row load does not mark the
-+ * session usable: the checkpoint is only resumable once every range is present, which
-+ * is the caller's bookkeeping.  These entry points are Qwen3.8 only. */
++ * session from that same sequence.  A row range must start on the 4-token
++ * compressed block; its end may stay unaligned only at the checkpoint's own
++ * frontier, because a conversation stops at any row count and only the last
++ * segment can end there.  ds4_session_load_state_payload fills h[] with the header
++ * plus the predictor prefix (15 fields, see DS4_QWEN4_PAYLOAD_HEADER_FIELDS), which
++ * every row load of that checkpoint must be handed back.  A row load does not mark
++ * the session usable: the checkpoint is only resumable once every range is present,
++ * which is the caller's bookkeeping.  These entry points are Qwen3.8 only. */
 +uint64_t ds4_session_payload_state_bytes(ds4_session *s);
 +uint64_t ds4_session_payload_row_bytes(uint32_t row_count);
 +int ds4_session_save_state_payload(ds4_session *s, FILE *fp, char *err, size_t errlen);
@@ -1310,7 +1318,7 @@ index b6ccb6f..2160db0 100644
       * order is the store's own, chosen by --kv-cache-evict-order. Both orders run
       * against real files in their own directory, and the two must disagree. */
 diff --git a/tests/test_qwen4_prompt_checkpoint.c b/tests/test_qwen4_prompt_checkpoint.c
-index d72bb63..68fbcac 100644
+index d72bb63..cf38e58 100644
 --- a/tests/test_qwen4_prompt_checkpoint.c
 +++ b/tests/test_qwen4_prompt_checkpoint.c
 @@ -20,6 +20,8 @@
@@ -1404,7 +1412,7 @@ index d72bb63..68fbcac 100644
      ds4_engine_options options = {
          .model_path = argv[1], .backend = DS4_BACKEND_METAL, .n_threads = 1,
          .context_size = 262144, .prefill_chunk = 8192, .warm_weights = true,
-@@ -205,6 +269,101 @@ int main(int argc, char **argv) {
+@@ -205,6 +269,106 @@ int main(int argc, char **argv) {
            ds4_session_tokens(session)->len == frontier.len, "restored frontier tokens");
      save_payload(session, loaded_path);
      equal_payloads(before, loaded_path);
@@ -1470,6 +1478,11 @@ index d72bb63..68fbcac 100644
 +        check(ds4_session_load_rows_payload(probe, NULL, 0u, header,
 +              DS4_QWEN4_PAYLOAD_HEADER_FIELDS, 1u, 2u, err, sizeof(err)) != 0,
 +              "an off-boundary row range was accepted");
++        /* A conversation stops at any row count, so the frontier end is allowed to
++         * stay unaligned while an interior boundary may not. */
++        check(ds4_session_load_rows_payload(probe, NULL, 0u, header,
++              DS4_QWEN4_PAYLOAD_HEADER_FIELDS, split_at, rows_total - 1u, err, sizeof(err)) != 0,
++              "an unaligned interior row end was accepted");
 +        ds4_session_free(probe);
 +
 +        ds4_session *rebuilt = NULL;

@@ -337,7 +337,7 @@ An invariant with no running test is listed in §13 as a defect, not as done.
 
 ## 13. Defects open today
 
-**D-1 — the coverage identity fails by exactly 2,816 bytes on every compartment write.**
+**D-1 — the coverage identity failed by exactly 2,816 bytes on every compartment write. FIXED IN THE PATCH, not yet installed.**
 **measured** 2026-11-30, 11:10-11:31: **27 of 27** stores refused, every one with the same
 difference — `segments cover 14712099196 of 14712102012 payload bytes` — across 1.08 GB to
 14.7 GB payloads and all four reasons (`cold`, `continued`, `near-tail`, `evict`, `shutdown`).
@@ -391,7 +391,7 @@ agrees with the reader.** What is left is unproven: the reader's own walk, or a 
 no longer exists. **T-1 answers it. It is not answerable from the store directory, and I am not
 going to guess at it.**
 
-**D-3 — after a compartment load, the manifest's file position is past its trailer.**
+**D-3 — after a compartment load, the manifest's file position was past its trailer. FIXED IN THE SAME PATCH.**
 Read, not yet observed, because no v3 load has ever completed. The writer puts the trailer
 immediately after the index: `header | text_bytes | text | index | trailer` and nothing else
 (ds4_kvstore.c:2097-2101). The caller seeks correctly to `48 + 4 + text + index`
@@ -461,6 +461,19 @@ carries forward: **a step whose acceptance test has not run is not a shipped ste
   then green, (5) the oracle T-1 on a stopped server, (6) then and only then the install.
   Steps 1-4 need no GPU: the store's fixture mocks the engine, which is the cheapest gate this
   project has and the one that was skipped twice.
+- **T-6 the mock must model the rule the defect lives in.** The fixture ran green on a build that
+  refused 27 of 27 writes, because its mock emitted `rate × count` for every range — so a range's
+  size depended only on its length, which is the exact assumption the engine breaks. A faithful
+  mock now emits one predictor row less for the range that ends at the frontier (`mock_pred_row`,
+  deliberately not a multiple of the per-token rate, so nothing can assume "a token is missing").
+  **The check to ask of any mock: which rule of the real thing does it not reproduce? If that rule
+  is the one under test, the green means nothing.**
+- **T-7 a regenerated patch is diffed from the previous stage to the combined tree, with no file
+  list.** The first regeneration of `0020` after this fix was limited to eight paths and silently
+  dropped `ds4_metal.m` and the oracle test — 27/27 applied clean and the link died on
+  `_ds4_gpu_drift_flags`. The byte-identity loop did not catch it either, because it iterated the
+  same eight paths. Both gates must take their file list **from the diff**, not from a remembered
+  list. This is the second time this exact class bit the project.
 - Standing gates after any build change: `kv cache discarded reason` → 0, `kv cache entry kept
   reason` → 1, `disk-fork` → 1, the seam check (the launcher's captured argv plus `--help`
   against the installed binary, zero `unknown option`), byte-identity of a fresh worktree

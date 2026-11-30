@@ -759,7 +759,7 @@ index d43717f..0b79f6d 100644
      opt(fp, c, "--tool-memory-max-ids N", "Exact tool-call IDs kept in RAM. Default: 100000");
      fputc('\n', fp);
 diff --git a/ds4_kvstore.c b/ds4_kvstore.c
-index 27305f2..e5e4e45 100644
+index 27305f2..8ec5aa3 100644
 --- a/ds4_kvstore.c
 +++ b/ds4_kvstore.c
 @@ -25,7 +25,7 @@
@@ -1502,7 +1502,7 @@ index 27305f2..e5e4e45 100644
      return ok;
  }
  
-@@ -1050,6 +1581,580 @@ static bool kv_cache_tail_promote(const char *path, uint8_t reason) {
+@@ -1050,6 +1581,575 @@ static bool kv_cache_tail_promote(const char *path, uint8_t reason) {
      return ok;
  }
  
@@ -1848,28 +1848,32 @@ index 27305f2..e5e4e45 100644
 +        return false;
 +    }
 +
-+    /* Carry forward every range the donor already holds that ends on or below the
-+     * last block boundary at or under its frontier.  The donor's own last range may
-+     * end unaligned, and a new range must start on the block, so the few rows
-+     * between that boundary and the donor's frontier are written again -- at most
-+     * three tokens, and the alternative is a segment whose start lies off the
-+     * compressed block. */
++    /* Carry forward the ranges the donor already holds, EXCLUDING the range that ends
++     * at the donor's frontier.  A range's bytes depend on the position it was written
++     * at, not only on the range: the range that ends at its own checkpoint's frontier
++     * holds no predictor row for its last token, because at that moment that token WAS
++     * the conversation's last token (ds4.c sizes the predictor layer by rows-1).  In a
++     * deeper checkpoint the same range is interior and needs that row, so inheriting it
++     * leaves the new checkpoint one predictor row -- 2,816 bytes on this model -- short
++     * of the payload, at any depth, on every write that has a donor.  Measured
++     * 2026-11-30: 27 of 27 writes refused for exactly that amount, and the only writes
++     * that passed were the ones with no donor to inherit from.  The frontier range is
++     * therefore always rewritten. */
 +    kv_cache_refresh(kc);
 +    const int donor = kv_cache_find_donor(kc, text, text_len, model_id, ctx_size, rows);
-+    uint32_t base = 0;
++    int carry = 0;
 +    if (donor >= 0) {
 +        const ds4_kvstore_entry *d = &kc->entry[donor];
-+        base = (d->tokens / 4u) * 4u;
-+        if (base > rows) base = 0;
++        while (carry < d->segment_count && d->rows[carry].row_end < d->tokens) carry++;
 +    }
++    /* Every carried range is a full segment_tokens wide (the donor's frontier range is
++     * excluded, and that is the only one that may end unaligned), so the cursor stays
++     * on the 4-token block that a new range must start on. */
++    uint32_t cursor = carry > 0 ? kc->entry[donor].rows[carry - 1].row_end : 0u;
 +    /* The plan: inherited ranges, then one range per segment_tokens, then the
 +     * frontier range to `rows` even when it is unaligned -- the case the engine
 +     * accepts since repo 430c450, because a conversation stops at any row count. */
-+    int carry = 0;
-+    if (donor >= 0 && base > 0)
-+        while (carry < kc->entry[donor].segment_count &&
-+               kc->entry[donor].rows[carry].row_end <= base) carry++;
-+    uint32_t plan_cap = (uint32_t)carry + 2u + (rows - base) / segment_tokens;
++    uint32_t plan_cap = (uint32_t)carry + 2u + (rows - cursor) / segment_tokens;
 +    if (plan_cap > DS4_KVSTORE_MAX_ROW_SEGMENTS) {
 +        kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
 +                "%s: kv cache skipped tokens=%u reason=%s because %u segments exceed the limit",
@@ -1882,15 +1886,6 @@ index 27305f2..e5e4e45 100644
 +    plan.segment_count = carry;
 +    plan.segment_tokens = segment_tokens;
 +    for (int i = 0; i < carry; i++) plan.rows[i] = kc->entry[donor].rows[i];
-+    uint32_t cursor = carry > 0 ? plan.rows[carry - 1].row_end : 0u;
-+    if (cursor != base) {
-+        /* The donor's list does not end where the carry rule says it should: this
-+         * is not a donor, and every range gets written. */
-+        plan.segment_count = 0;
-+        cursor = 0;
-+        carry = 0;
-+        base = 0;
-+    }
 +    uint64_t new_rows_bytes_est = 0;
 +    while (rows - cursor >= segment_tokens) {
 +        plan.rows[plan.segment_count].row_start = cursor;
@@ -2083,7 +2078,7 @@ index 27305f2..e5e4e45 100644
  bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
                                          ds4_engine *engine,
                                          ds4_session *session,
-@@ -1132,7 +2237,6 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
+@@ -1132,7 +2232,6 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
              ds4_kvstore_entry entry = {0};
              bool compatible = ds4_kvstore_read_entry_file(path, sha, &entry) &&
                  entry.model_id == (uint8_t)model_id &&
@@ -2091,7 +2086,7 @@ index 27305f2..e5e4e45 100644
                  entry.ctx_size <= (uint32_t)ds4_session_ctx(session) &&
                  kv_cache_file_text_matches(path, sha, text, text_len);
              ds4_kvstore_entry_free(&entry);
-@@ -1225,7 +2329,6 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
+@@ -1225,7 +2324,6 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
          .model_id = (uint8_t)model_id,
          .quant_bits = (uint8_t)quant_bits,
          .ctx_size = (uint32_t)ds4_session_ctx(session),
@@ -2099,7 +2094,7 @@ index 27305f2..e5e4e45 100644
      };
      /* One admission rule for every checkpoint, the frontier included: the store
       * fills to --kv-disk-space-mb and the exit order then frees room. There is
-@@ -1295,6 +2398,7 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
+@@ -1295,6 +2393,7 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
                              (uint32_t)store_tokens.len, 0,
                              (uint32_t)ds4_session_ctx(session),
                              now, now, payload_bytes);
@@ -2107,7 +2102,7 @@ index 27305f2..e5e4e45 100644
      uint8_t tb[4];
      ds4_kvstore_le_put32(tb, (uint32_t)text_len);
      uint64_t trailer_bytes = 0;
-@@ -1444,6 +2548,7 @@ static bool kv_text_path_excluded(const ds4_kvstore_lookup_bound *bound,
+@@ -1444,6 +2543,7 @@ static bool kv_text_path_excluded(const ds4_kvstore_lookup_bound *bound,
  int ds4_kvstore_find_text_prefix_bound(ds4_kvstore *kc, const char *prompt_text,
                                         int model_id, int quant_bits, int ctx_size,
                                         const ds4_kvstore_lookup_bound *bound) {
@@ -2115,7 +2110,7 @@ index 27305f2..e5e4e45 100644
      if (!prompt_text) return -1;
      const size_t prompt_bytes = strlen(prompt_text);
      kv_cache_refresh(kc);
-@@ -1458,7 +2563,6 @@ int ds4_kvstore_find_text_prefix_bound(ds4_kvstore *kc, const char *prompt_text,
+@@ -1458,7 +2558,6 @@ int ds4_kvstore_find_text_prefix_bound(ds4_kvstore *kc, const char *prompt_text,
          if ((int)e->tokens < kc->opt.min_tokens) continue;
          if (e->model_id != (uint8_t)model_id) continue;
          if ((uint32_t)ctx_size < e->ctx_size) continue;
@@ -2123,7 +2118,7 @@ index 27305f2..e5e4e45 100644
          cand[n++] = (kv_text_candidate){ e->text_bytes, i };
      }
      qsort(cand, (size_t)n, sizeof(cand[0]), kv_text_candidate_cmp);
-@@ -1507,6 +2611,74 @@ int ds4_kvstore_try_load_text(ds4_kvstore *kc,
+@@ -1507,6 +2606,72 @@ int ds4_kvstore_try_load_text(ds4_kvstore *kc,
                                             responses_protocol, NULL);
  }
  
@@ -2138,7 +2133,7 @@ index 27305f2..e5e4e45 100644
 +static bool kv_manifest_load_payload(ds4_kvstore *kc, ds4_session *session,
 +                                     ds4_kvstore_entry *hdr, FILE *manifest_fp,
 +                                     char *err, size_t errlen) {
-+    uint64_t covered = 0;
++    (void)manifest_fp;
 +    char *sp = kv_segment_path(kc, hdr->state_sha);
 +    FILE *fp = fopen(sp, "rb");
 +    if (!fp) {
@@ -2159,7 +2154,6 @@ index 27305f2..e5e4e45 100644
 +                             h[7], hdr->tokens);
 +        return false;
 +    }
-+    covered += hdr->state_bytes;
 +    for (int i = 0; i < hdr->segment_count; i++) {
 +        char *p = kv_segment_path(kc, hdr->rows[i].name);
 +        FILE *rf = fopen(p, "rb");
@@ -2176,15 +2170,14 @@ index 27305f2..e5e4e45 100644
 +        fclose(rf);
 +        free(p);
 +        if (rc != 0) return false;
-+        covered += hdr->rows[i].bytes;
 +    }
-+    /* The trailer follows the payload, and the payload of a manifest is not in the
-+     * manifest: leave the file positioned where the segments end, which is where
-+     * the trailer was written. */
-+    return fseeko(manifest_fp,
-+                  (off_t)(DS4_KVSTORE_FIXED_HEADER + 4ull + hdr->text_bytes +
-+                          hdr->index_bytes + covered),
-+                  SEEK_SET) == 0;
++    /* Nothing to position: the manifest holds no payload, so its trailer begins right
++     * after its index, which is where the caller already seeked this stream (the
++     * version-aware seek in ds4_kvstore_try_load_text_bound).  An earlier version seeked
++     * here by the size of the SEGMENTS, which put the trailer read gigabytes past the end
++     * of the manifest -- the tool map, the session title and the vision identity would all
++     * have been read from nothing. */
++    return true;
 +}
 +
 +/* One payload, whichever envelope names it. */
@@ -2198,7 +2191,7 @@ index 27305f2..e5e4e45 100644
  int ds4_kvstore_try_load_text_bound(ds4_kvstore *kc,
                                      ds4_engine *engine,
                                      ds4_session *session,
-@@ -1539,7 +2711,9 @@ int ds4_kvstore_try_load_text_bound(ds4_kvstore *kc,
+@@ -1539,7 +2704,9 @@ int ds4_kvstore_try_load_text_bound(ds4_kvstore *kc,
      uint32_t text_bytes = 0;
      ds4_kvstore_entry hdr = {0};
      const char *fail_reason = "invalid header";
@@ -2209,7 +2202,7 @@ index 27305f2..e5e4e45 100644
      char *cached_text = NULL;
      if (header_ok) {
          if (hdr.model_id != (uint8_t)model_id) {
-@@ -1550,7 +2724,10 @@ int ds4_kvstore_try_load_text_bound(ds4_kvstore *kc,
+@@ -1550,7 +2717,10 @@ int ds4_kvstore_try_load_text_bound(ds4_kvstore *kc,
              fail_reason = "cached text is longer than prompt";
          } else {
              cached_text = kv_xmalloc((size_t)text_bytes + 1);
@@ -2221,7 +2214,7 @@ index 27305f2..e5e4e45 100644
                  header_ok = false;
                  fail_reason = "truncated cached text";
              } else {
-@@ -1587,14 +2764,15 @@ int ds4_kvstore_try_load_text_bound(ds4_kvstore *kc,
+@@ -1587,14 +2757,15 @@ int ds4_kvstore_try_load_text_bound(ds4_kvstore *kc,
          fclose(fp);
          free(cached_text);
          free(path);
@@ -2240,7 +2233,7 @@ index 27305f2..e5e4e45 100644
      {
          const ds4_tokens *loaded_tokens = ds4_session_tokens(session);
          if (loaded_tokens && loaded_tokens->len == (int)hdr.tokens) {
-@@ -1647,6 +2825,14 @@ int ds4_kvstore_try_load_text_bound(ds4_kvstore *kc,
+@@ -1647,6 +2818,14 @@ int ds4_kvstore_try_load_text_bound(ds4_kvstore *kc,
          } else {
              ds4_session_invalidate(session);
              unlink(path);
@@ -2255,7 +2248,7 @@ index 27305f2..e5e4e45 100644
              kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
                      "%s: kv cache discarded corrupt text-prefix payload%s%s %s",
                      kv_log_name(kc),
-@@ -1689,6 +2875,7 @@ int ds4_kvstore_try_load_text_bound(ds4_kvstore *kc,
+@@ -1689,6 +2868,7 @@ int ds4_kvstore_try_load_text_bound(ds4_kvstore *kc,
      }
      free(cached_text);
      free(path);
@@ -2687,10 +2680,22 @@ index baeda11..207a9cc 100644
      kv_cache_evict(&kc, NULL, incoming_bytes, &incoming);
  
 diff --git a/tests/test_kvstore_near_tail.c b/tests/test_kvstore_near_tail.c
-index b6ccb6f..0d745dd 100644
+index b6ccb6f..4a0d2c1 100644
 --- a/tests/test_kvstore_near_tail.c
 +++ b/tests/test_kvstore_near_tail.c
-@@ -81,6 +81,42 @@ void ds4_tokens_free(ds4_tokens *t){
+@@ -19,6 +19,11 @@ struct ds4_session {
+ static char fixture_dir[256];
+ static bool override_payload_size;
+ static uint64_t reported_payload_bytes;
++/* The range that ends at the conversation's own frontier is short by one predictor row
++ * (ds4.c sizes the predictor layer by rows-1).  It is deliberately NOT a multiple of the
++ * per-token rate, so nothing in the store can get away with assuming a whole token is
++ * missing.  The pre-compartment fixtures leave it at 0. */
++static uint32_t mock_pred_row;
+ static int fail_stage, fail_write, fail_rename, stage_calls;
+ static int fail_dir,fail_read_dir;
+ static const char *fail_unlink_path;
+@@ -81,6 +86,42 @@ void ds4_tokens_free(ds4_tokens *t){
      free(t->v);
      memset(t,0,sizeof(*t));
  }
@@ -2733,18 +2738,22 @@ index b6ccb6f..0d745dd 100644
  void ds4_tokens_copy(ds4_tokens *to,const ds4_tokens *from){
      to->len=0;
      for(int i=0;i<from->len;i++)ds4_tokens_push(to,from->v[i]);
-@@ -130,7 +166,9 @@ void ds4_session_invalidate(ds4_session *s){
+@@ -130,7 +171,13 @@ void ds4_session_invalidate(ds4_session *s){
      s->tokens.len=0;
  }
  uint64_t ds4_session_payload_bytes(ds4_session *s) {
 -    return override_payload_size ? reported_payload_bytes : 4ull + 4ull * s->tokens.len + 16ull;
 +    if (override_payload_size) return reported_payload_bytes;
-+    return 4ull + 4ull * s->tokens.len + 16ull +
++    /* The engine sizes the predictor layer by rows-1: it holds no row for the
++     * conversation's last token.  The total is therefore one predictor row short of
++     * a plain rate x rows, and the fixture has to say so or it proves nothing about
++     * what the real writer emits. */
++    return 4ull + 4ull * s->tokens.len + 16ull - mock_pred_row +
 +           ds4_session_payload_row_bytes((uint32_t)s->tokens.len);
  }
  int ds4_session_stage_payload(ds4_session *s,ds4_session_payload_file *out,char *err,size_t cap){
      (void)err;
-@@ -314,10 +352,323 @@ static void evict_order_case(int write_oldest,ds4_engine *e){
+@@ -314,10 +361,366 @@ static void evict_order_case(int write_oldest,ds4_engine *e){
  static int entry_index(ds4_kvstore *k,const char *path){
      kv_cache_refresh(k);
      for(int i=0;i<k->len;i++)if(!strcmp(k->entry[i].path,path))return i;
@@ -2787,11 +2796,18 @@ index b6ccb6f..0d745dd 100644
 +    assert(a % 4u == 0u);                       /* a range starts on the block */
 +    assert(b <= (uint32_t)s->tokens.len);
 +    assert(b % 4u == 0u || b == (uint32_t)s->tokens.len);  /* only the frontier may not */
++    const uint64_t full = (uint64_t)mock_row_rate * (b - a);
++    const uint64_t want = (b == (uint32_t)s->tokens.len) ? full - mock_pred_row : full;
++    uint8_t *img = malloc((size_t)full);
++    assert(img);
 +    for (uint32_t i = a; i < b; i++) {
-+        uint32_t tok = (uint32_t)s->tokens.v[i];
-+        assert(fwrite(&tok, 4, 1, f) == 1);
-+        assert(fwrite(&i, 4, 1, f) == 1);
++        uint32_t tok = (uint32_t)s->tokens.v[i], pos = i;
++        memcpy(img + (uint64_t)(i - a) * 8u, &tok, 4);
++        memcpy(img + (uint64_t)(i - a) * 8u + 4, &pos, 4);
 +    }
++    /* The frontier range emits fewer bytes than it spans, exactly as the engine does. */
++    assert(fwrite(img, 1, (size_t)want, f) == want);
++    free(img);
 +    if (fail_rows_short) assert(fwrite("x", 1, 1, f) == 1);
 +    return 0;
 +}
@@ -2818,9 +2834,11 @@ index b6ccb6f..0d745dd 100644
 +                                  char *err, size_t cap) {
 +    (void)err; (void)cap; (void)h_count;
 +    load_rows_calls++;
-+    if (bytes != (uint64_t)mock_row_rate * (b - a)) return 1;
++    const uint64_t full = (uint64_t)mock_row_rate * (b - a);
++    const uint64_t want = (b == (uint32_t)s->tokens.len) ? full - mock_pred_row : full;
++    if (bytes != want) return 1;
 +    if ((uint32_t)s->tokens.len != h[7]) return 1;      /* the state comes first */
-+    for (uint32_t i = a; i < b; i++) {
++    for (uint32_t i = a; (uint64_t)(i - a) * 8u + 8u <= want; i++) {
 +        uint32_t tok = 0, pos = 0;
 +        if (fread(&tok, 4, 1, f) != 1 || fread(&pos, 4, 1, f) != 1) return 1;
 +        if (pos != i || tok != (uint32_t)s->tokens.v[i]) return 1;   /* its own rows, in order */
@@ -2875,6 +2893,7 @@ index b6ccb6f..0d745dd 100644
 + * is a miss that leaves every file in place for the next candidate. */
 +static void compartment_case(ds4_engine *e) {
 +    mock_row_rate = 8;
++    mock_pred_row = 3;
 +    save_state_calls = save_rows_calls = load_state_calls = load_rows_calls = 0;
 +    ds4_session shallow = {0}, mid = {0}, deep = {0};
 +    for (int i = 0; i < 512; i++) ds4_tokens_push(&shallow.tokens, i % 26);
@@ -2907,19 +2926,41 @@ index b6ccb6f..0d745dd 100644
 +    char shallow_state[DS4_KVSTORE_SEGMENT_NAME];
 +    memcpy(shallow_state, k.entry[si].state_sha, sizeof(shallow_state));
 +
-+    /* The next frontier of the same conversation writes one new range and nothing
-+     * else: the four ranges below its donor's frontier are named, not rewritten. */
++    /* The next frontier of the same conversation inherits the ranges strictly below its
++     * donor's frontier and writes two: the donor's frontier range and the new one.  The
++     * frontier range is rewritten on purpose -- it holds no predictor row for its last
++     * token, which was legal when it WAS the conversation's last token and is a hole now
++     * that the conversation is deeper.  This is the assertion that the field paid 27 of 27
++     * refused writes for: with that range inherited, every checkpoint with a donor came up
++     * exactly one predictor row short of the payload and published nothing. */
 +    assert(store_seg(&k, e, &mid, "foo-bar", 128));
-+    assert(save_rows_calls == 5);
-+    assert(kv_file_count(dir) == 9);
-+    assert(store_seg(&k, e, &deep, "foo-bar-baz-qux", 128));
 +    assert(save_rows_calls == 6);
-+    assert(kv_file_count(dir) == 12);
++    assert(kv_file_count(dir) == 10);
++    assert(store_seg(&k, e, &deep, "foo-bar-baz-qux", 128));
++    assert(save_rows_calls == 8);
++    assert(kv_file_count(dir) == 14);
 +    char *mid_p = key_path(&k, "foo-bar"), *deep_p = key_path(&k, "foo-bar-baz-qux");
 +    kv_cache_refresh(&k);
++    const int mi = entry_index(&k, mid_p);
++    assert(k.entry[mi].segment_count == 5);
++    for (int i = 0; i < 3; i++) assert(!strcmp(k.entry[mi].rows[i].name, shared[i]));
++    assert(strcmp(k.entry[mi].rows[3].name, shared[3]) != 0);   /* the donor's frontier range, rewritten */
 +    const int di = entry_index(&k, deep_p);
 +    assert(k.entry[di].segment_count == 6);
-+    for (int i = 0; i < 4; i++) assert(!strcmp(k.entry[di].rows[i].name, shared[i]));
++    for (int i = 0; i < 3; i++) assert(!strcmp(k.entry[di].rows[i].name, shared[i]));
++    assert(strcmp(k.entry[di].rows[3].name, shared[3]) != 0);
++    /* Coverage of every checkpoint, measured against the bytes on disk: the rule above is
++     * what makes this hold at the second frontier and beyond, not only at the first. */
++    const ds4_session *which[3] = { &shallow, &mid, &deep };
++    char *paths[3] = { shallow_p, mid_p, deep_p };
++    for (int c = 0; c < 3; c++) {
++        const int ix = entry_index(&k, paths[c]);
++        assert(ix >= 0);
++        const ds4_kvstore_entry *en = &k.entry[ix];
++        uint64_t sum = en->state_bytes;
++        for (int i = 0; i < en->segment_count; i++) sum += en->rows[i].bytes;
++        assert(sum == ds4_session_payload_bytes((ds4_session *)which[c]));
++    }
 +    /* Coverage: the segments of a checkpoint are its payload, once each. */
 +    uint64_t covered = k.entry[di].state_bytes;
 +    for (int i = 0; i < k.entry[di].segment_count; i++) covered += k.entry[di].rows[i].bytes;
@@ -2932,8 +2973,8 @@ index b6ccb6f..0d745dd 100644
 +     * affordable inside --kv-disk-space-mb. */
 +    assert(k.bytes_held == dir_bytes(dir));
 +    uint64_t billed = k.bytes_held;
-+    /* Three checkpoints of one conversation cost less than three copies: the four
-+     * ranges the shallowest wrote are on the disk once, not three times. */
++    /* Three checkpoints of one conversation cost less than three copies: the three
++     * ranges below the shallowest frontier are on the disk once, not three times. */
 +    assert(billed < k.entry[di].checkpoint_bytes * 3);
 +
 +    /* A segment nothing else names is deleted; one another manifest names stays.
@@ -2948,11 +2989,21 @@ index b6ccb6f..0d745dd 100644
 +    ds4_kvstore_evict(&k, NULL, 0, NULL);
 +    assert(access(shallow_p, F_OK) != 0);
 +    assert(access(mid_p, F_OK) == 0 && access(deep_p, F_OK) == 0);
-+    for (int i = 0; i < 4; i++) {
++    for (int i = 0; i < 3; i++) {
 +        char name[64];
 +        snprintf(name, sizeof(name), "%s.kv", shared[i]);
 +        char *p = ds4_kvstore_path_join(dir, name);
 +        assert(access(p, F_OK) == 0);        /* still named by the two that remain */
++        free(p);
++    }
++    {
++        /* The shallowest checkpoint's frontier range was never inherited, so nothing else
++         * named it and it leaves with its manifest.  Reference counting is what this file
++         * exists to test, and this is the case the old shared-everything assumption hid. */
++        char name[64];
++        snprintf(name, sizeof(name), "%s.kv", shared[3]);
++        char *p = ds4_kvstore_path_join(dir, name);
++        assert(access(p, F_OK) != 0);
 +        free(p);
 +    }
 +    {
@@ -3047,6 +3098,7 @@ index b6ccb6f..0d745dd 100644
 + * checkpoint that covers less than that would resume a session with holes in it. */
 +static void coverage_refusal_case(ds4_engine *e) {
 +    mock_row_rate = 8;
++    mock_pred_row = 3;
 +    fail_rows_short = 1;
 +    ds4_session s = {0};
 +    for (int i = 0; i < 512; i++) ds4_tokens_push(&s.tokens, i % 26);
@@ -3068,7 +3120,7 @@ index b6ccb6f..0d745dd 100644
  /* C11(c) (owner ruling 2026-11-28): a request never destroys a checkpoint, so a
   * candidate it rejects is passed over by the search instead of unlinked. For the
   * server's fork walk the store owes two things: a reject list the request owns,
-@@ -820,6 +1171,152 @@ int main(void){
+@@ -820,6 +1223,152 @@ int main(void){
          assert(!rmdir(vdir));
          assert(!rmdir(fixture_dir));
      }
@@ -3221,7 +3273,7 @@ index b6ccb6f..0d745dd 100644
      /* C10: the operator's --kv-disk-space-mb is the only ceiling, and the exit
       * order is the store's own, chosen by --kv-cache-evict-order. Both orders run
       * against real files in their own directory, and the two must disagree. */
-@@ -827,6 +1324,8 @@ int main(void){
+@@ -827,6 +1376,8 @@ int main(void){
      evict_order_case(0,&e);
      evict_order_case(1,&e);
      fork_walk_case(&e);

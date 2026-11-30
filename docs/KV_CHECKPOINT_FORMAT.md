@@ -1,0 +1,450 @@
+# The KV checkpoint file — specification
+
+**Status: normative.** This page defines every file the server keeps in a `--kv-disk-dir`
+directory, what each byte means, what makes a checkpoint correct, and what makes one
+readable. Code that disagrees with this page is wrong, including code that passes its
+tests today. Open disagreements are listed in §13 with their evidence.
+
+**Written 2026-11-30**, after two compartment builds shipped and failed in the field on the
+same night. The format was built in three steps from the writer outward, and the writer and
+the reader were never made to agree on paper first. This page is that paper.
+
+**Evidence base.** Every `file:line` is read from `/tmp/ds4-spec` = upstream `b3f5018` +
+8 upstream + 19 local patches applied clean from `~/repos/ds4` at `45ea92a` (`none` markers,
+`PRISTINE TREE = LANDED TREE`). That is the source that compiled the installed binary
+`9715ed6d88853c61`. Claims marked **measured** come from `~/ds4-512k.log` or from the store
+directory on this box, with the line quoted. Claims marked **inference** are mine and unproven.
+
+---
+
+## 1. Vocabulary
+
+| Term | Meaning |
+|---|---|
+| **checkpoint** | One resumable state of one conversation at one depth. Two file kinds today, one file (v2) or several (v3). |
+| **envelope** | The store's own 48-byte header, in front of every file the store *indexes*. |
+| **key text** | The rendered prompt text a checkpoint is keyed by. A checkpoint is findable only by a request whose text starts with it. |
+| **frontier** | The token depth a checkpoint resumes at. `tokens` in the header. |
+| **state** | The part of the payload that changes on every write: the fixed-size tensors. |
+| **row range** | The part of the payload that does not change once those tokens are computed: the attention rows of one token range. |
+| **coverage** | Every payload byte is held by exactly one file of the checkpoint. |
+| **miss** | A file exists but this request cannot use it. Never an error, never a delete. |
+| **corrupt** | A file's own bytes fail their own layout proof. A miss for this build; the startup sweep may delete it. |
+
+## 2. The directory
+
+- One directory per rope profile in practice, one per server always (C2). The header now
+  carries a provenance frame id (§11), so a shared directory costs warmth, not correctness.
+- Every file is named `<40 hex>.kv`. `ds4_kvstore_sha_hex_name` (ds4_kvstore.c:341) is the
+  only test of "this file is mine"; **a file whose name is not 40 hex is never touched** by
+  the sweep or the eviction, whatever it is.
+- All writes go to a temporary in the same directory (`kv_tmp_name`, ds4_kvstore.c:1630) and
+  are published by `rename`. A half-written file therefore never carries a final name.
+- The name of a file means one of three things, and only the envelope says which:
+  the SHA-1 of the key text (a v2 checkpoint or a v3 manifest), the SHA-1 of the file's own
+  bytes (a v3 row segment), or the SHA-1 of `"<manifest sha>" ++ "state"` (a v3 state segment).
+
+## 3. The envelope — 48 bytes, every indexed file
+
+`ds4_kvstore_fill_header` (ds4_kvstore.c:405) writes it; `kv_read_header_impl`
+(ds4_kvstore.c:655) reads it. Integers are little-endian.
+
+| Off | Size | Field | Notes |
+|---|---|---|---|
+| 0 | 3 | magic `KVC` | a file without it is not an envelope (see §10: segments have no magic) |
+| 3 | 1 | **version** | `2` = whole payload, `3` = manifest (`DS4_KVSTORE_VERSION_MANIFEST`, ds4_kvstore.h:17). Anything else is refused at read. |
+| 4 | 1 | routed-expert `quant_bits` | supported set: 2,4,5,6,8 (ds4_kvstore.c:439) |
+| 5 | 1 | reason | `cold`1 `continued`2 `evict`3 `shutdown`4 `agent-system`5 `agent-session`6 `near-tail`7 (ds4_kvstore.h:38-47, `ds4_kvstore_reason_code` :171). **Descriptive only: it decides nothing about eviction since C10.** |
+| 6 | 1 | `ext_flags` | bit 0 tool map, 1 responses-visible, 2 thinking-visible, 3 session title, 4 vision identity (ds4_kvstore.h:28-36). Bit 1 or 2 selects the key kind the log prints (ds4_kvstore.c:183). |
+| 7 | 1 | `model_id` | |
+| 8 | 4 | **tokens** | the frontier, in tokens |
+| 12 | 4 | hits | re-stamped on every load (`ds4_kvstore_touch_file`, :749) |
+| 16 | 4 | ctx_size | inside the frame digest, so `--ctx` is part of a checkpoint's identity |
+| 20 | 1 | `KV_CACHE_PAYLOAD_ABI` | the payload *shape* version |
+| 21 | 3 | **frame id** | 24-bit provenance digest (§11) |
+| 24 | 8 | created_at | |
+| 32 | 8 | last_used | the eviction clock (§9) |
+| 40 | 8 | `payload_bytes` | **v2: the payload body length. v3: the segment-index length.** One field, two meanings, chosen by the version byte. This is what keeps `ds4_kvstore_read_entry_file`'s size proof true for both. |
+
+After the envelope: a 4-byte `text_bytes`, the key text, then the body (§4 or §5), then the
+trailer. The trailer is a sequence of sections located by `ext_flags` bits
+(`kv_trailer_write`, ds4_kvstore.c:1435) and it is **read from the file's current position**
+after the payload (`hooks->load`, ds4_kvstore.c:2813). The position rule is therefore part of
+the format, and it is one of today's open defects (§13, D-3).
+
+## 4. Version 2 — the whole-payload checkpoint
+
+One file, one checkpoint. Written by `qwen4_session_save_payload` (ds4.c:65717), read by
+`qwen4_session_load_payload` (ds4.c:65767). Body order, exactly once:
+
+| # | Bytes | Content | Size |
+|---|---|---|---|
+| 1 | 52 | payload header, 13 u32 | magic `DSV4`, payload version, ctx_size, prefill_cap, ctx_cap, ctx_cap, `N_EMBD*N_HC`, **rows**, `N_LAYER`, `N_HEAD_DIM`, `N_INDEXER_HEAD_DIM`, `N_VOCAB`, tag `0x51573803` |
+| 2 | 4·rows | the token list | every id must be `< N_VOCAB` on read (ds4.c:65794) |
+| 3 | 4·`N_VOCAB` | the logits row | |
+| 4 | 4 | `mtp_rows` | `rows-1` when the pending row is present, else 0 |
+| 5 | 4 | `tail` | 1 when the predictor holds the pending row for the last token |
+| 6 | `4·N_EMBD·N_HC` | `mtp_tail_R` | only when `tail` |
+| 7 | per layer | **one pass over `il` in `0..N_LAYER`, in layer order** | a **linear** layer writes `layer_lin_state` then `layer_lin_hist` (fixed size); any other layer writes `layer_k_cache`, `layer_v_cache`, `layer_ik_cache`, `layer_block_key` for `[0, n)` where `n = mtp_rows` for the predictor layer and `n = rows` for every other one |
+| 8 | fixed | `ple_hist` | `(N_PLE_CONV-1)·N_PLE_NGRAM·N_EMBD·N_HC·4` |
+| 9 | 32 | `ple_prev[8]` | `DS4_MAX_PLE_NGRAM = 8` (ds4.c:521), one u32 each, each `< N_VOCAB` on read (ds4.c:65861) |
+| 10 | 4 | `mrope_delta` | |
+| 11 | 16·rows | `pos3` | **one block at the end of the file, not per layer** |
+
+**The two facts that the compartment format turns on:**
+- The pass at line 7 is branched per layer already (`ds4_qwen4_layer_is_linear`), so "the
+  fixed-size part" and "the row-sized part" are not a new idea in the engine — they are the
+  branch the writer already makes.
+- Line 7 interleaves the two kinds **by layer**, so a v2 file is not "state then rows".
+  Any claim that per-range files concatenate to a v2 file is false. This was written into
+  the design as an acceptance criterion and it was wrong (§13, D-1's history).
+
+## 5. Version 3 — the compartment checkpoint
+
+Three kinds of file, one checkpoint. The envelope is version 3 only on the **manifest**; the
+two segment kinds carry **no envelope at all**.
+
+### 5.1 The manifest
+
+Name: the SHA-1 of the key text, as in v2 — because lookup hashes the request text and
+compares a stored byte prefix, and anything else would need a second index.
+Contents: `envelope | text_bytes | key text | segment index | trailer`. **No payload.**
+`payload_bytes` holds the index length.
+
+The index (`kv_manifest_build_index` ds4_kvstore.c:1777, `kv_manifest_read_index` :470):
+
+| Off | Size | Field |
+|---|---|---|
+| 0 | 4 | magic `0x4d564b34` (`4KVM`) |
+| 4 | 4 | `segment_tokens` (32,768 today) |
+| 8 | 4 | state present |
+| 12 | 4 | `row_count` |
+| 16 | 8 | `state_bytes` |
+| 24 | 8 | `rows_bytes` = sum of every row range's bytes |
+| 32 | 41 | state segment name (hex, NUL-terminated) |
+| 73 + 57·i | 41 | range *i* name |
+| | 4 | `row_start` |
+| | 4 | `row_end` |
+| | 8 | bytes of that range's file |
+
+An index is rejected (a **miss**, the file stays) unless: `row_count` in `1..4096`
+(`DS4_KVSTORE_MAX_ROW_SEGMENTS`), the byte length equals the declared count exactly, the
+ranges run from 0 to `tokens` with no gap and no overlap, every `row_start` is on the
+4-token block, `Σ bytes == rows_bytes`, and `state_bytes != 0` (ds4_kvstore.c:515-530).
+
+### 5.2 The state segment
+
+Name: SHA-1 of `"<manifest sha>" ++ "state"`. Written by `ds4_session_save_state_payload`
+(ds4.c:66519). Contents: rows 1-6, 8, 9, 10 of the v2 table — that is **the payload header,
+the token list, the logits row, the two predictor fields, the pending row, every linear
+layer's state and conv history, the PLE conv history, the n-gram context, the mRoPE delta**.
+No attention rows. No `pos3`.
+
+Its size is `ds4_session_payload_state_bytes` (ds4.c:66501) and it is **measured** at
+119,597,152 bytes for a 131,072-token checkpoint (`3a881aa4….kv`, store directory, 23:31).
+
+### 5.3 The row segment
+
+Name: the SHA-1 of the file's own bytes. Written by `ds4_session_save_rows_payload`
+(ds4.c:66581). **No header of any kind.** Contents, in order: for every non-linear layer in
+layer order, `k[start,end)`, `v[start,end)`, `ik[start,end)`, `block_key[start/4, …)`; then
+`pos3[start,end)`.
+
+Per-token bytes on this model, and they close exactly:
+
+| Part | Bytes per token |
+|---|---|
+| `k` + `v` | 2 × (`N_HEAD_KV·N_HEAD_DIM·2`) = 2 × 1,024 |
+| `ik` | `N_INDEXER_HEAD_DIM·4` = 512 |
+| `block_key` | 256 per **4** tokens = 64 |
+| 13 attention layers | 13 × 2,624 = 34,112 |
+| `pos3` | 16 |
+| **one token** | **34,128** |
+
+**measured:** 32,768 × 34,128 = 1,118,306,304 = the size of every full range file in the
+store directory (016ada20…, 58a6bb38…, 6c627efb…). The 131,072-token checkpoint's last range
+is 1,118,303,488 — short by **2,816**, which is one predictor row (2,560 of k+v+ik, plus one
+256-byte block key), because the predictor block holds no row for the last token.
+
+### 5.4 Range rules
+
+- `DS4_KVSTORE_SEGMENT_TOKENS = 32768` (ds4_kvstore.h:24). A constant, not a flag: a knob the
+  launcher passes and the server refuses is the 2026-11-28 seam failure.
+- A range's **start must be on the 4-token compressed block**, because a pooled block key is
+  written per four rows and `floor(end/4) - floor(start/4)` must equal `floor((end-start)/4)`.
+- A range's **end may stay unaligned only at the checkpoint's own frontier**
+  (`qwen4_payload_row_range_ok`, ds4.c:65637; repo `430c450`). A conversation stops at any
+  row count; the whole payload has always held `floor(rows/4)` block keys.
+- A range is complete once its tokens are computed, and its bytes never change — **except**
+  the frontier range, which is why it is re-written by the next checkpoint of the same
+  conversation. Content-addressed naming is what makes that cheap when the bytes agree.
+
+## 6. The coverage identity
+
+One equation defines a correct compartment checkpoint:
+
+```
+state_bytes  +  Σ (bytes of each row range's file)  ==  ds4_session_payload_bytes(session)
+```
+
+It is enforced at publish time, against the **sizes on disk**, not against a formula
+(ds4_kvstore.c:2050-2067). A write that fails it publishes nothing: every range this call
+created is unlinked, and a range that was already on disk stays because somebody else names
+it (ds4_kvstore.c:2116-2130).
+
+Two independent computations of the right-hand side exist in the code:
+
+1. **the formula** — `ds4_session_payload_bytes` (ds4.c:65373) → `qwen4_payload_tensor_bytes`
+   (ds4.c:65557), which walks the layers and sizes the predictor layer by `mtp_rows`;
+2. **the writer** — `qwen4_payload_write_body` (ds4.c:65646), which is the same walk in the
+   same order, and is what the file sizes come from.
+
+The two are meant to be the same walk. **measured: they are not — every compartment write
+since this build booted fails the identity by exactly 2,816 bytes (§13, D-1).** The format
+rule that follows, and that the next build must implement: **one function owns the byte
+table, and every other number in the store is derived from it.** A second computation of the
+same size is the defect, whatever its current difference happens to be.
+
+## 7. Reading a checkpoint — the order of proofs
+
+`ds4_kvstore_try_load_text_bound` (ds4_kvstore.c:2683). Every step that fails is a **miss**:
+the request runs on, and no file is unlinked (C11, M23).
+
+1. hash the request's key text; look for that name.
+2. envelope: magic, version ∈ {2,3}, supported quant, model id, ctx, `PAYLOAD_ABI`, frame id.
+3. `text_bytes` and the size proof: `48 + 4 + text_bytes + payload_bytes ≤ st_size`.
+4. the stored key text must be a **byte prefix** of the request text
+   (`ds4_kvstore_byte_prefix_match`, :1133). This is why no checkpoint deeper than the point
+   where two conversations split can serve both of them.
+5. the trailer's `verify` hook (image identity, and the visible-transcript check).
+6. seek to the payload start: `48 + 4 + text_bytes`, plus `index_bytes` when version 3
+   (ds4_kvstore.c:2770-2772).
+7. v3 (`kv_manifest_load_payload`, :2622): open the **state** file, load it, and check its
+   header's `rows` against the manifest's `tokens`; then open each row file **in index order**
+   and load its range. Each load validates the file against its declared byte count before it
+   reads, so a truncated or a wrong-range file is refused rather than read into the next
+   tensor. A missing file logs `kv cache segment miss file=%s` and is a miss.
+   v2: `ds4_session_load_payload` reads §4 straight through.
+8. the session's token count must equal `hdr.tokens`, or the load is dropped.
+9. the effective prompt is rebuilt from the stored token history plus the tokenized text
+   suffix after the byte prefix (multimodal requests take the spliced-tail path instead).
+
+**A resumed session is a state snapshot at a position, not a bag of rows.** 36 of the 49
+layers keep one recurrent state for the whole prefix; only 13 keep per-token rows. So a
+checkpoint resumes at *its own* frontier and nowhere between frontiers, and a truncated load
+is legal only if the state it carries belongs to the row count it loads.
+
+## 8. Writing a checkpoint
+
+- One production call site: `kv_cache_store_live_prefix_text` (ds4_server.c) →
+  `ds4_kvstore_store_live_prefix_segments` (ds4_kvstore.c:1804). Whole-payload writes remain
+  only for `ds4_agent.c` and the tests.
+- Reasons and when they fire: `cold` (a request that reused nothing), `continued` (the ladder,
+  every `--kv-cache-continued-interval-tokens`), `near-tail` (the prompt grew past the last
+  frontier write by a prefill chunk — REQ-9, and coverage is the conversation's own, never the
+  slot's), `evict` (a departing slot), `shutdown` (a clean stop). **A skipped write prints a
+  reason line** (REQ-9).
+- **The donor rule** (`kv_cache_find_donor`, ds4_kvstore.c:1668): the carry comes from the
+  deepest *manifest* whose key text is a byte prefix of the new text, with model, ctx and
+  frame agreeing, **and strictly shallower** (`e->tokens >= rows` is not a donor). Ranges are
+  carried up to `base = floor(donor.tokens/4)·4`; the donor's own unaligned tail rows are
+  written again. If the carried list does not end at `base`, the carry is dropped and every
+  range is written (:1961-1968).
+- Admission is checked twice: once before staging (against an estimate, so a 14 GiB temporary
+  is never staged for a write that cannot fit), and once against the final size. Both are
+  bounded by `--kv-disk-space-mb`. **A store that cannot make room refuses and prints** — the
+  operator's cap is a hard bound, not a suggestion.
+- The coverage identity (§6) then decides publication. Then the manifest is written and
+  renamed last, so a manifest on disk always names files that exist.
+
+## 9. Space and eviction
+
+- `kv_cache_bill` (ds4_kvstore.c:566) gives each manifest `48 + 4 + text + index` plus the
+  bytes of **every segment no other manifest names**. A segment with several owners is counted
+  once, in `shared`. `kc->bytes_held` is the sum, and that is what `--kv-disk-space-mb` bounds.
+- An entry's `file_size` is **the bytes its unlink frees**, which is what `evicted size=`
+  reports. For a v2 file that is its whole size.
+- The exit order is the **last read** (`kv_evict_rank`, :818; `used_at + hits·0.001`), with
+  `--kv-cache-evict-order=write` selecting last written. Nothing consults a clock to decide
+  *whether* to evict (C10).
+- A manifest's unlink is followed by `kv_manifest_drop_orphans` (:625): every segment it named
+  that no surviving manifest names is unlinked. A segment whose unlink fails stays counted and
+  prints `kv cache segment kept`.
+- **A request never deletes a checkpoint.** Two reasons only: making room, or the startup sweep.
+
+## 10. The startup sweep
+
+`kv_cache_sweep_version` (ds4_kvstore.c:923), at boot, before serving.
+
+- Pass 1 judges **envelopes**: bad magic, unreadable, version ≠ 3, `PAYLOAD_ABI` mismatch, or
+  frame mismatch → deleted. The version test accepts only `DS4_KVSTORE_VERSION_MANIFEST`, so
+  the first start of a compartment build deletes every whole-payload checkpoint. That is how a
+  format change pays for itself: **the wipe is the migration.**
+- Pass 2: every hex-named file with **no envelope** is a segment; it survives only if a
+  surviving manifest names it, else `reason=segment-orphan`. This is also crash recovery for a
+  segment whose manifest died before publishing.
+- **measured:** `kv cache sweep … kept=2 segments=10 orphan_segments=0 … (bad-magic=10 …)` —
+  the 10 segment files read as bad-magic in pass 1 and are kept by pass 2. A report that counts
+  segments as bad-magic is normal; `removed=` is the number that matters.
+- The sweep is the **only** delete-at-boot path and it never runs while serving: a file
+  mid-write would read as a bad header.
+
+## 11. Provenance: version, ABI, frame
+
+| Change | Field | Cost |
+|---|---|---|
+| the payload's byte order or tensor set | `KV_CACHE_PAYLOAD_ABI` (byte 20) | the sweep deletes the store at the next start |
+| the envelope or index layout, or which reader runs | `version` (byte 3) | same |
+| the rope frame, the model file, the context, the drift-patch shader settings | `frame_id` (bytes 21-23) | same |
+
+- The frame digest is the SHA-1, truncated to 24 bits, over the derived rotary frame (the 32
+  inverse frequencies + mscale + native ctx + YaRN flag), `model_id`, routed `quant_bits`,
+  `ctx`, the model file's `st_size` and its first 24 GGUF header bytes, **and**
+  `ds4_gpu_drift_flags()` — the five env settings and the tensor-API capability that the
+  shader is compiled with. One source of those six values, because two copies of that
+  arithmetic could disagree and a checkpoint accepted under one rule and read under the other
+  is wrong attention with no symptom. **measured:** the boot line prints `drift-patch flags
+  packed … 0x23`, and `frame=e9477d` on this build.
+- Never hashed: a path, an mtime. Moving a model file must not invalidate a store.
+- `--ctx` **is** inside the digest, so changing `--ctx` empties the store at the next start.
+- A frame mismatch is a **delete at boot**, not a soft miss. Foreign files do not survive a
+  start on this build. There is no `--kv-cache-sweep=none`: the sweep always runs.
+
+## 12. Invariants
+
+Each one is a claim the store makes about its own files, and each has the test that proves it.
+An invariant with no running test is listed in §13 as a defect, not as done.
+
+| ID | Invariant | Proof |
+|---|---|---|
+| I-1 | A published checkpoint covers the payload exactly once: §6's identity holds against the bytes on disk. | the publish-time check (ds4_kvstore.c:2061) **and** the oracle, §15 T-1 — today it fails in the field, D-1 |
+| I-2 | A manifest on disk names only files that exist. | the manifest is renamed last; the sweep's pass 2 removes the rest |
+| I-3 | A segment leaves the disk only when no manifest names it. | `kv_manifest_drop_orphans` + the sweep; fixture `test_kvstore_near_tail` shared-segment case |
+| I-4 | The store never exceeds `--kv-disk-space-mb`, counted as bytes actually held with each file once. | `kv_cache_bill` + the two admission checks; fixture |
+| I-5 | A request never unlinks a checkpoint. | `strings ./ds4-server \| grep -c "kv cache discarded reason"` → **0** (the loose form reads 1 legitimately: `ds4_kvstore.c:2837`'s corrupt-file report) |
+| I-6 | A file this build cannot load is a miss, never a partial load. | every read validates its declared size before reading; the sweep deletes only at boot |
+| I-7 | A checkpoint's rows are immutable once their range is complete. | content-addressed naming: a rewrite of the same bytes is a digest hit and no write |
+| I-8 | The reader and the writer agree on every byte count, and one function owns that table. | **not true today** — D-1, and the fix's acceptance |
+| I-9 | After a load, the manifest's file position is where its trailer begins. | **not true today** — D-3 |
+| I-10 | `evicted size=` and `stored … size=` report bytes the reader can tie to a file. | **not true for v3 today** — D-4 |
+| I-11 | Every write that is skipped prints a reason. | REQ-9, and the M22 fix made coverage the conversation's own |
+| I-12 | No file outside the `<40 hex>.kv` pattern is ever deleted. | `ds4_kvstore_sha_hex_name` gates the sweep and the eviction |
+
+## 13. Defects open today
+
+**D-1 — the coverage identity fails by exactly 2,816 bytes on every compartment write.**
+**measured** 2026-11-30, 11:10-11:31: **27 of 27** stores refused, every one with the same
+difference — `segments cover 14712099196 of 14712102012 payload bytes` — across 1.08 GB to
+14.7 GB payloads and all four reasons (`cold`, `continued`, `near-tail`, `evict`, `shutdown`).
+The store burns the whole write before it refuses: `save=22014.0 ms` on one. Net effect:
+**no checkpoint is written at all, and each attempt costs 1.2-23 s of I/O.**
+2,816 = one predictor-layer row (2,560 of k+v+ik, plus one 256-byte block key).
+The difference is constant in depth, so it lives in a fixed-size region, not in the row
+arithmetic — **inference**, and it is the same size the last range of a stored checkpoint is
+short by (§5.3), which points at the predictor row being counted on one side and not the other.
+Why it is not yet pinned: the two functions in §6 are the same walk on paper, and reading them
+again will not settle it. **The next step is a fixture that prints both sides per layer for one
+real session**, not more reading. That is §15 T-1, and it is the test this format has never had.
+
+**D-2 — the state reader refuses every v3 state file.**
+**measured** since the compartment build booted at 23:24 on 2026-11-29: 11 load attempts, 11
+refused, all `KV checkpoint n-gram history is outside the vocabulary` (one more at 11:11:04
+today, costing a 418,395-token rebuild). The check is ds4.c:66013: it reads 8 u32 after
+`ple_hist` and rejects any id ≥ `N_VOCAB`. The state file's own length check (ds4.c:65973)
+**passes**, so the file is the size the formula expects while the sequential reads land
+somewhere else. Combined with D-1, **the store currently neither writes nor reads**: the two
+symptoms share one 2,816-byte region and are very likely one cause — **inference, unproven.**
+
+**D-3 — after a compartment load, the manifest's file position is past its trailer.**
+Read, not yet observed, because no v3 load has ever completed. The writer puts the trailer
+immediately after the index: `header | text_bytes | text | index | trailer` and nothing else
+(ds4_kvstore.c:2097-2101). The caller seeks correctly to `48 + 4 + text + index`
+(:2770-2772). Then `kv_manifest_load_payload` seeks again to
+`48 + 4 + text + index + covered` (ds4_kvstore.c:2668-2670), where `covered` is the size of the
+**segments** — gigabytes, none of them inside the manifest. `fseeko` past EOF succeeds, so the
+following `hooks->load` (:2813) reads the tool map, the session title and the vision identity
+at a garbage offset. The comment there says the seek "leaves the file positioned where the
+trailer was written"; that is the mistake, and it is exactly the error a spec prevents:
+**the payload of a manifest is not in the manifest.**
+
+**D-4 — `stored … size=` means something different in each version.**
+v2 prints the whole file size. v3 prints `state + index + envelope + text + trailer`
+(ds4_kvstore.c:2146-2149) — not the manifest's size, not the checkpoint's size.
+**measured:** `tokens=14336 … size=113.67 MiB` for a checkpoint whose rows alone are ~0.46 GiB.
+Fix the word or the number; a log line that means two things is how a session reads its own
+evidence wrong.
+
+**D-5 — the carry has never fired in the field.**
+**measured:** all three compartment stores this build has published report `segments=N/N` —
+`tokens=131072 … segments=4/4` at 23:31:37 and again at 23:46:09, 15.4 s and 15.1 s, all four
+ranges written both times. The donor rule requires a **strictly shallower** manifest of the
+same conversation (`e->tokens >= rows` is rejected, ds4_kvstore.c:1675), and two `continued`
+writes at the same ladder step are the same depth. So the dedupe that pays for this whole
+format has no receipt. Whether it is a defect or simply unfired in three samples is not known;
+§15 T-3 answers it, and the answer decides whether the format earns its keep.
+
+## 14. What a change costs
+
+| You change | The store | The running box |
+|---|---|---|
+| anything in §3-§5 byte layout, `PAYLOAD_ABI`, or the frame inputs | deleted at the next start | both conversations rebuild from token 0, ~750 t/s |
+| `DS4_KVSTORE_SEGMENT_TOKENS` | new segments are not shareable with old ones; the frame does not change, so old files survive until evicted | nothing immediately |
+| `--ctx` | frame changes → the store is deleted at the next start | rebuild |
+| a drift-patch env default | frame changes → same | same |
+
+A rollback **inside** one version is free: the store stays warm. A rollback **across** a
+version bump costs a rebuild and never a corrupt read.
+
+## 15. The test plan this format needs
+
+The format shipped twice with an acceptance test that had never run. The rule this page
+carries forward: **a step whose acceptance test has not run is not a shipped step.**
+
+- **T-1 the oracle, `tests/test_qwen4_prompt_checkpoint.c`.** One real session on the model:
+  write the state segment and the row ranges, assert the coverage identity, then load them back
+  into a fresh session and assert that the session writes the v2 whole payload **byte for byte**
+  again. It needs exclusive Metal access, so it needs the server stopped. **This is the only
+  test that reaches D-1 and D-2, and it is the gate on any further compartment work.**
+- **T-2 the per-layer byte table.** A fixture that prints, for one session, the formula's
+  per-layer size and the writer's per-layer bytes side by side, and the first layer where they
+  differ. This is the probe that names D-1's owner.
+- **T-3 the carry.** Two checkpoints of one conversation, the second strictly deeper, asserting
+  `new_ranges < segment_count` and that the shared range exists once on disk.
+- **T-4 the trailer.** Store a v3 checkpoint with a tool map and a title, load it, and assert
+  the trailer sections come back. Red today by D-3.
+- **T-5 the missing segment.** Delete one range, load, assert `kv cache segment miss`, a miss
+  that keeps every file, and the next candidate found.
+- Standing gates after any build change: `kv cache discarded reason` → 0, `kv cache entry kept
+  reason` → 1, `disk-fork` → 1, the seam check (the launcher's captured argv plus `--help`
+  against the installed binary, zero `unknown option`), byte-identity of a fresh worktree
+  against the tree that ran the tests.
+
+## 16. What the format buys, and what abandoning it costs
+
+Priced from the measurements this page cites, so the decision is not made on prose.
+
+- **What it buys, if D-1/D-2 are fixed and the carry fires:** a 3,000-token turn writes the
+  state plus the new tokens — about 213 MiB — instead of the whole 12.68 GiB checkpoint. The
+  per-turn frontier write becomes affordable, which removes the ~1,500-token gap between a
+  conversation's frontier and its true depth: the handoff average of 1,822 tokens and 4.16 s
+  falls to about 2.5 s. It does **not** remove the ~1.5 s payload load, which is bandwidth over
+  ~9 GiB of rows.
+- **What it has bought so far:** nothing. Two builds installed, one of which writes no
+  checkpoint at all and refuses every read, and a 9 GiB store no build can use.
+- **What abandoning it costs:** the v2 whole-payload format works and is still in the binary —
+  the reader accepts both, and the only thing that makes the current build reject v2 is the
+  sweep's version test. Rolling back to the last build that reused checkpoints restores
+  per-checkpoint writes at the old cost: ~9 GiB and ~2.3 s per frontier write, which is why the
+  frontier runs on a cadence and the handoff keeps paying 4.16 s.
+- **The decision this page asks for, in one line:** fix the format against §6 and §15, or go
+  back to the whole-payload file and re-open the format only when a test can run. Both are
+  honest outcomes; what is not honest is a third build of the same split.
+
+---
+
+## 🔗 Related
+
+- `docs/BUILD_PATCHES.md` — how the binary is built, and the standing gates
+- `docs/KV_PROFILE_ISOLATION.md` — why one directory per profile, and what the frame id changed
+- `docs/RESPONSES_CACHE_MISS.md` — the request-side path that finds these files
+- Vault: `Projects/ds4/design.md` §5.1 (the decision record), `Projects/ds4/build.md` M25 (status)

@@ -250,6 +250,11 @@ is legal only if the state it carries belongs to the row count it loads.
   carried up to `base = floor(donor.tokens/4)·4`; the donor's own unaligned tail rows are
   written again. If the carried list does not end at `base`, the carry is dropped and every
   range is written (:1961-1968).
+- **That rule is wrong as written, and §13 D-1 names why: a range that ends at its donor's
+  frontier must never be carried.** It was written as the donor's frontier range, whose last
+  token needed no predictor row, and a deeper checkpoint needs that row. The fix is one
+  comparison — carry only ranges with `row_end < donor.tokens` — and the frontier range is
+  then always rewritten.
 - Admission is checked twice: once before staging (against an estimate, so a 14 GiB temporary
   is never staged for a write that cannot fit), and once against the final size. Both are
   bounded by `--kv-disk-space-mb`. **A store that cannot make room refuses and prints** — the
@@ -323,7 +328,7 @@ An invariant with no running test is listed in §13 as a defect, not as done.
 | I-4 | The store never exceeds `--kv-disk-space-mb`, counted as bytes actually held with each file once. | `kv_cache_bill` + the two admission checks; fixture |
 | I-5 | A request never unlinks a checkpoint. | `strings ./ds4-server \| grep -c "kv cache discarded reason"` → **0** (the loose form reads 1 legitimately: `ds4_kvstore.c:2837`'s corrupt-file report) |
 | I-6 | A file this build cannot load is a miss, never a partial load. | every read validates its declared size before reading; the sweep deletes only at boot |
-| I-7 | A checkpoint's rows are immutable once their range is complete. | content-addressed naming: a rewrite of the same bytes is a digest hit and no write |
+| I-7 | A range's bytes depend on its token range **and on whether that range ended at a frontier**: only the range that ends at the checkpoint's own frontier lacks the predictor row for its last token. | **not true of the carry today** — D-1; the fix is `row_end < donor.tokens`, and T-3 asserts it |
 | I-8 | The reader and the writer agree on every byte count, and one function owns that table. | **not true today** — D-1, and the fix's acceptance |
 | I-9 | After a load, the manifest's file position is where its trailer begins. | **not true today** — D-3 |
 | I-10 | `evicted size=` and `stored … size=` report bytes the reader can tie to a file. | **not true for v3 today** — D-4 |
@@ -340,20 +345,51 @@ The store burns the whole write before it refuses: `save=22014.0 ms` on one. Net
 **no checkpoint is written at all, and each attempt costs 1.2-23 s of I/O.**
 2,816 = one predictor-layer row (2,560 of k+v+ik, plus one 256-byte block key).
 The difference is constant in depth, so it lives in a fixed-size region, not in the row
-arithmetic — **inference**, and it is the same size the last range of a stored checkpoint is
-short by (§5.3), which points at the predictor row being counted on one side and not the other.
-Why it is not yet pinned: the two functions in §6 are the same walk on paper, and reading them
-again will not settle it. **The next step is a fixture that prints both sides per layer for one
-real session**, not more reading. That is §15 T-1, and it is the test this format has never had.
+arithmetic.
+
+**The cause is now pinned, from the files on disk (2026-11-30).**
+- The two checkpoints that were written successfully both hold 131,072 tokens and **satisfy the
+  identity exactly**: parsing `9d9cc588….kv` and `3dc4dc09….kv` gives `state 119,597,152 +
+  ranges 4,473,222,400 = 4,592,819,552`, with ranges `[0,32768) [32768,65536) [65536,98304)
+  [98304,131072)` at 1,118,306,304 ×3 + 1,118,303,488, each file on disk at its declared size.
+  **The last range is short by 2,816 because it is the frontier range**, and for that
+  checkpoint that is legal.
+- Those two stores reported `segments=4/4`: **they had no donor**, so nothing was inherited.
+  Every one of the 27 failures follows a store that had one.
+- **The defect: a donor's frontier range is inherited as if it were an interior range.**
+  `kv_cache_find_donor` accepts any strictly shallower manifest, `base` is
+  `floor(donor.tokens/4)·4`, and the carry takes every donor range with `row_end <= base`
+  (ds4_kvstore.c:1934-1940). When the donor's frontier is 4-aligned — the cold file at 14,336
+  tokens is, and a ladder step at 131,072 is — its **frontier range ends exactly at `base` and
+  is carried**. That file holds no predictor row for its last token, because when it was
+  written that token *was* the conversation's last token. In the deeper checkpoint the same
+  range is interior and an interior range must hold the predictor row, so the checkpoint is
+  short by exactly one predictor row = **2,816 bytes, constant, at any depth** — which is what
+  the log shows on every write that has a donor.
+- **The rule that fixes it: a range is inheritable only if it ends strictly below its donor's
+  frontier.** The frontier range is always rewritten. This costs one range per carry (at most
+  1.08 GiB) and it is the only range whose bytes genuinely depend on the frontier.
+
+**Why reading the two functions again could not find this:** the writer and the formula agree
+perfectly for every checkpoint written from scratch. The hole arrives through the store's carry
+rule, which is in `ds4_kvstore.c` and is about *which file gets reused*, not about byte layout.
+§6's rule still stands — one function owns the byte table — and this is its second half: **a
+file's bytes are not independent of the position they were written at, when that position was
+the frontier.**
 
 **D-2 — the state reader refuses every v3 state file.**
 **measured** since the compartment build booted at 23:24 on 2026-11-29: 11 load attempts, 11
 refused, all `KV checkpoint n-gram history is outside the vocabulary` (one more at 11:11:04
 today, costing a 418,395-token rebuild). The check is ds4.c:66013: it reads 8 u32 after
-`ple_hist` and rejects any id ≥ `N_VOCAB`. The state file's own length check (ds4.c:65973)
-**passes**, so the file is the size the formula expects while the sequential reads land
-somewhere else. Combined with D-1, **the store currently neither writes nor reads**: the two
-symptoms share one 2,816-byte region and are very likely one cause — **inference, unproven.**
+`ple_hist` and rejects any id ≥ `N_VOCAB`.
+**The files on disk are correct.** The last 64 bytes of the state segment that refused
+(`3a881aa4….kv`, 119,597,152 B) read `ple_prev = 66583 1716 285 198 4876 9933 1528 279`,
+`mrope = 0` — all below `N_VOCAB = 248,320` — and the two predictor fields at their computed
+offset read `mtp_rows = 131,071, tail = 1`, exactly as the writer writes them. The same holds
+for the 14,336-token state file. **So this is not a bad file, and the layout in these files
+agrees with the reader.** What is left is unproven: the reader's own walk, or a state file that
+no longer exists. **T-1 answers it. It is not answerable from the store directory, and I am not
+going to guess at it.**
 
 **D-3 — after a compartment load, the manifest's file position is past its trailer.**
 Read, not yet observed, because no v3 load has ever completed. The writer puts the trailer
@@ -403,17 +439,28 @@ carries forward: **a step whose acceptance test has not run is not a shipped ste
 - **T-1 the oracle, `tests/test_qwen4_prompt_checkpoint.c`.** One real session on the model:
   write the state segment and the row ranges, assert the coverage identity, then load them back
   into a fresh session and assert that the session writes the v2 whole payload **byte for byte**
-  again. It needs exclusive Metal access, so it needs the server stopped. **This is the only
-  test that reaches D-1 and D-2, and it is the gate on any further compartment work.**
-- **T-2 the per-layer byte table.** A fixture that prints, for one session, the formula's
-  per-layer size and the writer's per-layer bytes side by side, and the first layer where they
-  differ. This is the probe that names D-1's owner.
-- **T-3 the carry.** Two checkpoints of one conversation, the second strictly deeper, asserting
-  `new_ranges < segment_count` and that the shared range exists once on disk.
+  again. It needs exclusive Metal access, so it needs the server stopped. **It is the only test
+  that reaches D-2, and it is the gate on shipping a compartment build to the box again.**
+- **T-2 the per-layer byte table.** A print of the formula's per-layer size against the
+  writer's per-layer bytes for one session. **No longer the probe that names D-1** — the cause
+  is the carry rule (§13 D-1), not the byte table — but it stays in the plan as the check that
+  keeps I-8 honest after the fix.
+- **T-3 the carry, and it is the red test for D-1.** Two checkpoints of one conversation, the
+  second strictly deeper, with the donor's frontier 4-aligned. Assert three things: the donor's
+  **frontier range is not carried**, the deeper checkpoint's coverage identity holds, and the
+  ranges strictly below the donor's frontier are carried and exist once on disk. **This runs in
+  `tests/test_kvstore_near_tail.c`, which mocks the engine — so it needs no GPU and no server
+  stop.** Write it first, watch it fail by 2,816, then fix the rule and watch it pass.
 - **T-4 the trailer.** Store a v3 checkpoint with a tool map and a title, load it, and assert
-  the trailer sections come back. Red today by D-3.
+  the trailer sections come back. Red today by D-3. Also a mock-store test: no GPU.
 - **T-5 the missing segment.** Delete one range, load, assert `kv cache segment miss`, a miss
   that keeps every file, and the next candidate found.
+- **The change set this step owes, in order:** (1) T-3 red, (2) carry only ranges with
+  `row_end < donor.tokens` (ds4_kvstore.c:1934-1940), (3) delete the seek that lands past the
+  trailer (ds4_kvstore.c:2668-2670) and let the caller's correct position stand, (4) T-4 red
+  then green, (5) the oracle T-1 on a stopped server, (6) then and only then the install.
+  Steps 1-4 need no GPU: the store's fixture mocks the engine, which is the cheapest gate this
+  project has and the one that was skipped twice.
 - Standing gates after any build change: `kv cache discarded reason` → 0, `kv cache entry kept
   reason` → 1, `disk-fork` → 1, the seam check (the launcher's captured argv plus `--help`
   against the installed binary, zero `unknown option`), byte-identity of a fresh worktree

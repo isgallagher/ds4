@@ -51,6 +51,32 @@ search for `rope`, `yarn`, `rotary`, `mscale` across `ds4_server.c` and
 `ds4_kvstore.c` returns zero hits: nothing in the server or the store path knows
 the setting exists.
 
+### 1a. What the frame digest covers now (patch `0020`, and the 2026-11-29 additions)
+
+`kv_cache_frame_id` (`ds4_server.c`) hashes the rope frame bytes, the model id, the
+routed-expert quantization, the context, the model file size and its GGUF header
+into a 24-bit id stored in header bytes 21-23. The startup sweep deletes any file
+whose id differs, so a shared directory is a warmth question, not a correctness one.
+
+**Two settings were missing from that list until 2026-11-29, and both are in now:**
+
+- **The compartment format.** A checkpoint is now a *manifest* (`KV_CACHE_VERSION`
+  stays 2 for a whole-payload file; `DS4_KVSTORE_VERSION_MANIFEST` is 3), and the
+  sweep accepts **only version 3**. Every version-2 file in the directory is deleted
+  at the first start of a manifest build — the sacrifice the owner accepted on
+  2026-11-29, so the profile stores are wiped once rather than twice.
+- **The drift-patch flags.** `ds4_gpu_drift_flags()` (`ds4_metal.m`) packs the five
+  env settings and the tensor-API capability into one word, and that word goes into
+  the digest. It is the same word the shader library is compiled from and the same
+  one the startup line prints, so a checkpoint can never be accepted under one rule
+  and rejected under another. Booting with `DS4_METAL_MATH_SAFE=1` therefore wipes a
+  store built without it — as it should: the rows are different numbers.
+
+The startup line reports both: `kv cache sweep ... version=3 ... removed=N ...
+segments=N orphan_segments=N`, and `ds4: drift-patch flags packed for the checkpoint
+frame: 0xNN`.
+
+
 ## 2. Why the setting changes the payload
 
 `qwen4_rope_configure` (`ds4.c:6976-7002`) reads `DS4_QWEN4_YARN_FACTOR` and,

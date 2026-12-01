@@ -3,7 +3,9 @@
 **Status: normative.** This page defines every file the server keeps in a `--kv-disk-dir`
 directory, what each byte means, what makes a checkpoint correct, and what makes one
 readable. Code that disagrees with this page is wrong, including code that passes its
-tests today. Open disagreements are listed in §13 with their evidence.
+tests today. §13 lists every defect this page found, with its status: **as of 2026-11-30
+D-1, D-2, D-3 and D-5 are closed with field receipts, and D-4 (the ambiguous `size=` word)
+is the only one still open.**
 
 **Written 2026-11-30**, after two compartment builds shipped and failed in the field on the
 same night. The format was built in three steps from the writer outward, and the writer and
@@ -70,7 +72,8 @@ After the envelope: a 4-byte `text_bytes`, the key text, then the body (§4 or �
 trailer. The trailer is a sequence of sections located by `ext_flags` bits
 (`kv_trailer_write`, ds4_kvstore.c:1435) and it is **read from the file's current position**
 after the payload (`hooks->load`, ds4_kvstore.c:2813). The position rule is therefore part of
-the format, and it is one of today's open defects (§13, D-3).
+the format, and it was a defect (§13, D-3 — fixed 2026-11-30, and the fix is now proven by a
+field load that completed with its trailer read).
 
 ## 4. Version 2 — the whole-payload checkpoint
 
@@ -199,11 +202,13 @@ Two independent computations of the right-hand side exist in the code:
 2. **the writer** — `qwen4_payload_write_body` (ds4.c:65646), which is the same walk in the
    same order, and is what the file sizes come from.
 
-The two are meant to be the same walk. **measured: they are not — every compartment write
-since this build booted fails the identity by exactly 2,816 bytes (§13, D-1).** The format
-rule that follows, and that the next build must implement: **one function owns the byte
-table, and every other number in the store is derived from it.** A second computation of the
-same size is the defect, whatever its current difference happens to be.
+The two are meant to be the same walk. **The 2,816-byte failure this section was written
+about was not a disagreement between them — it was the store's carry rule inheriting a
+frontier range (§13 D-1, closed 2026-11-30 with the field receipt `segments=1/5`).** The
+format rule that follows stands, and it cost two builds to learn: **one function owns the
+byte table, and every other number in the store is derived from it.** A second computation of
+the same size is the defect, whatever its current difference happens to be — and so is a
+second *policy* about which bytes get reused, which is what actually broke.
 
 ## 7. Reading a checkpoint — the order of proofs
 
@@ -337,6 +342,20 @@ An invariant with no running test is listed in §13 as a defect, not as done.
 
 ## 13. Defects open today
 
+**Status 2026-11-30, after the install of `72712287af7476e6` and the owner's restart at 17:21:39.**
+Each closure names the receipt, so a later session does not re-open a closed defect:
+
+| | Defect | Status | The receipt |
+|---|---|---|---|
+| D-1 | coverage identity short by 2,816 B on every carried write | **closed** | the fixture goes red when the frontier range is carried again (mutation-checked), and the field now writes `segments=1/4` then `1/5` — a carry with the identity holding, zero `segments cover` refusals |
+| D-2 | the state reader refused every v3 state file | **closed** | the cause was the state reader's 8-byte rewind (it rewound to before the predictor prefix, so every body read landed 8 bytes early); the oracle passes both cases, and the field loaded 4.73 GiB of state + rows in 668.6 ms |
+| D-3 | a compartment load sought past the manifest's own trailer | **closed** | the trailer-position seek no longer depends on a verify hook being present; the oracle's `trailer roundtrip` assertion passes, and a field load of a manifest with `ext_flags` 0x3 completed |
+| D-4 | `stored … size=` means a different thing in each version | **open** | still true, and the field makes it worse: `size=114.40 MiB` printed on a write that moved 461.6 MiB of row bytes |
+| D-5 | the carry had never fired | **closed** | six carried writes observed: `segments=1/4` three times and `segments=1/5` three times, across a server restart, zero refusals |
+
+The two claims below are kept as written when this page was new, because the diagnosis is the
+part a later session needs. Where one is now wrong, the correction is printed beside it.
+
 **D-1 — the coverage identity failed by exactly 2,816 bytes on every compartment write. FIXED IN THE PATCH, not yet installed.**
 **measured** 2026-11-30, 11:10-11:31: **27 of 27** stores refused, every one with the same
 difference — `segments cover 14712099196 of 14712102012 payload bytes` — across 1.08 GB to
@@ -377,7 +396,13 @@ rule, which is in `ds4_kvstore.c` and is about *which file gets reused*, not abo
 file's bytes are not independent of the position they were written at, when that position was
 the frontier.**
 
-**D-2 — the state reader refuses every v3 state file.**
+**D-2 — the state reader refuses every v3 state file. CLOSED — the reader rewound 8 bytes early.**
+**Correction, printed here rather than deleted: the paragraph below says the reader's own walk was
+unproven. It was the walk. `qwen4_session_load_state_payload` captured the stream position before
+the predictor-prefix read and rewound to it, so every body read landed 8 bytes early and the
+n-gram check read `ple_hist` floats as token ids.** The fix is the deletion of the capture and the
+rewind, so the body reads continue sequentially like the whole-payload reader. Field and oracle
+receipts are in the table above.
 **measured** since the compartment build booted at 23:24 on 2026-11-29: 11 load attempts, 11
 refused, all `KV checkpoint n-gram history is outside the vocabulary` (one more at 11:11:04
 today, costing a 418,395-token rebuild). The check is ds4.c:66013: it reads 8 u32 after
@@ -403,14 +428,20 @@ at a garbage offset. The comment there says the seek "leaves the file positioned
 trailer was written"; that is the mistake, and it is exactly the error a spec prevents:
 **the payload of a manifest is not in the manifest.**
 
-**D-4 — `stored … size=` means something different in each version.**
+**D-4 — `stored … size=` means something different in each version. STILL OPEN.**
 v2 prints the whole file size. v3 prints `state + index + envelope + text + trailer`
 (ds4_kvstore.c:2146-2149) — not the manifest's size, not the checkpoint's size.
 **measured:** `tokens=14336 … size=113.67 MiB` for a checkpoint whose rows alone are ~0.46 GiB.
 Fix the word or the number; a log line that means two things is how a session reads its own
 evidence wrong.
 
-**D-5 — the carry has never fired in the field.**
+**D-5 — the carry has never fired in the field. CLOSED 2026-11-30 — it fires, and it is cheap.**
+**The receipt, from live traffic:** one conversation's frontiers report `segments=4/4` (its first
+frontier, no donor, 10.96 s) then `segments=1/4` three times (1.63 / 2.34 / 2.44 s), and after the
+server restart at 17:21:39 three more at `segments=1/5` (1.64 / 1.84 / 1.96 s). Three of four — and
+then four of five — ranges were inherited, not rewritten, with zero `segments cover` refusals and
+zero discards. The paragraph below is the original finding, kept for its diagnosis of why the
+first three samples could not carry.
 **measured:** all three compartment stores this build has published report `segments=N/N` —
 `tokens=131072 … segments=4/4` at 23:31:37 and again at 23:46:09, 15.4 s and 15.1 s, all four
 ranges written both times. The donor rule requires a **strictly shallower** manifest of the
@@ -441,24 +472,36 @@ carries forward: **a step whose acceptance test has not run is not a shipped ste
   into a fresh session and assert that the session writes the v2 whole payload **byte for byte**
   again. It needs exclusive Metal access, so it needs the server stopped. **It is the only test
   that reaches D-2, and it is the gate on shipping a compartment build to the box again.**
+  **RUN 2026-11-30, both cases PASS:** `Qwen checkpoint PASS prefix=131072 frontier=131104
+  append=8192 next=198` and the same at `prefix=16384 frontier=16416`, rc 0 each. It found two
+  real defects the moment it ran (D-2's rewind, D-3's trailer position) and three unbuildable
+  fixtures behind them — the section of the test that covers compartments had never executed.
 - **T-2 the per-layer byte table.** A print of the formula's per-layer size against the
   writer's per-layer bytes for one session. **No longer the probe that names D-1** — the cause
   is the carry rule (§13 D-1), not the byte table — but it stays in the plan as the check that
-  keeps I-8 honest after the fix.
-- **T-3 the carry, and it is the red test for D-1.** Two checkpoints of one conversation, the
+  keeps I-8 honest after the fix. **Not run; it is the one item of this plan still owed.**
+- **T-3 the carry, and it was the red test for D-1.** Two checkpoints of one conversation, the
   second strictly deeper, with the donor's frontier 4-aligned. Assert three things: the donor's
   **frontier range is not carried**, the deeper checkpoint's coverage identity holds, and the
   ranges strictly below the donor's frontier are carried and exist once on disk. **This runs in
   `tests/test_kvstore_near_tail.c`, which mocks the engine — so it needs no GPU and no server
   stop.** Write it first, watch it fail by 2,816, then fix the rule and watch it pass.
+  **RUN and green, mutation-checked:** carrying the frontier range (`<` → `<=`) turns the fixture
+  red at the second store, which is the exact field signature D-1 printed.
 - **T-4 the trailer.** Store a v3 checkpoint with a tool map and a title, load it, and assert
-  the trailer sections come back. Red today by D-3. Also a mock-store test: no GPU.
+  the trailer sections come back. Was red by D-3. Also a mock-store test: no GPU. **RUN and green
+  — it is the assertion the oracle died on (`trailer roundtrip`) before the seek was ungated, and
+  it passes on both cases now.**
 - **T-5 the missing segment.** Delete one range, load, assert `kv cache segment miss`, a miss
-  that keeps every file, and the next candidate found.
-- **The change set this step owes, in order:** (1) T-3 red, (2) carry only ranges with
-  `row_end < donor.tokens` (ds4_kvstore.c:1934-1940), (3) delete the seek that lands past the
-  trailer (ds4_kvstore.c:2668-2670) and let the caller's correct position stand, (4) T-4 red
-  then green, (5) the oracle T-1 on a stopped server, (6) then and only then the install.
+  that keeps every file, and the next candidate found. **RUN and green in the store fixture**
+  (step 2's acceptance). **Unfired in the field: zero `segment miss` lines in every window since
+  the install**, which is the wanted outcome, not an untested path.
+- **The change set this step owed, in order — all six done 2026-11-30:** (1) T-3 red ✓, (2) carry
+  only ranges with `row_end < donor.tokens` (ds4_kvstore.c:1934-1940) ✓, (3) the seek that lands
+  past the trailer (ds4_kvstore.c:2668-2670) ✓ — landed as *run the seek for any hook set*, so a
+  load-only hook set no longer reads the index magic as the trailer, (4) T-4 red then green ✓,
+  (5) the oracle T-1 on a stopped server ✓, (6) then and only then the install ✓ (`ef9f0dde…`,
+  then `72712287…` with step 4's write rule).
   Steps 1-4 need no GPU: the store's fixture mocks the engine, which is the cheapest gate this
   project has and the one that was skipped twice.
 - **T-6 the mock must model the rule the defect lives in.** The fixture ran green on a build that
@@ -468,6 +511,18 @@ carries forward: **a step whose acceptance test has not run is not a shipped ste
   deliberately not a multiple of the per-token rate, so nothing can assume "a token is missing").
   **The check to ask of any mock: which rule of the real thing does it not reproduce? If that rule
   is the one under test, the green means nothing.**
+- **T-8 the byte table is read before a decoder is written, not re-derived.** On 2026-11-30 I
+  decoded a live manifest from a remembered recipe, put the state name after the row records
+  instead of at index offset 32, and printed ranges in the hundreds of millions. The file was
+  correct; §5.1 states the layout exactly, including `32 | 41 | state segment name` and
+  `73 + 57·i | range i name`, and I had not opened it. **This page exists so the byte table is
+  read, not reconstructed from a note. The check before writing any parser of these files: quote
+  the §3-§5 row that gives each field's offset.**
+- **T-9 a captured argv includes `argv[0]`, and feeding it back tests the program name as a flag.**
+  The seam check captured the live process's command line with `ps -o command=` and passed it to
+  the installed binary; the check reported rc 2 with one `unknown option`, and the unknown option
+  was `./ds4-server`. **Drop token 0 before replaying a captured argv, or the gate fails on its
+  own capture and the failure looks like a real seam break.**
 - **T-7 a regenerated patch is diffed from the previous stage to the combined tree, with no file
   list.** The first regeneration of `0020` after this fix was limited to eight paths and silently
   dropped `ds4_metal.m` and the oracle test — 27/27 applied clean and the link died on
@@ -475,30 +530,43 @@ carries forward: **a step whose acceptance test has not run is not a shipped ste
   same eight paths. Both gates must take their file list **from the diff**, not from a remembered
   list. This is the second time this exact class bit the project.
 - Standing gates after any build change: `kv cache discarded reason` → 0, `kv cache entry kept
-  reason` → 1, `disk-fork` → 1, the seam check (the launcher's captured argv plus `--help`
-  against the installed binary, zero `unknown option`), byte-identity of a fresh worktree
-  against the tree that ran the tests.
+  reason` → 1, `disk-fork` → 1, `segments cover` → 1, `kv cache segment miss` → 1, the seam check
+  (the launcher's captured argv **minus `argv[0]`** plus `--help` against the installed binary,
+  zero `unknown option` — see T-9), byte-identity of a fresh worktree against the tree that ran
+  the tests, and `codesign -v` silent. **All paid on `72712287af7476e6` and green.**
 
 ## 16. What the format buys, and what abandoning it costs
 
 Priced from the measurements this page cites, so the decision is not made on prose.
 
-- **What it buys, if D-1/D-2 are fixed and the carry fires:** a 3,000-token turn writes the
-  state plus the new tokens — about 213 MiB — instead of the whole 12.68 GiB checkpoint. The
-  per-turn frontier write becomes affordable, which removes the ~1,500-token gap between a
-  conversation's frontier and its true depth: the handoff average of 1,822 tokens and 4.16 s
-  falls to about 2.5 s. It does **not** remove the ~1.5 s payload load, which is bandwidth over
-  ~9 GiB of rows.
-- **What it has bought so far:** nothing. Two builds installed, one of which writes no
-  checkpoint at all and refuses every read, and a 9 GiB store no build can use.
+- **What it buys, now proven rather than predicted:** a 3,000-token turn writes the state plus the
+  new tokens — about 213 MiB — instead of the whole 12.68 GiB checkpoint. The per-turn frontier
+  write is affordable, and with it the frontier tracks the conversation's true depth, so a
+  handoff pays its own new content instead of the lag behind the frontier. **The ~1.5 s payload
+  load did not shrink and was not expected to — measured 668.6 ms at 145,254 tokens, i.e. the
+  bandwidth estimate was conservative at this depth.**
+- **What it has bought, measured 2026-11-30 after the install and the owner's restart:** the same
+  conversation, two restarts 27 minutes apart. At 16:54 it resumed from the only checkpoint that
+  build had left it — 14,336 tokens — and rebuilt **99,746 tokens in 119.9 s**. At 17:21 it loaded
+  its current frontier, a v3 manifest at **145,254 tokens / 4.73 GiB in 668.6 ms**, and the turn
+  re-prefilled **18 tokens in 0.488 s**. End to end the handoff cost **1.16 s**, against the ~2.5 s
+  this page predicted and the 4.16 s it replaced. The per-turn write's own price is on the ledger
+  too: **1.64-2.0 s of wall time inside the response's critical path, plus one 114 MiB state
+  segment per frontier** — measured, and the reason step 4 was gated on a re-measure instead of
+  shipped on faith. Window average after the fix: **416 tokens / 1.30 s per turn** (27 turns, the
+  one residue rebuild excluded), against the 1,822 / 4.16 baseline.
+- **What it bought before that: nothing.** Two builds installed, one of which wrote no checkpoint
+  at all and refused every read, and a 9 GiB store no build could use. That half is the reason
+  this page is normative.
 - **What abandoning it costs:** the v2 whole-payload format works and is still in the binary —
   the reader accepts both, and the only thing that makes the current build reject v2 is the
   sweep's version test. Rolling back to the last build that reused checkpoints restores
   per-checkpoint writes at the old cost: ~9 GiB and ~2.3 s per frontier write, which is why the
   frontier runs on a cadence and the handoff keeps paying 4.16 s.
-- **The decision this page asks for, in one line:** fix the format against §6 and §15, or go
-  back to the whole-payload file and re-open the format only when a test can run. Both are
-  honest outcomes; what is not honest is a third build of the same split.
+- **The decision this page asked for is answered: the format was fixed against §6 and §15, and it
+  works in the field.** What is not on the list is a third build of the same split without the
+  gate that finally caught the first two: **the oracle runs before an install, and the mock models
+  the rule under test.**
 
 ---
 

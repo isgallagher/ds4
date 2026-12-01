@@ -559,6 +559,30 @@ rollback inside one checkpoint format is free:** the checkpoints on disk stay wa
 **A rollback across a `KV_CACHE_VERSION` bump costs a rebuild**, not a corrupt read —
 the older build cannot load the newer files and the version check makes that a miss.
 
+### The pinned known-good build (2026-12-01)
+
+The box runs well on 2026-12-01, so that state is pinned by owner request. Two artifacts, one
+label:
+
+```sh
+git -C ~/repos/ds4 describe --tags --contains known-good-2026-12-01    # a607fe3
+ls -l ~/.ds4/bin/ds4-server.known-good-2026-12-01                      # -> the running digest
+shasum -a 256 ~/.ds4/bin/ds4-server.known-good-2026-12-01 | cut -c1-16  # 72712287af7476e6
+```
+
+- **The tag is `known-good-2026-12-01`, annotated, on `a607fe3`, pushed to `fork`.** It is the
+  commit that builds the running binary: `git log a607fe3..HEAD -- build.sh patches Makefile '*.c'
+  '*.h' '*.m' '*.sh'` is **empty**, so the four commits after it are documentation, and a rebuild
+  from the pinned `CONTRACT_REF` with that tree reproduces `72712287af7476e6`.
+- **The binary copy is `~/.ds4/bin/ds4-server.pre-serve-2026-11-30-1721`**, the snapshot `build.sh`
+  took on its own, reached through the label above. Same 3,355,296 bytes and same digest as the
+  installed file.
+- **A revert is a copy, not a rebuild:** copy the labelled file over `~/repos/ds4/ds4-server`,
+  `codesign -s - -f`, then the detached restart. The store survives: the previous build
+  (`ef9f0dde6073434c`) and this one share envelope version 3 and the same frame id, so no sweep
+  delete is involved. **A revert to any build older than the compartment format does empty the
+  store** at the startup sweep, and that costs every conversation a full rebuild.
+
 Debug run (probe + trace, capture home `~/.ds4/fc-debug/`):
 `~/.ds4/fc-debug/start-probe-trace.sh`. Its header carries the `nohup` form that
 redirects stdout into a log file; without it the miss lines and the

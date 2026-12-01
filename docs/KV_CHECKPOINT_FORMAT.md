@@ -579,6 +579,29 @@ carries forward: **a step whose acceptance test has not run is not a shipped ste
   `_ds4_gpu_drift_flags`. The byte-identity loop did not catch it either, because it iterated the
   same eight paths. Both gates must take their file list **from the diff**, not from a remembered
   list. This is the second time this exact class bit the project.
+- **T-10 a position-only difference loads (D-17.1).** Mock store, no GPU and no server stop: write
+  a checkpoint whose identity names N images, then load it with **the same fingerprints and row
+  counts at different `token_start` values**. Assert the load succeeds. **The mutation that must go
+  red is leaving the position comparison in place** (`ds4_server.c:11889`). This is the test that
+  turns last night's 321,745-token rebuild into a 3,965-token resume.
+- **T-11 a rejection carries a depth and the walk continues (D-17.2).** Mock store: two manifests of
+  one conversation, the deeper one carrying an image whose fingerprint differs. Assert three things:
+  the deeper file is kept, the shallower one loads, and the line names the depth where the two span
+  sets stopped agreeing. **The mutation "return a bool again" must go red on the second assertion.**
+- **T-12 a checkpoint with no identity serves a picture request (D-17.3).** Mock store, two cases:
+  every image of the request starts at or after the checkpoint's frontier ⇒ load; one image sits
+  below it ⇒ miss, and nothing unlinks (I-5). Its field twin is the splice receipt M13 still owes,
+  recorded in the vault's `Projects/ds4/build.md`.
+- **T-13 the level gate prints what the level says.** A table over the five levels: an `ERROR` line
+  appears at every threshold, a chunk-progress line only at DEBUG and above, a prompt-content token
+  window only at TRACE. **The mutation that must go red is the shape the code is in today: a sink
+  that never filters (`ds4.c:2105`).** `docs/LOG_LEVELS.md` owns the mapping.
+- **T-14 the field receipt set.** Six asks that need the box and cannot run in a mock: the level
+  comparison at each threshold, the span diagnostic firing on a mid-turn escape, a position-only
+  divergence loading, the no-identity fallback serving a picture conversation, the splice receipt,
+  and the turn-cost re-measure. They are **written for a session that is not served by the box it
+  restarts** — `Projects/ds4/build.md` M26 carries the commands, the expected log lines, and where
+  each result gets recorded.
 - Standing gates after any build change: `kv cache discarded reason` → 0, `kv cache entry kept
   reason` → 1, `disk-fork` → 1, `segments cover` → 1, `kv cache segment miss` → 1, the seam check
   (the launcher's captured argv **minus `argv[0]`** plus `--help` against the installed binary,

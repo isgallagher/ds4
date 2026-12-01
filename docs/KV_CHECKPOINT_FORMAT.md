@@ -364,7 +364,7 @@ Each closure names the receipt, so a later session does not re-open a closed def
 | D-3 | a compartment load sought past the manifest's own trailer | **closed** | the trailer-position seek no longer depends on a verify hook being present; the oracle's `trailer roundtrip` assertion passes, and a field load of a manifest with `ext_flags` 0x3 completed |
 | D-4 | `stored … size=` means a different thing in each version | **open** | still true, and the field makes it worse: `size=114.40 MiB` printed on a write that moved 461.6 MiB of row bytes |
 | D-5 | the carry had never fired | **closed** | six carried writes observed: `segments=1/4` three times and `segments=1/5` three times, across a server restart, zero refusals |
-| D-6 | a trailer-identity rejection ends the candidate walk instead of falling to the next-shorter checkpoint | **open** | 2026-11-30 22:19:54: a RESPPROTO request (prompt=321,745) text-matched its own conversation's 317,780-token frontier (`ds4_kvstore.c:2750` names `81c993ba…`), the image identity refused it, and the turn rebuilt 321,745 tokens (~430 s at 750 t/s; the owner cancelled it at 36 s). A resume at that frontier would have cost 3,965 tokens. **The retry would not have saved this turn, and that is the part to read before coding:** the conversation's three frontiers (316,157 / 317,780 / 321,722) carry byte-identical 10-image records (read from the trailer, the §7 step-5 section), and a checkpoint with no identity bit is refused for a request that carries images (`ds4_server.c:11981`), so every candidate rejects. The divergence is **not** attributed here, and an earlier draft of this row blamed the client's replay — corrected 2026-11-30 22:5x at the owner's challenge, and the code shows why he was right to push: two server-side mechanisms produce exactly this signature. (1) `ds4_session_rebase_vision_state` (ds4.c:79053-79065) overwrites the request's image positions with the session's recorded ones and checks only rows and fingerprint, so the positions a checkpoint stores are the server's layout; the comment at ds4_server.c:12479-12482 says those positions "may retain reasoning omitted from a client's visible replay." (2) The live continuation rebuilds the prompt from stored tokens plus a re-tokenized suffix, so ids differ at a boundary by design (ds4_server.c:15085-15090). Either one puts the request's third image 124 tokens earlier than the checkpoint's, with the masked text still matching byte for byte. **Which image, and which of the three fields, is not knowable from the log** — the miss line prints `vision=mismatch` with no index and no field (`ds4_server.c:14907`). **The diagnostic is the first fix, and it must print both span sets** (the request's and the session's, position + rows + fingerprint prefix), because the open question is no longer who changed what but which of the two spaces the field belongs to. |
+| D-6 | a trailer-identity rejection ends the candidate walk instead of falling to the next-shorter checkpoint | **open** | 2026-11-30 22:19:54: a request text-matched its own conversation's 317,780-token frontier, the image identity refused it, and the turn rebuilt 321,745 tokens. The prose below carries the mechanism, and why a retry alone fixes nothing. |
 
 The two claims below are kept as written when this page was new, because the diagnosis is the
 part a later session needs. Where one is now wrong, the correction is printed beside it.
@@ -462,6 +462,43 @@ same conversation (`e->tokens >= rows` is rejected, ds4_kvstore.c:1675), and two
 writes at the same ladder step are the same depth. So the dedupe that pays for this whole
 format has no receipt. Whether it is a defect or simply unfired in three samples is not known;
 §15 T-3 answers it, and the answer decides whether the format earns its keep.
+
+**D-6 — an image-identity rejection stops the search instead of falling to the next-shorter checkpoint.**
+**measured** 2026-11-30 22:19:54: a RESPPROTO request (prompt=321,745) matched this conversation's own
+317,780-token frontier by text (`ds4_kvstore.c:2750` names `81c993ba…`), the trailer identity refused
+it, and the turn began rebuilding 321,745 tokens. The prefill printed 772 t/s, so the rebuild costs
+about 420 s; the next request was served at 22:20:33, so it stopped 39 s in, at 18,432 tokens. A
+resume at that frontier would have cost 3,965 tokens.
+
+**The walk is the defect, not the file.** `ds4_kvstore_find_text_prefix_bound` (ds4_kvstore.c:2543)
+returns one candidate: the deepest entry whose key text hashes to a prefix of the request. The verify
+hook's rejection logs and returns 0 and frees the path (ds4_kvstore.c:2750-2759), so the caller cannot
+exclude that file and search again. The four-attempt walk (ds4_server.c:15051) runs only when a load
+succeeded and the fork guard rejected, and that guard is skipped for files carrying
+`DS4_KVSTORE_EXT_VISION_IDENTITY` (ds4_server.c:15096).
+
+**A retry alone would still have rebuilt.** The conversation's three frontiers (316,157 / 317,780 /
+321,722) carry **byte-identical identity sections**: each trailer holds the same 432 bytes, SHA-1
+`fa9fc2a67c240d04`, ten records from img0 `token_start=104518 rows=620` to img9 `193024/980`. A
+checkpoint with no identity bit is refused for a request that carries images
+(`ok = want && want->image_count == 0`, ds4_server.c:11981). So every candidate rejects, and a picture
+conversation has no fallback depth at any depth.
+
+**Which side of the equality moved is not proven, and two server-side paths produce the signature.**
+`ds4_session_rebase_vision_state` (ds4.c:79053-79065) overwrites the request's image positions with the
+session's recorded ones and checks only rows and fingerprint, so the positions a checkpoint stores are
+the server's layout; the comment at ds4_server.c:12479-12482 says those positions "may retain reasoning
+omitted from a client's visible replay". The live continuation also rebuilds the prompt from stored
+tokens plus a re-tokenized suffix, so ids differ at a boundary by design (ds4_server.c:15085-15090).
+Either path puts the request's third image 124 tokens earlier than the checkpoint's while the masked
+text still matches byte for byte: the token divergence at 129,790 sits 124 tokens before img2's
+`token_start=129,914`.
+
+**What the log cannot reach, and what to add.** The miss line prints `vision=mismatch` with no image
+index and no field (ds4_server.c:14907). The diagnostic must print both span sets — the request's and
+the session's, with position, rows, and fingerprint prefix — because the open question is which of two
+coordinate spaces the field belongs to, not who changed what. **I-13 and I-14 are the fixes:** a
+rejection carries a depth, and identity is written and read in one space.
 
 ## 14. What a change costs
 

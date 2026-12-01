@@ -244,6 +244,13 @@ Local refs exist for `1153 1169 1170 1175 1200 1205 1206 1212 1216 1221`.
 
 ## Verification after any build change
 
+> **Touch the source before you re-run a gate.** `make` compares mtimes at one-second
+> granularity, so a `cp` restore inside the same second leaves the object file newer than the
+> source it came from and the rebuild is skipped. Measured 2026-12-01: after restoring a
+> mutated `ds4_server.c` and running `make` then `./ds4_test --server`, the run reported 2
+> failures that were not in the source. `touch ds4_server.c ds4_kvstore.c ds4.c` first. A
+> stale red is worse than no gate, because it teaches you to distrust a green.
+
 Run in this order; a change is "done" when all four pass:
 
 > **Standing invariant, checked at step 1 with the binary.** A request never deletes a

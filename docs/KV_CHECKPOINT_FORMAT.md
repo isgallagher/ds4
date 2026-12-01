@@ -234,6 +234,16 @@ the request runs on, and no file is unlinked (C11, M23).
 9. the effective prompt is rebuilt from the stored token history plus the tokenized text
    suffix after the byte prefix (multimodal requests take the spliced-tail path instead).
 
+**The list judges one candidate, and a step-5 rejection ends the search.** Steps 1-4 run
+inside `ds4_kvstore_find_text_prefix_bound` (ds4_kvstore.c:2543), which returns the single
+deepest entry whose key text hashes to a prefix of the request. Step 5's rejection returns 0
+and frees the path (ds4_kvstore.c:2750-2759), so the caller cannot exclude that file and
+search again. The walk that exists for exactly this (`ds4_server.c:15051`, four attempts
+through `ds4_kvstore_lookup_bound`) runs only when a load *succeeded* and the fork guard
+rejected, and the guard is skipped for files carrying `DS4_KVSTORE_EXT_VISION_IDENTITY`
+(ds4_server.c:15096). **A trailer-identity rejection is therefore a stop, not a miss: the
+next-shorter checkpoint is never opened.** Recorded as D-6, with the receipt.
+
 **A resumed session is a state snapshot at a position, not a bag of rows.** 36 of the 49
 layers keep one recurrent state for the whole prefix; only 13 keep per-token rows. So a
 checkpoint resumes at *its own* frontier and nowhere between frontiers, and a truncated load
@@ -352,6 +362,7 @@ Each closure names the receipt, so a later session does not re-open a closed def
 | D-3 | a compartment load sought past the manifest's own trailer | **closed** | the trailer-position seek no longer depends on a verify hook being present; the oracle's `trailer roundtrip` assertion passes, and a field load of a manifest with `ext_flags` 0x3 completed |
 | D-4 | `stored … size=` means a different thing in each version | **open** | still true, and the field makes it worse: `size=114.40 MiB` printed on a write that moved 461.6 MiB of row bytes |
 | D-5 | the carry had never fired | **closed** | six carried writes observed: `segments=1/4` three times and `segments=1/5` three times, across a server restart, zero refusals |
+| D-6 | a trailer-identity rejection ends the candidate walk instead of falling to the next-shorter checkpoint | **open** | 2026-11-30 22:19:54: a RESPPROTO request (prompt=321,745) text-matched its own conversation's 317,780-token frontier (`ds4_kvstore.c:2750` names `81c993ba…`), the image identity refused it, and the turn rebuilt 321,745 tokens (~430 s at 750 t/s; the owner cancelled it at 36 s). A resume at that frontier would have cost 3,965 tokens. **The retry would not have saved this turn, and that is the part to read before coding:** the conversation's three frontiers (316,157 / 317,780 / 321,722) carry byte-identical 10-image records (read from the trailer, the §7 step-5 section), and a checkpoint with no identity bit is refused for a request that carries images (`ds4_server.c:11981`), so every candidate rejects. The divergence is the replay, not the walk: `ds4_session_vision_prefix_matches` compares position, row count and fingerprint per image, and it failed 21 s after the same 10 images printed `identity=fingerprint-match`; the token divergence at 129,790 sits 124 tokens before the third screenshot's `token_start=129,914`. **Which image, and which of the three fields, is not knowable from the log** — the miss line prints `vision=mismatch` with no index and no field (`ds4_server.c:14907`). The diagnostic is the first fix; the walk fix is correctness against C11 and is priced at zero saved tokens for this shape. |
 
 The two claims below are kept as written when this page was new, because the diagnosis is the
 part a later session needs. Where one is now wrong, the correction is printed beside it.

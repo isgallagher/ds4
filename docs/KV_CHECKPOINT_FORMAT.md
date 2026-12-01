@@ -620,8 +620,78 @@ Priced from the measurements this page cites, so the decision is not made on pro
 
 ---
 
+## 17. The identity coordinate space — the decisions
+
+Owner delegation 2026-12-01: *"I need your expertise on this. Read the code, come up with an
+architecture/design/etc. and provide me a recommendation."* D-6 is the field report; I-13 and I-14
+are the rules; this section is the design that follows from them. Prefill runs 772 t/s on this box,
+so a price in tokens divides by 772 for seconds.
+
+**D-17.1 — position leaves the per-image equality; content stays in.** The verify walk compares
+`token_start`, row count, and fingerprint (`ds4_server.c:11888-11893`). **Drop `token_start` from
+that comparison.** It is a derived value, and the derivation is already proven before the hook runs:
+the finder required the checkpoint's key text to be a byte prefix of the request's masked text
+(`ds4_kvstore.c:2739-2745`), and the walk keeps requiring equal row counts, so the sum of text plus
+image rows before any named image is the same on both sides. Where the position differs while both
+those proofs hold, the difference is the server's own bookkeeping — `ds4_session_rebase_vision_state`
+(`ds4.c:79053-79065`) overwrites the request's positions with the session's and checks only rows and
+fingerprint. Rejecting on it costs a rebuild and protects nothing.
+**What stays:** the named-image count check (`ds4_server.c:11886`) and the rule that every image the
+file does not name must start at or after the file's frontier (`:11897-11899`). The masked text does
+not carry row counts, so a dropped image is caught by the count, not by the prefix.
+**Price:** if last night's divergence was a position shift, the turn goes from 321,745 tokens (7 min)
+to 3,965 (5 s).
+
+**D-17.2 — a rejection carries a depth, and the walk continues below it.** The verify hook returns a
+bool and the load returns 0 with the path freed (`ds4_kvstore.c:2750-2759`), so the four-attempt walk
+(`ds4_server.c:15051`) never sees it. Change the hook contract to return a verdict with a depth: the
+first position where the request's spans and the file's records stop agreeing, or the file's frontier
+when the count is what fails. Feed that into the `frontier_max_tokens` ceiling the fork guard already
+uses (`ds4_server.c:15137-15141`). **No new file format, no new field.**
+
+**D-17.3 — a checkpoint with no identity bit serves a picture request when every image sits at or
+after its frontier.** Today it never does: `ok = want && want->image_count == 0`
+(`ds4_server.c:11981`). That is tighter than the design, which says absent identity means no images
+covered (`Projects/ds4/design.md` §5). Zero images covered is loadable **if nothing to cover sits
+below the frontier**, which is the same test the identity branch already applies.
+**Price:** last night, 321,745 → 307,409 tokens with the 14,336-token cold file, and → 190,673 if a
+131,072 head qualifies — 2.8 minutes saved.
+**Its dependency:** the request then re-prefills a tail that holds every image, which is the splice
+path. `Projects/ds4/build.md` M13 records the splice as unit-proven and **still owed a field
+receipt**. So D-17.3 ships with that receipt as its acceptance, not before it.
+
+**D-17.4 — no format change.** The depth is computed at verify time from bytes already on disk.
+Bumping `KV_VISION_VERSION` (`ds4_server.c:11737`, required equal at `:11864` and `:11879`) would
+make every existing picture checkpoint unreadable while the startup sweep leaves the files in place,
+because the sweep judges the envelope version and the frame, not the trailer. That is 238 GiB of
+unreadable files and one 7-minute rebuild per picture conversation. **If a future change needs a
+trailer field, it lands with the sweep rule that deletes what it breaks, in the same patch.**
+
+**D-17.5 — the diagnostic prints positions, row counts, and a differs flag. Never a fingerprint, not
+even a prefix.** The fingerprint is a hash of pixels from the owner's screen, and this log is pasted
+into transcripts. Positions plus row counts plus a boolean still separate the two mechanisms: a
+rebase shift shows equal rows and equal fingerprints at different positions, a re-encode shows the
+opposite. Nothing is lost for the question being asked.
+
+**D-17.6 — space, not speed, is the next problem.** A head costs one 114 MiB state segment, so about
+2,100 of them fill the 240 GiB budget, and the store held 238 GiB on 2026-12-01. The lever is the
+state segment of a head that a deeper manifest of the same conversation has superseded: its row
+ranges are shared and stay (I-3), and its state is the only part that dies with it. That rule needs
+to know which heads belong to one conversation, which is the trailer id in
+`Projects/ds4/design.md:128`. **Recommendation: derive it from the first 4,096 tokens of the rendered
+prompt, and call it what it is — two conversations that share 4,096 tokens share it.** The measured
+pair on 2026-11-29 shared 129,790 tokens, so a derived id groups them, and grouping them is correct
+for a space rule: they already share every row range up to the split.
+
+**Order of work:** the log levels (`LOG_LEVELS.md`) → the D-17.5 diagnostic at DEBUG → D-17.1 and
+D-17.2 → D-17.3 with the splice receipt → the `stored … size=` rename → the derived id and the state
+retire rule.
+
+---
+
 ## 🔗 Related
 
+- `docs/LOG_LEVELS.md` — the level design the diagnostic in §17 depends on
 - `docs/BUILD_PATCHES.md` — how the binary is built, and the standing gates
 - `docs/KV_PROFILE_ISOLATION.md` — why one directory per profile, and what the frame id changed
 - `docs/RESPONSES_CACHE_MISS.md` — the request-side path that finds these files

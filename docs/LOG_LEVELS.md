@@ -13,10 +13,16 @@ ERROR would only show errors."*
   TTY. **Nothing filters. Every call prints.**
 - `server_log` (`ds4_server.c:10121`) prepends `MMDD HH:MM:SS` and writes to stderr.
 - Call sites in `ds4_server.c`: `DEFAULT` 42, `KVCACHE` 24, `WARNING` 18, `GENERATION` 14,
-  `PREFILL` 6, `TOOL` 1, and **`TIMING` 0, `OK` 0, `ERROR` 0**. Three categories are declared and
-  never used, and real errors print as `DEFAULT`.
+  `PREFILL` 6, `TOOL` 1, and **`TIMING` 0, `OK` 0, `ERROR` 0 — inside the server**. Corrected
+  the same day: across the whole tree those three are used (`TIMING` 9, `OK` 5, `ERROR` 15,
+  mostly `ds4_tp.c`), so the finding is narrower and still real — **the server itself never
+  logs at ERROR**, and its failures print as `DEFAULT`.
 - Ad-hoc gates, each with its own name and its own rule: `DS4_CACHE_MISS_DEBUG` (2 sites),
   `DS4_MTP_SPEC_DISABLE` (2), `DS4_SERVER_DECODE_COALESCE_US` (1), `DS4_SERVER_BATCH_LOG` (1).
+  **Only the two logging gates were absorbed** (`DS4_CACHE_MISS_DEBUG` → TRACE, alias honored;
+  `DS4_SERVER_BATCH_LOG` → DEBUG). `DS4_MTP_SPEC_DISABLE` and `DS4_SERVER_DECODE_COALESCE_US`
+  change engine behavior, not verbosity, and folding a knob into a log level is exactly the
+  kind of hidden coupling this page exists to remove.
 - The KV store logs through `kv_logf` (`ds4_kvstore.c:141`), which gates on `kc->log` being a
   non-NULL sink. That is a destination switch, not a level.
 - **Measured volume, 2026-12-01:** 795 lines in the running log, of which **532 (67%) are
@@ -65,6 +71,23 @@ work: no file format change, no store effect, no restart beyond the one that shi
 The cheaper shape — a category-to-level table with no call-site change — **does not work**, and the
 measurement above is why: the 532 chunk lines share the `GENERATION` and `PREFILL` categories with
 the summary lines the operator wants. Category alone cannot separate them.
+
+## What shipped, and what is still an ask
+
+**Built 2026-12-01 into patch `0020`** (binary `765175e2427715fe`, `build.sh` 27/27 applied
+clean, `codesign -v` silent, byte-identity of a pristine chain against the tested tree on all
+nine files, `ds4_test --server` ok, `test-kvstore-near-tail` PASS, seam check on the live argv
+with `argv[0]` dropped: rc 0 and zero `unknown option`). The gate is a pure function
+(`ds4_log_enabled`) and **T-13** covers the 13-row table; the mutation "always print" — the
+shape the code was in — goes red on 6 rows.
+
+**The default is a behavior change and it is deliberate.** At INFO the per-chunk progress lines
+are gone; `prompt done %.3fs` and the `finish=` line still carry the prefill and decode totals
+the owner asked INFO to show. If he wants the chunk lines back at INFO, that is one argument on
+two call sites (`ds4_server.c` decode and prefill progress).
+
+**Still an ask:** nothing in this page needs the model. What needs the box is the field check
+that the levels filter in practice — vault `Projects/ds4/build.md` M26, ask **F2**.
 
 ## Where this lands in the sequence
 

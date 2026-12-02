@@ -120,6 +120,26 @@ do_doctor() {
     return "$bad"
 }
 
+# Bootstrap the plist, and say what launchd actually meant.
+#
+# "Bootstrap failed: 5: Input/output error" is what launchd prints when the job is
+# already loaded. It fired twice in the field during an install where the bootout above
+# had not settled, and both times it read like a broken box. The job is loaded either
+# way, so this is not a failure -- but an already-loaded job is NOT the new plist
+# taking effect, and that is the sentence an operator needs.
+bootstrap_plist() {
+    local out
+    if out=$(launchctl bootstrap "$DOMAIN" "$PLIST_DST" 2>&1); then
+        return 0
+    fi
+    if job_loaded; then
+        say "launchd says the job is already loaded (${out})"
+        say "  not a failure, and not the new plist either: ./ds4srv restart rolls onto the installed binary"
+        return 0
+    fi
+    fail "bootstrap failed: $out"
+}
+
 do_install() {
     [ -f "$PLIST_SRC" ] || fail "no $PLIST_SRC"
     plutil -lint "$PLIST_SRC" >/dev/null || fail "$PLIST_SRC does not parse"
@@ -140,7 +160,7 @@ do_install() {
     fi
     cp "$PLIST_SRC" "$PLIST_DST" || fail "could not copy the plist to $PLIST_DST"
     say "installed $PLIST_DST"
-    launchctl bootstrap "$DOMAIN" "$PLIST_DST" || fail "bootstrap failed"
+    bootstrap_plist || return 1
     say "loaded. ./ds4srv status shows the pid once the server is listening."
 }
 
@@ -158,7 +178,7 @@ do_start() {
         return 0
     fi
     [ -f "$PLIST_DST" ] || { say "not installed yet — running ./ds4srv install"; do_install; return $?; }
-    launchctl bootstrap "$DOMAIN" "$PLIST_DST" || fail "bootstrap failed"
+    bootstrap_plist || return 1
     say "started. watch: tail -f $LOG"
 }
 
@@ -185,7 +205,12 @@ do_stop() {
 do_restart() {
     job_loaded || { say "$LABEL is not loaded — starting it instead"; do_start; return $?; }
     say "restarting onto $(digest "$BIN") (the server takes SIGTERM, writes its shutdown checkpoint, and launchd starts the next one)"
-    launchctl kickstart -k "$TARGET" || fail "kickstart failed"
+    local out
+    if ! out=$(launchctl kickstart -k "$TARGET" 2>&1); then
+        say "kickstart failed: $out"
+        say "  the job's state is what matters now: ./ds4srv status, and the server's own tail: ./ds4srv logs 40"
+        return 1
+    fi
     say "requested. Watch it come back with: ./ds4srv logs 40"
 }
 

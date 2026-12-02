@@ -795,6 +795,8 @@ still present and still named by a survivor), the forked frontier is **not** ret
 deepest same-branch frontier keeps its state. Mutate the predicate to pure-depth: the forked
 frontier must then be retired, and the test must go red.
 
+**Status 2026-12-02.** Built and landed (Part A the id trailer, Part B the retire rule), on the box as `b61732b6`. T-14 is in `tests/test_kvstore_near_tail.c` and forces the boot re-derive so the byte-prefix predicate -- not the store's donor mark -- is the decision under test; the pure-depth mutation goes red. Two defects were found and fixed while landing Part B: the byte-prefix compare had its operands swapped (it tested deeper-is-prefix-of-shallower, so the derive marked nothing), and the loader resurrected a retired head's state bytes after a rebuild (the manifest header still names the unlinked state) -- `kv_cache_reconcile_states` now checks each state claim against the disk before the bill. The boot sweep is budget-driven: with the store under budget it retires nothing, which is correct; the rule fires on the next store that crosses the budget.
+
 ---
 
 ## 🔗 Related

@@ -590,8 +590,15 @@ carries forward: **a step whose acceptance test has not run is not a shipped ste
   sets stopped agreeing. **The mutation "return a bool again" must go red on the second assertion.**
 - **T-12 a checkpoint with no identity serves a picture request (D-17.3).** Mock store, two cases:
   every image of the request starts at or after the checkpoint's frontier ⇒ load; one image sits
-  below it ⇒ miss, and nothing unlinks (I-5). Its field twin is the splice receipt M13 still owes,
-  recorded in the vault's `Projects/ds4/build.md`.
+  below it ⇒ miss, and nothing unlinks (I-5). Its field twin is the splice receipt, recorded in
+  the vault's `Projects/ds4/build.md` (F6, PASS 2026-12-01 16:40). **RUN 2026-12-01 in
+  `test_vision_identity_trailer` and green:** the no-identity hook loads when every image starts
+  at or after `hdr.tokens` (the boundary image *at* the frontier loads — "at or after"), refuses
+  with the first below-frontier image's position as the depth, and still loads a text request;
+  the `<=` mutation (image *at* the frontier refused) goes red on the boundary case. The
+  nothing-unlinks half is the loader's contract the verify hook runs under — it decides before
+  the payload is read and never touches the path — exercised by the compartment case's
+  "a miss never unlinks" assertion.
 - **T-13 the level gate prints what the level says.** A table over the five levels: an `ERROR` line
   appears at every threshold, a chunk-progress line only at DEBUG and above, a prompt-content token
   window only at TRACE. **The mutation that must go red is the shape the code is in today: a sink
@@ -680,8 +687,9 @@ below the frontier**, which is the same test the identity branch already applies
 **Price:** last night, 321,745 → 307,409 tokens with the 14,336-token cold file, and → 190,673 if a
 131,072 head qualifies — 2.8 minutes saved.
 **Its dependency:** the request then re-prefills a tail that holds every image, which is the splice
-path. `Projects/ds4/build.md` M13 records the splice as unit-proven and **still owed a field
-receipt**. So D-17.3 ships with that receipt as its acceptance, not before it.
+path. The splice's field receipt is in (F6, PASS 2026-12-01 16:40, vault `Projects/ds4/build.md`),
+so **D-17.3 is built (M26.4, 2026-12-01)**: the no-identity branch applies the identity branch's
+frontier test with the depth-carrying refusal, and T-12 guards it.
 
 **D-17.4 — no format change.** The depth is computed at verify time from bytes already on disk.
 Bumping `KV_VISION_VERSION` (`ds4_server.c:11737`, required equal at `:11864` and `:11879`) would

@@ -137,25 +137,21 @@ lives in a shell script is not a guard.
   recoverable frontiers.
 - The store directory is created recursively when missing (`kv_mkdir_p`
   `ds4_kvstore.c:356`, called at 628), so the 393k profile needs no prep.
-- Budgets are per store instance (`ds4_kvstore.c:637`), so each profile gets its
-  own `--kv-disk-space-mb` **and** its own near-tail allowance.
-  `kv_cache_tail_budget` = `min(budget/8, 16 GiB × resident sessions)` — per
-  **session**, not per server, since our patch `0009`: a
-  checkpoint is a frontier for one conversation, so N resident sessions need room
-  for N of them. `resident_sessions` is set from the server's slot count, so the
-  pool cannot drift from `--batched-session`, and `0` is read as `1` so a
-  single-session box keeps the original figures exactly. Arithmetic that matters:
-  a 393k checkpoint is ~12.3 GiB (§5), so at 120 GiB the pool is
-  `min(15, 32) = 15 GiB` and holds **one**; at 240 GiB with two sessions it is
-  `min(30, 32) = 30 GiB` and holds **two**. The eighth-of-budget share, not the
-  per-session cap, is what an operator buys with disk budget.
-- The near-tail prune is global and keeps `2 × resident sessions` entries with no
-  conversation check
-  (`kv_cache_tail_prune`, `ds4_kvstore.c:994-1029`). Separate directories stop
-  the 393k profile's ~12 GiB checkpoints from evicting the 262k profile's small
-  ones. Measured in the field on 2026-10-16: one session's 25,527-token store
-  evicted another session's 70,190-token checkpoint, which was the checkpoint
-  that session had just rebuilt from.
+- Budgets are per store instance, so each profile gets its own `--kv-disk-space-mb`
+  and nothing else. **The separate near-tail allowance and its prune were deleted on
+  2026-11-28 (M21 part 1, design C10):** one eviction runs against the store's whole
+  budget, in the order `--kv-cache-evict-order=read|write` selects. What an operator
+  buys with disk budget is the store, not a share of it. The arithmetic that used to
+  live here — `kv_cache_tail_budget = min(budget/8, 16 GiB × resident sessions)`, and a
+  prune keeping `2 × resident sessions` entries — described a pool that no longer
+  exists, and `evicted reason=near-tail-bound` can no longer occur. What the numbers
+  still mean: a 393k checkpoint is ~12.3 GiB (§5), so a 120 GiB store holds about nine
+  of them and a 240 GiB store about nineteen, with read-order eviction deciding which.
+  `resident_sessions` survives only as the number the batched-mode startup line prints.
+  Separate directories stop the 393k profile's ~12 GiB checkpoints from evicting the
+  262k profile's small ones. Measured in the field on 2026-10-16: one session's
+  25,527-token store evicted another session's 70,190-token checkpoint, which was the
+  checkpoint that session had just rebuilt from.
 - Space is not the constraint: 615 GiB available on a 1.8 TiB volume, store at
   59 GiB across 20 files (measured 2026-10-16 22:5x). Two 120 GiB budgets fit.
 
@@ -169,7 +165,7 @@ Measured on this box (Q4, Metal, chunk 8192):
   6,514 MiB at 196,608 tokens).
 - **A store takes 7.4-9.2 µs per token** (1,112 ms at 150,757; 236 ms at 25,527).
 - At **393,216 tokens that is about 12.3 GiB and about 3.6 s per checkpoint**,
-  and the 15 GiB near-tail budget fits **exactly one** such entry.
+  and a store's whole budget — not a pool share, since 2026-11-28 — is what decides how many such entries survive.
 
 This is why `--prefill-chunk` is the wrong lever for checkpoint density: that
 flag is also the prefill batch cap (`ds4_prefill_cap_for_prompt` `ds4.c:14303`,
@@ -206,11 +202,14 @@ Until it exists, the directories are the only isolation available.
 
 ## 8. Related open findings (do not re-derive)
 
-- **Vision requests write no checkpoint at all.** All three store paths are
-  gated on `!multimodal`, where `multimodal = j->req.image_count != 0`
-  (`ds4_server.c:13872`; gates at `14372`, `14382`, `14390`, `14513`; near-tail
-  also checks `req->image_count` at `11614`). A client that replays images in
-  history therefore stops writing checkpoints from the first image onward.
+- **Vision requests write no checkpoint at all.** **CLOSED — this was true of the tree
+  before patches `0016`/`0017`, and it is not true of the build.** The `!multimodal` gates
+  are gone: a picture conversation now writes a frontier every turn and carries a vision
+  identity trailer, and an image appended after an escape is spliced rather than forcing
+  a rebuild (§18, and the field receipts F6 on 2026-12-01 16:40 and the D-19.1 receipt on
+  2026-12-02 09:42 — `kv cache stored … reason=near-tail` on a two-image turn, then a hit
+  at the frontier with the third image in the tail). The line numbers in the original
+  finding were read off the pre-`0017` source and no longer point at anything.
 - **The interval store is an equality test.**
   `ds4_kvstore_continued_store_target` (`ds4_kvstore.c:769-776`) returns 0 unless
   `live_tokens % step == 0`. It fires only when decode walks across the exact

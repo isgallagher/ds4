@@ -4,7 +4,7 @@
 directory, what each byte means, what makes a checkpoint correct, and what makes one
 readable. Code that disagrees with this page is wrong, including code that passes its
 tests today. §13 lists every defect this page found, with its status: **as of 2026-11-30
-D-1, D-2, D-3 and D-5 are closed with field receipts, and D-4 (the ambiguous `size=` word)
+D-1, D-2, D-3, D-5 and D-4 are closed with field receipts (D-4 on 2026-12-02: the store line by M26.5, the eviction line and the refusal reason by T-18)
 is the only one still open.**
 
 **Written 2026-11-30**, after two compartment builds shipped and failed in the field on the
@@ -346,7 +346,7 @@ An invariant with no running test is listed in §13 as a defect, not as done.
 | I-7 | A range's bytes depend on its token range **and on whether that range ended at a frontier**: only the range that ends at the checkpoint's own frontier lacks the predictor row for its last token. | **not true of the carry today** — D-1; the fix is `row_end < donor.tokens`, and T-3 asserts it |
 | I-8 | The reader and the writer agree on every byte count, and one function owns that table. | **not true today** — D-1, and the fix's acceptance |
 | I-9 | After a load, the manifest's file position is where its trailer begins. | **not true today** — D-3 |
-| I-10 | `evicted size=` and `stored … size=` report bytes the reader can tie to a file. | **not true for v3 today** — D-4 |
+| I-10 | `evicted …` and `stored …` report bytes the reader can tie to a file. | **true since 2026-12-02** — the store line prints `new_bytes=` and `size_total=` (M26.5), the eviction line prints `freed=… (manifest=…, segments=…)` computed after the release (T-18), and the refusal prints the recorded reason instead of a stale errno |
 | I-11 | Every write that is skipped prints a reason. | REQ-9, and the M22 fix made coverage the conversation's own |
 | I-12 | No file outside the `<40 hex>.kv` pattern is ever deleted. | `ds4_kvstore_sha_hex_name` gates the sweep and the eviction |
 | I-13 | **A checkpoint's loadability is decided at a depth, never as a whole-file predicate.** The resume point is the first token position where the request's token sequence and the checkpoint's differ; every image whose span starts at or after that depth is the splice's job. A rejection therefore carries a depth, and the walk continues below it. | **true since M26.3 (D-17.2, 2026-12-01)** — the verify hook returns `rejected_depth` with the path, and the walk excludes the refused file and caps the next search at the depth. T-11 and the F5 field receipts name the depths. **The depth-0 case is still the blind spot: a trailer this build cannot parse answers 0, which ends the walk (D-19.1 was exactly that, and F9 shows a malformed trailer must not be confused with nothing-below-resumable).** |
@@ -365,7 +365,7 @@ Each closure names the receipt, so a later session does not re-open a closed def
 | D-1 | coverage identity short by 2,816 B on every carried write | **closed** | the fixture goes red when the frontier range is carried again (mutation-checked), and the field now writes `segments=1/4` then `1/5` — a carry with the identity holding, zero `segments cover` refusals |
 | D-2 | the state reader refused every v3 state file | **closed** | the cause was the state reader's 8-byte rewind (it rewound to before the predictor prefix, so every body read landed 8 bytes early); the oracle passes both cases, and the field loaded 4.73 GiB of state + rows in 668.6 ms |
 | D-3 | a compartment load sought past the manifest's own trailer | **closed** | the trailer-position seek no longer depends on a verify hook being present; the oracle's `trailer roundtrip` assertion passes, and a field load of a manifest with `ext_flags` 0x3 completed |
-| D-4 | `stored … size=` means a different thing in each version | **open** | still true, and the field makes it worse: `size=114.40 MiB` printed on a write that moved 461.6 MiB of row bytes |
+| D-4 | `stored … size=` means a different thing in each version | **closed 2026-12-02** | the store line prints `new_bytes=` and `size_total=` (M26.5); the eviction line printed a billed total as `size=` before anything was released, and now prints `freed=` as the manifest's own bytes plus the segments no other checkpoint named, computed after the release (T-18) |
 | D-5 | the carry had never fired | **closed** | six carried writes observed: `segments=1/4` three times and `segments=1/5` three times, across a server restart, zero refusals |
 | D-6 | a trailer-identity rejection ends the candidate walk instead of falling to the next-shorter checkpoint | **open** | 2026-11-30 22:19:54: a request text-matched its own conversation's 317,780-token frontier, the image identity refused it, and the turn rebuilt 321,745 tokens. The prose below carries the mechanism, and why a retry alone fixes nothing. |
 
@@ -444,7 +444,8 @@ at a garbage offset. The comment there says the seek "leaves the file positioned
 trailer was written"; that is the mistake, and it is exactly the error a spec prevents:
 **the payload of a manifest is not in the manifest.**
 
-**D-4 — `stored … size=` means something different in each version. STILL OPEN.**
+**D-4 — `stored … size=` meant something different in each version. CLOSED 2026-12-02, in two halves.**
+M26.5 fixed the store line: v3 prints `new_bytes=` (what this write added) and `size_total=` (the payload the coverage identity just measured), and v2 keeps `size=` because there it is the file. The eviction line was the other half and the worse one: it printed the manifest's *billed* total as `size=` before releasing anything, so it counted ranges that stayed on disk because a survivor named them, and said nothing about the gigabytes that actually left. It now prints after the release and it adds up — `freed= (manifest=, segments=)` — with `kv_manifest_drop_orphans` returning the bytes it unlinked. Same commit closed D-19.2's message half: the refusal prints the reason the inventory recorded (`segment <sha>.kv is unclaimed: no manifest that reads names it`) instead of a stale errno. **T-18** (`inventory_reason_case`) captures the store's log through its own callback and requires both, through both writer entry points.
 v2 prints the whole file size. v3 prints `state + index + envelope + text + trailer`
 (ds4_kvstore.c:2146-2149) — not the manifest's size, not the checkpoint's size.
 **measured:** `tokens=14336 … size=113.67 MiB` for a checkpoint whose rows alone are ~0.46 GiB.
@@ -848,8 +849,7 @@ is the only manifest of 369 whose version byte is not 3, and it is the file whos
 1201 to 09:03 on 1202 the box printed 190 `segment unclaimed` warnings and 190 refusals; on 1202 the
 store wrote **0** checkpoints and refused 97. The refusal line prints `strerror(errno)` — "Inappropriate
 ioctl for device" — which is a stale errno from an unrelated call, not the reason; the reason is the
-`segment unclaimed` line printed directly above it. Making that message carry its real reason is open
-work.
+`segment unclaimed` line printed directly above it. **Closed the same day by T-18:** the refusal now prints the reason the inventory recorded (`segment <sha>.kv is unclaimed: no manifest that reads names it`), set at the failure point and cleared at the start of every attempt, at both writer sites. The word `unclaimed` appears in both lines now, so an operator who greps one finds the other.
 
 Fix: `h[3] = (uint8_t)hdr.version;` in the rewrite, as the touch path already does. **T-16**
 (`trailer_rewrite_case`) publishes a manifest, rewrites its trailer, and requires the version byte, the

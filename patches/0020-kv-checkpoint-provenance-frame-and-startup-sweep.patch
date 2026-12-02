@@ -901,7 +901,7 @@ index d43717f..0ef1a19 100644
  }
  
 diff --git a/ds4_kvstore.c b/ds4_kvstore.c
-index 27305f2..d037117 100644
+index 27305f2..5764860 100644
 --- a/ds4_kvstore.c
 +++ b/ds4_kvstore.c
 @@ -25,7 +25,7 @@
@@ -1013,7 +1013,7 @@ index 27305f2..d037117 100644
      memset(e, 0, sizeof(*e));
  }
  
-@@ -412,22 +498,516 @@ void ds4_kvstore_fill_header(uint8_t h[DS4_KVSTORE_FIXED_HEADER],
+@@ -412,22 +498,526 @@ void ds4_kvstore_fill_header(uint8_t h[DS4_KVSTORE_FIXED_HEADER],
      kv_le_put64(h + 40, payload_bytes);
  }
  
@@ -1484,12 +1484,19 @@ index 27305f2..d037117 100644
 + * every name still in the inventory belongs to a checkpoint that survives.  A
 + * segment that cannot be unlinked stays counted, which is the store's existing
 + * behaviour for a failed unlink and keeps the budget honest. */
-+static void kv_manifest_drop_orphans(ds4_kvstore *kc, const ds4_kvstore_entry *gone) {
++/* Returns the bytes this manifest actually took with it: the ranges and the state it
++ * was the last to name. A segment another checkpoint still names is not freed and not
++ * counted, and a failed unlink is not counted either -- the number is what left the
++ * disk, which is the only thing the room check and the operator care about (§13 D-4). */
++static uint64_t kv_manifest_drop_orphans(ds4_kvstore *kc, const ds4_kvstore_entry *gone) {
++    uint64_t freed = 0;
 +    for (int i = 0; i < gone->segment_count; i++) {
 +        const char *sha = gone->rows[i].name;
 +        if (kv_segment_referenced(kc, sha)) continue;
 +        char *p = kv_segment_path(kc, sha);
-+        if (unlink(p) != 0 && errno != ENOENT)
++        const int rc = unlink(p);
++        if (rc == 0) freed += gone->rows[i].bytes;
++        if (rc != 0 && errno != ENOENT)
 +            kv_logf(kc, DS4_KVSTORE_LOG_WARNING, "%s: kv cache segment kept file=%s error=%s",
 +                    kv_log_name(kc), p, strerror(errno));
 +        else
@@ -1497,13 +1504,16 @@ index 27305f2..d037117 100644
 +                    kv_log_name(kc), gone->rows[i].row_end - gone->rows[i].row_start, p);
 +        free(p);
 +    }
-+    if (!gone->state_sha[0]) return;
-+    if (kv_segment_referenced(kc, gone->state_sha)) return;
++    if (!gone->state_sha[0]) return freed;
++    if (kv_segment_referenced(kc, gone->state_sha)) return freed;
 +    char *sp = kv_segment_path(kc, gone->state_sha);
-+    if (unlink(sp) != 0 && errno != ENOENT)
++    const int src = unlink(sp);
++    if (src == 0) freed += gone->state_bytes;
++    if (src != 0 && errno != ENOENT)
 +        kv_logf(kc, DS4_KVSTORE_LOG_WARNING, "%s: kv cache segment kept file=%s error=%s",
 +                kv_log_name(kc), sp, strerror(errno));
 +    free(sp);
++    return freed;
 +}
 +
  bool ds4_kvstore_read_header(FILE *fp, ds4_kvstore_entry *e,
@@ -1531,7 +1541,7 @@ index 27305f2..d037117 100644
      e->ext_flags = h[6];
      e->model_id = h[7];
      e->tokens = ds4_kvstore_le_get32(h + 8);
-@@ -440,6 +1020,19 @@ bool ds4_kvstore_read_header(FILE *fp, ds4_kvstore_entry *e,
+@@ -440,6 +1030,19 @@ bool ds4_kvstore_read_header(FILE *fp, ds4_kvstore_entry *e,
      if (fread(tb, 1, sizeof(tb), fp) != sizeof(tb)) return false;
      *text_bytes = ds4_kvstore_le_get32(tb);
      e->text_bytes = *text_bytes;
@@ -1551,7 +1561,7 @@ index 27305f2..d037117 100644
      return e->tokens != 0 && ds4_kvstore_quant_bits_supported(e->quant_bits);
  }
  
-@@ -453,7 +1046,9 @@ bool ds4_kvstore_read_entry_file(const char *path, const char sha[41],
+@@ -453,7 +1056,9 @@ bool ds4_kvstore_read_entry_file(const char *path, const char sha[41],
      if (!fp) return false;
      ds4_kvstore_entry e = {0};
      uint32_t text_bytes = 0;
@@ -1562,7 +1572,7 @@ index 27305f2..d037117 100644
      fclose(fp);
      if (!ok) return false;
      const uint64_t fixed = DS4_KVSTORE_FIXED_HEADER + 4ull;
-@@ -464,16 +1059,51 @@ bool ds4_kvstore_read_entry_file(const char *path, const char sha[41],
+@@ -464,16 +1069,51 @@ bool ds4_kvstore_read_entry_file(const char *path, const char sha[41],
      if ((uint64_t)st.st_size < expected) return false;
      memcpy(e.sha, sha, 41);
      e.path = kv_xstrdup(path);
@@ -1616,7 +1626,7 @@ index 27305f2..d037117 100644
      struct dirent *de;
      while ((de = readdir(d)) != NULL) {
          char sha[41];
-@@ -484,9 +1114,21 @@ static void kv_cache_refresh(ds4_kvstore *kc) {
+@@ -484,9 +1124,21 @@ static void kv_cache_refresh(ds4_kvstore *kc) {
          free(path);
      }
      closedir(d);
@@ -1638,7 +1648,7 @@ index 27305f2..d037117 100644
      FILE *fp = fopen(path, "r+b");
      if (!fp) return false;
      ds4_kvstore_entry e = {0};
-@@ -498,6 +1140,13 @@ bool ds4_kvstore_touch_file(const char *path, uint32_t hits) {
+@@ -498,6 +1150,13 @@ bool ds4_kvstore_touch_file(const char *path, uint32_t hits) {
          ds4_kvstore_fill_header(h, e.model_id, e.quant_bits, e.reason, e.ext_flags,
                                  e.tokens, hits, e.ctx_size,
                                  e.created_at, now, e.payload_bytes);
@@ -1652,7 +1662,7 @@ index 27305f2..d037117 100644
          ok = fseek(fp, 0, SEEK_SET) == 0 &&
               fwrite(h, 1, sizeof(h), fp) == sizeof(h);
      }
-@@ -546,6 +1195,7 @@ static double kv_evict_rank(const ds4_kvstore *kc, const ds4_kvstore_entry *e) {
+@@ -546,6 +1205,7 @@ static double kv_evict_rank(const ds4_kvstore *kc, const ds4_kvstore_entry *e) {
      return ds4_kvstore_entry_eviction_score(e, NULL, 0, NULL);
  }
  
@@ -1660,7 +1670,7 @@ index 27305f2..d037117 100644
  void ds4_kvstore_evict(ds4_kvstore *kc, const ds4_tokens *live,
                         uint64_t extra_bytes,
                         const ds4_kvstore_eviction_context *incoming) {
-@@ -554,9 +1204,38 @@ void ds4_kvstore_evict(ds4_kvstore *kc, const ds4_tokens *live,
+@@ -554,9 +1214,38 @@ void ds4_kvstore_evict(ds4_kvstore *kc, const ds4_tokens *live,
      if (!kc->enabled || kc->budget_bytes == 0) return;
      if (extra_bytes > kc->budget_bytes) return;
      kv_cache_refresh(kc);
@@ -1701,19 +1711,14 @@ index 27305f2..d037117 100644
      while (total > target && kc->len > 0) {
          int victim = 0;
          double victim_score = kv_evict_rank(kc, &kc->entry[0]);
-@@ -576,6 +1255,7 @@ void ds4_kvstore_evict(ds4_kvstore *kc, const ds4_tokens *live,
+@@ -576,27 +1265,234 @@ void ds4_kvstore_evict(ds4_kvstore *kc, const ds4_tokens *live,
          }
          ds4_kvstore_entry e = kc->entry[victim];
          if (unlink(e.path) == 0) {
 +            const bool manifest = e.segment_count || e.state_sha[0];
-             kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
-                     "%s: kv cache evicted reason=disk-cache-full tokens=%u hits=%u size=%.2f MiB file=%s",
-                     kv_log_name(kc),
-@@ -583,20 +1263,214 @@ void ds4_kvstore_evict(ds4_kvstore *kc, const ds4_tokens *live,
-                     e.hits,
-                     (double)e.file_size / (1024.0 * 1024.0),
-                     e.path ? e.path : "?");
--            if (total >= e.file_size) total -= e.file_size;
++            /* The manifest's own bytes, from the file the unlink just removed. */
++            const uint64_t manifest_bytes = e.st_size ? e.st_size : e.file_size;
++            uint64_t seg_bytes = 0;
 +            /* Take the victim out of the inventory before releasing what it owned:
 +             * the bytes it held alone move to whoever still names them, and that
 +             * calculation must not see a manifest that is already gone. */
@@ -1721,11 +1726,31 @@ index 27305f2..d037117 100644
 +                    (size_t)(kc->len - victim - 1) * sizeof(kc->entry[0]));
 +            kc->len--;
 +            if (manifest) {
-+                kv_manifest_drop_orphans(kc, &e);
++                seg_bytes = kv_manifest_drop_orphans(kc, &e);
 +                kv_cache_bill(kc);
 +                total = kc->bytes_held;
 +            } else if (total >= e.file_size) total -= e.file_size;
-             else total = 0;
++            else total = 0;
++            /* D-4's other half, and the same lie in the other direction: this line
++             * used to print the manifest's billed total as `size=` before anything it
++             * owned was released, so it reported bytes that stayed on disk (shared
++             * ranges) and said nothing about the gigabytes that actually left. The
++             * number now adds up: what the directory lost is the manifest plus the
++             * segments no other checkpoint named. */
+             kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
+-                    "%s: kv cache evicted reason=disk-cache-full tokens=%u hits=%u size=%.2f MiB file=%s",
++                    "%s: kv cache evicted reason=disk-cache-full tokens=%u hits=%u"
++                    " freed=%.2f MiB (manifest=%.2f MiB, segments=%.2f MiB) file=%s",
+                     kv_log_name(kc),
+                     e.tokens,
+                     e.hits,
+-                    (double)e.file_size / (1024.0 * 1024.0),
++                    (double)(manifest_bytes + seg_bytes) / (1024.0 * 1024.0),
++                    (double)manifest_bytes / (1024.0 * 1024.0),
++                    (double)seg_bytes / (1024.0 * 1024.0),
+                     e.path ? e.path : "?");
+-            if (total >= e.file_size) total -= e.file_size;
+-            else total = 0;
          } else {
 +            /* An eviction that cannot run destroys nothing: the file stays on the
 +             * disk, the loop stops, and the next inventory read picks the file up
@@ -1929,7 +1954,7 @@ index 27305f2..d037117 100644
                        const char *log_name,
                        void (*log)(void *ud, ds4_kvstore_log_type type, const char *msg),
                        void *log_ud) {
-@@ -615,15 +1489,24 @@ bool ds4_kvstore_open(ds4_kvstore *kc, const char *dir, uint64_t budget_mb,
+@@ -615,15 +1511,24 @@ bool ds4_kvstore_open(ds4_kvstore *kc, const char *dir, uint64_t budget_mb,
      kc->dir = kv_xstrdup(dir);
      if (budget_mb == 0) budget_mb = DS4_KVSTORE_DEFAULT_MB;
      kc->budget_bytes = budget_mb * 1024ull * 1024ull;
@@ -1957,7 +1982,7 @@ index 27305f2..d037117 100644
              kc->opt.min_tokens,
              kc->opt.cold_max_tokens,
              kc->opt.continued_interval_tokens,
-@@ -925,12 +1808,14 @@ static bool kv_cache_existing_compatible(ds4_kvstore *kc, const char *path,
+@@ -925,12 +1830,14 @@ static bool kv_cache_existing_compatible(ds4_kvstore *kc, const char *path,
                                           const char sha[41],
                                           const char *text, size_t text_len,
                                           int model_id, int quant_bits, int ctx_size) {
@@ -1974,7 +1999,7 @@ index 27305f2..d037117 100644
                        e.ctx_size <= (uint32_t)ctx_size &&
                        kv_cache_file_text_matches(path, sha, text, text_len);
      ds4_kvstore_entry_free(&e);
-@@ -992,6 +1877,18 @@ static void kv_cache_rewrite_trailer(ds4_kvstore *kc, const char *path,
+@@ -992,6 +1899,18 @@ static void kv_cache_rewrite_trailer(ds4_kvstore *kc, const char *path,
                                                hooks->extra_ext_flags),
                                      hdr.tokens, hdr.hits, hdr.ctx_size,
                                      hdr.created_at, now, hdr.payload_bytes);
@@ -1993,7 +2018,7 @@ index 27305f2..d037117 100644
              ok = fseeko(fp, 0, SEEK_SET) == 0 &&
                   fwrite(h, 1, sizeof(h), fp) == sizeof(h) &&
                   fflush(fp) == 0;
-@@ -1007,12 +1904,23 @@ static void kv_cache_rewrite_trailer(ds4_kvstore *kc, const char *path,
+@@ -1007,26 +1926,95 @@ static void kv_cache_rewrite_trailer(ds4_kvstore *kc, const char *path,
   * 16 GiB per resident session, and at most two per session. Existing atomic
   * publication completes before pruning.
   * A replacement temporarily needs room for both old and new published files. */
@@ -2005,11 +2030,16 @@ index 27305f2..d037117 100644
 + * is a byte the budget cannot see, and the answer is to refuse the write rather
 + * than publish over an inventory that lies. */
  static bool kv_cache_refresh_checked(ds4_kvstore *kc) {
++    kc->inventory_error[0] = '\0';
++    #define KV_INV_FAIL(fmt, ...) do { \
++        snprintf(kc->inventory_error, sizeof(kc->inventory_error), fmt, __VA_ARGS__); \
++    } while (0)
 +    int marked = 0;
 +    char *kept = kv_superseded_take(kc, &marked);
      ds4_kvstore_clear(kc);
      DIR *dir = opendir(kc->dir);
-     if (!dir) return false;
+-    if (!dir) return false;
++    if (!dir) { KV_INV_FAIL("opendir %s: %s", kc->dir, strerror(errno)); return false; }
      bool ok = true;
      struct dirent *de;
 +    char *loose = NULL;        /* hex-named files with no envelope */
@@ -2017,7 +2047,12 @@ index 27305f2..d037117 100644
      for (;;) {
          errno = 0;
          de = readdir(dir);
-@@ -1021,12 +1929,59 @@ static bool kv_cache_refresh_checked(ds4_kvstore *kc) {
+-        if (!de) { if (errno) ok = false; break; }
++        if (!de) {
++            if (errno) { KV_INV_FAIL("readdir %s: %s", kc->dir, strerror(errno)); ok = false; }
++            break;
++        }
+         char sha[41];
          if (!ds4_kvstore_sha_hex_name(de->d_name, sha)) continue;
          char *path = ds4_kvstore_path_join(kc->dir, de->d_name);
          ds4_kvstore_entry entry = {0};
@@ -2027,7 +2062,7 @@ index 27305f2..d037117 100644
 +        } else {
 +            struct stat st;
 +            const bool readable = stat(path, &st) == 0;
-+            if (!readable) ok = false;
++            if (!readable) { KV_INV_FAIL("stat %s: %s", path, strerror(errno)); ok = false; }
 +            else if (loose_n == loose_cap) {
 +                loose_cap = loose_cap ? loose_cap * 2 : 16;
 +                loose = kv_xrealloc(loose, loose_cap * DS4_KVSTORE_SEGMENT_NAME);
@@ -2038,7 +2073,8 @@ index 27305f2..d037117 100644
          if (!ok) break;
 -        kv_cache_push(kc, entry);
      }
-     if (closedir(dir) != 0) ok = false;
+-    if (closedir(dir) != 0) ok = false;
++    if (closedir(dir) != 0) { KV_INV_FAIL("closedir %s: %s", kc->dir, strerror(errno)); ok = false; }
 +    if (ok) kv_superseded_give(kc, kept, marked);
 +    else free(kept);
 +    if (ok && loose_n) {
@@ -2063,6 +2099,9 @@ index 27305f2..d037117 100644
 +                                     DS4_KVSTORE_SEGMENT_NAME, kv_sweep_name_cmp))
 +                continue;
 +            ok = false;
++            if (!kc->inventory_error[0])
++                KV_INV_FAIL("segment %s.kv is unclaimed: no manifest that reads names it",
++                            loose + i * DS4_KVSTORE_SEGMENT_NAME);
 +            kv_logf(kc, DS4_KVSTORE_LOG_WARNING,
 +                    "%s: kv cache segment unclaimed file=%s.kv", kv_log_name(kc),
 +                    loose + i * DS4_KVSTORE_SEGMENT_NAME);
@@ -2070,6 +2109,7 @@ index 27305f2..d037117 100644
 +        free(claimed);
 +    }
 +    free(loose);
++    #undef KV_INV_FAIL
 +    /* The inventory was rebuilt from scratch, so the held total has to be rebuilt
 +     * with it: the room check that follows reads bytes_held. */
 +    if (ok) {
@@ -2079,7 +2119,7 @@ index 27305f2..d037117 100644
      return ok;
  }
  
-@@ -1050,6 +2005,598 @@ static bool kv_cache_tail_promote(const char *path, uint8_t reason) {
+@@ -1050,6 +2038,599 @@ static bool kv_cache_tail_promote(const char *path, uint8_t reason) {
      return ok;
  }
  
@@ -2516,7 +2556,8 @@ index 27305f2..d037117 100644
 +        kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
 +                "%s: kv cache skipped tokens=%u reason=%s because the store inventory"
 +                " could not be read (%s)",
-+                kv_log_name(kc), rows, reason, strerror(errno));
++                kv_log_name(kc), rows, reason,
++                kc->inventory_error[0] ? kc->inventory_error : "reason not recorded");
 +        free(plan.rows);
 +        free(text); free(path); ds4_tokens_free(&store_tokens);
 +        return false;
@@ -2678,7 +2719,7 @@ index 27305f2..d037117 100644
  bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
                                          ds4_engine *engine,
                                          ds4_session *session,
-@@ -1132,7 +2679,6 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
+@@ -1132,7 +2713,6 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
              ds4_kvstore_entry entry = {0};
              bool compatible = ds4_kvstore_read_entry_file(path, sha, &entry) &&
                  entry.model_id == (uint8_t)model_id &&
@@ -2686,7 +2727,7 @@ index 27305f2..d037117 100644
                  entry.ctx_size <= (uint32_t)ds4_session_ctx(session) &&
                  kv_cache_file_text_matches(path, sha, text, text_len);
              ds4_kvstore_entry_free(&entry);
-@@ -1225,7 +2771,6 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
+@@ -1225,7 +2805,6 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
          .model_id = (uint8_t)model_id,
          .quant_bits = (uint8_t)quant_bits,
          .ctx_size = (uint32_t)ds4_session_ctx(session),
@@ -2694,7 +2735,17 @@ index 27305f2..d037117 100644
      };
      /* One admission rule for every checkpoint, the frontier included: the store
       * fills to --kv-disk-space-mb and the exit order then frees room. There is
-@@ -1295,6 +2840,7 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
+@@ -1241,7 +2820,8 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
+         kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
+                 "%s: kv cache skipped tokens=%d reason=%s because the store inventory"
+                 " could not be read (%s)",
+-                kv_log_name(kc), store_tokens.len, reason, strerror(errno));
++                kv_log_name(kc), store_tokens.len, reason,
++                kc->inventory_error[0] ? kc->inventory_error : "reason not recorded");
+         ds4_session_payload_file_free(&staged);
+         free(text);
+         free(path);
+@@ -1295,6 +2875,7 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
                              (uint32_t)store_tokens.len, 0,
                              (uint32_t)ds4_session_ctx(session),
                              now, now, payload_bytes);
@@ -2702,7 +2753,7 @@ index 27305f2..d037117 100644
      uint8_t tb[4];
      ds4_kvstore_le_put32(tb, (uint32_t)text_len);
      uint64_t trailer_bytes = 0;
-@@ -1444,6 +2990,7 @@ static bool kv_text_path_excluded(const ds4_kvstore_lookup_bound *bound,
+@@ -1444,6 +3025,7 @@ static bool kv_text_path_excluded(const ds4_kvstore_lookup_bound *bound,
  int ds4_kvstore_find_text_prefix_bound(ds4_kvstore *kc, const char *prompt_text,
                                         int model_id, int quant_bits, int ctx_size,
                                         const ds4_kvstore_lookup_bound *bound) {
@@ -2710,7 +2761,7 @@ index 27305f2..d037117 100644
      if (!prompt_text) return -1;
      const size_t prompt_bytes = strlen(prompt_text);
      kv_cache_refresh(kc);
-@@ -1458,7 +3005,6 @@ int ds4_kvstore_find_text_prefix_bound(ds4_kvstore *kc, const char *prompt_text,
+@@ -1458,7 +3040,6 @@ int ds4_kvstore_find_text_prefix_bound(ds4_kvstore *kc, const char *prompt_text,
          if ((int)e->tokens < kc->opt.min_tokens) continue;
          if (e->model_id != (uint8_t)model_id) continue;
          if ((uint32_t)ctx_size < e->ctx_size) continue;
@@ -2718,7 +2769,7 @@ index 27305f2..d037117 100644
          cand[n++] = (kv_text_candidate){ e->text_bytes, i };
      }
      qsort(cand, (size_t)n, sizeof(cand[0]), kv_text_candidate_cmp);
-@@ -1507,6 +3053,72 @@ int ds4_kvstore_try_load_text(ds4_kvstore *kc,
+@@ -1507,6 +3088,72 @@ int ds4_kvstore_try_load_text(ds4_kvstore *kc,
                                             responses_protocol, NULL);
  }
  
@@ -2791,7 +2842,7 @@ index 27305f2..d037117 100644
  int ds4_kvstore_try_load_text_bound(ds4_kvstore *kc,
                                      ds4_engine *engine,
                                      ds4_session *session,
-@@ -1539,7 +3151,9 @@ int ds4_kvstore_try_load_text_bound(ds4_kvstore *kc,
+@@ -1539,7 +3186,9 @@ int ds4_kvstore_try_load_text_bound(ds4_kvstore *kc,
      uint32_t text_bytes = 0;
      ds4_kvstore_entry hdr = {0};
      const char *fail_reason = "invalid header";
@@ -2802,7 +2853,7 @@ index 27305f2..d037117 100644
      char *cached_text = NULL;
      if (header_ok) {
          if (hdr.model_id != (uint8_t)model_id) {
-@@ -1550,7 +3164,10 @@ int ds4_kvstore_try_load_text_bound(ds4_kvstore *kc,
+@@ -1550,7 +3199,10 @@ int ds4_kvstore_try_load_text_bound(ds4_kvstore *kc,
              fail_reason = "cached text is longer than prompt";
          } else {
              cached_text = kv_xmalloc((size_t)text_bytes + 1);
@@ -2814,7 +2865,7 @@ index 27305f2..d037117 100644
                  header_ok = false;
                  fail_reason = "truncated cached text";
              } else {
-@@ -1573,28 +3190,51 @@ int ds4_kvstore_try_load_text_bound(ds4_kvstore *kc,
+@@ -1573,28 +3225,51 @@ int ds4_kvstore_try_load_text_bound(ds4_kvstore *kc,
      bool tail_rebuild_failed = false;
      /* The trailer authenticates a payload *before* any of it becomes live
       * state.  A checkpoint this request cannot match is a miss and is never
@@ -2885,7 +2936,7 @@ index 27305f2..d037117 100644
      {
          const ds4_tokens *loaded_tokens = ds4_session_tokens(session);
          if (loaded_tokens && loaded_tokens->len == (int)hdr.tokens) {
-@@ -1647,6 +3287,14 @@ int ds4_kvstore_try_load_text_bound(ds4_kvstore *kc,
+@@ -1647,6 +3322,14 @@ int ds4_kvstore_try_load_text_bound(ds4_kvstore *kc,
          } else {
              ds4_session_invalidate(session);
              unlink(path);
@@ -2900,7 +2951,7 @@ index 27305f2..d037117 100644
              kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
                      "%s: kv cache discarded corrupt text-prefix payload%s%s %s",
                      kv_log_name(kc),
-@@ -1689,6 +3337,7 @@ int ds4_kvstore_try_load_text_bound(ds4_kvstore *kc,
+@@ -1689,6 +3372,7 @@ int ds4_kvstore_try_load_text_bound(ds4_kvstore *kc,
      }
      free(cached_text);
      free(path);
@@ -2909,7 +2960,7 @@ index 27305f2..d037117 100644
  }
  
 diff --git a/ds4_kvstore.h b/ds4_kvstore.h
-index 89052ca..8c037be 100644
+index 89052ca..7570d48 100644
 --- a/ds4_kvstore.h
 +++ b/ds4_kvstore.h
 @@ -9,6 +9,19 @@
@@ -3030,7 +3081,7 @@ index 89052ca..8c037be 100644
      /* Exit order when the store is full. 0 (default) = the checkpoint read
       * longest ago leaves first, with never-read files sorted by creation and
       * the biggest file winning a tie. 1 = the checkpoint written longest ago
-@@ -81,17 +152,35 @@ typedef struct {
+@@ -81,17 +152,42 @@ typedef struct {
      bool enabled;
      char *dir;
      uint64_t budget_bytes;
@@ -3053,6 +3104,13 @@ index 89052ca..8c037be 100644
 +     * before it retires anything.  Set by ds4_kvstore_open, cleared on the
 +     * first derivation. */
 +    bool superseded_cold;
++    /* Why the last inventory rebuild failed, in the operator's words: the room check
++     * refuses a write on that failure, and until now it printed a stale errno from an
++     * unrelated call ("Inappropriate ioctl for device") while the real reason sat on
++     * the line above it. Set by kv_cache_refresh_checked at the point of failure,
++     * cleared at the start of every attempt, printed by the two refusal sites.
++     * docs/KV_CHECKPOINT_FORMAT.md §19 D-19.2. */
++    char inventory_error[160];
      ds4_kvstore_options opt;
      int continued_last_store_tokens;
      ds4_kvstore_entry *entry;
@@ -3067,7 +3125,7 @@ index 89052ca..8c037be 100644
      const char *log_name;
      void *log_ud;
      void (*log)(void *ud, ds4_kvstore_log_type type, const char *msg);
-@@ -103,7 +192,6 @@ typedef struct {
+@@ -103,7 +199,6 @@ typedef struct {
      uint8_t model_id;
      uint8_t quant_bits;
      uint32_t ctx_size;
@@ -3075,7 +3133,7 @@ index 89052ca..8c037be 100644
  } ds4_kvstore_eviction_context;
  
  /* One request's own limits on the checkpoint search, passed to the *_bound
-@@ -162,9 +250,19 @@ typedef struct {
+@@ -162,9 +257,19 @@ typedef struct {
       * payload is read into the session, so a payload this request cannot trust
       * becomes a miss instead of restored state.  Returning false never unlinks:
       * the file stays valid for the request it does describe.  text_bytes locates
@@ -3097,7 +3155,7 @@ index 89052ca..8c037be 100644
      const void *verify_wanted;
      /* Header bits this call's trailer additionally establishes, ORed in beside
       * ext_flag.  A section the host locates by its own framing does not need
-@@ -184,6 +282,10 @@ typedef struct {
+@@ -184,6 +289,10 @@ typedef struct {
      uint8_t ext_flags;
      double load_ms;
      char *path;
@@ -3108,7 +3166,7 @@ index 89052ca..8c037be 100644
  } ds4_kvstore_load_result;
  
  ds4_kvstore_options ds4_kvstore_default_options(void);
-@@ -191,7 +293,7 @@ uint8_t ds4_kvstore_reason_code(const char *reason);
+@@ -191,7 +300,7 @@ uint8_t ds4_kvstore_reason_code(const char *reason);
  const char *ds4_kvstore_key_kind(uint8_t ext_flags);
  
  bool ds4_kvstore_open(ds4_kvstore *kc, const char *dir, uint64_t budget_mb,
@@ -3117,7 +3175,7 @@ index 89052ca..8c037be 100644
                        const char *log_name,
                        void (*log)(void *ud, ds4_kvstore_log_type type, const char *msg),
                        void *log_ud);
-@@ -261,6 +363,27 @@ int ds4_kvstore_find_text_prefix_bound(ds4_kvstore *kc, const char *prompt_text,
+@@ -261,6 +370,27 @@ int ds4_kvstore_find_text_prefix_bound(ds4_kvstore *kc, const char *prompt_text,
                                         int model_id, int quant_bits, int ctx_size,
                                         const ds4_kvstore_lookup_bound *bound);
  
@@ -3145,7 +3203,7 @@ index 89052ca..8c037be 100644
  bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
                                          ds4_engine *engine,
                                          ds4_session *session,
-@@ -322,6 +445,22 @@ void ds4_kvstore_fill_header(uint8_t h[DS4_KVSTORE_FIXED_HEADER],
+@@ -322,6 +452,22 @@ void ds4_kvstore_fill_header(uint8_t h[DS4_KVSTORE_FIXED_HEADER],
  bool ds4_kvstore_touch_file(const char *path, uint32_t hits);
  bool ds4_kvstore_sha_hex_name(const char *name, char sha[41]);
  void ds4_kvstore_sha1_bytes_hex(const void *ptr, size_t len, char out[41]);
@@ -5129,7 +5187,7 @@ index baeda11..da132d6 100644
      test_deepseek41_server_tools();
      test_deepseek41_anthropic_results();
 diff --git a/tests/test_kvstore_near_tail.c b/tests/test_kvstore_near_tail.c
-index b6ccb6f..117dac1 100644
+index b6ccb6f..83f0c1e 100644
 --- a/tests/test_kvstore_near_tail.c
 +++ b/tests/test_kvstore_near_tail.c
 @@ -19,6 +19,11 @@ struct ds4_session {
@@ -5144,7 +5202,7 @@ index b6ccb6f..117dac1 100644
  static int fail_stage, fail_write, fail_rename, stage_calls;
  static int fail_dir,fail_read_dir;
  static const char *fail_unlink_path;
-@@ -81,6 +86,42 @@ void ds4_tokens_free(ds4_tokens *t){
+@@ -81,6 +86,58 @@ void ds4_tokens_free(ds4_tokens *t){
      free(t->v);
      memset(t,0,sizeof(*t));
  }
@@ -5169,6 +5227,22 @@ index b6ccb6f..117dac1 100644
 + * lines the operator would read. */
 +static char sweep_log_buf[16384];
 +static size_t sweep_log_len;
++/* Capture for T-18: the store's log is a callback, so a test that wants to read what
++ * the store said installs this one and searches the buffer. */
++static char cap_log[1 << 16];
++static size_t cap_log_n;
++static void cap_log_add(void *ud, ds4_kvstore_log_type type, const char *msg) {
++    (void)ud;
++    (void)type;
++    const size_t n = strlen(msg);
++    if (cap_log_n + n + 2 < sizeof(cap_log)) {
++        memcpy(cap_log + cap_log_n, msg, n);
++        cap_log_n += n;
++        cap_log[cap_log_n++] = '\n';
++        cap_log[cap_log_n] = 0;
++    }
++}
++
 +static void sweep_log(void *ud, ds4_kvstore_log_type type, const char *msg) {
 +    (void)ud;
 +    (void)type;
@@ -5187,7 +5261,7 @@ index b6ccb6f..117dac1 100644
  void ds4_tokens_copy(ds4_tokens *to,const ds4_tokens *from){
      to->len=0;
      for(int i=0;i<from->len;i++)ds4_tokens_push(to,from->v[i]);
-@@ -130,7 +171,13 @@ void ds4_session_invalidate(ds4_session *s){
+@@ -130,7 +187,13 @@ void ds4_session_invalidate(ds4_session *s){
      s->tokens.len=0;
  }
  uint64_t ds4_session_payload_bytes(ds4_session *s) {
@@ -5202,7 +5276,7 @@ index b6ccb6f..117dac1 100644
  }
  int ds4_session_stage_payload(ds4_session *s,ds4_session_payload_file *out,char *err,size_t cap){
      (void)err;
-@@ -314,10 +361,820 @@ static void evict_order_case(int write_oldest,ds4_engine *e){
+@@ -314,10 +377,923 @@ static void evict_order_case(int write_oldest,ds4_engine *e){
  static int entry_index(ds4_kvstore *k,const char *path){
      kv_cache_refresh(k);
      for(int i=0;i<k->len;i++)if(!strcmp(k->entry[i].path,path))return i;
@@ -6020,10 +6094,113 @@ index b6ccb6f..117dac1 100644
 +    ds4_tokens_free(&s.tokens);
 +}
 +
++/* T-18 (docs/KV_CHECKPOINT_FORMAT.md §13 D-4 and §19 D-19.2): the two log lines that
++ * lied. Field receipt 2026-12-01 22:38 onward: the box printed `the store inventory
++ * could not be read (Inappropriate ioctl for device)` 190 times while the real reason
++ * was the `segment unclaimed` line above it, and `evicted … size=` reported the
++ * manifest's billed total -- bytes that stayed on disk because a survivor named them.
++ * The refusal must name the reason; the eviction must add up. */
++static void inventory_reason_case(ds4_engine *e) {
++    mock_row_rate = 8;
++    mock_pred_row = 3;
++    ds4_session s = {0};
++    for (int i = 0; i < 512; i++) ds4_tokens_push(&s.tokens, i % 26);
++    uint32_t state[4] = {1, 2, 3, 4};
++    memcpy(s.state, state, sizeof(state));
++    char dir[256];
++    strcpy(dir, "/tmp/ds4-kvstore-reason-XXXXXX");
++    assert(mkdtemp(dir));
++    cap_log_n = 0;
++    cap_log[0] = '\0';
++    ds4_kvstore k = {0};
++    assert(ds4_kvstore_open(&k, dir, 1024, false, ds4_kvstore_default_options(),
++                            "kvstore-reason", cap_log_add, NULL));
++    for (int round = 1; round <= 5; round++) {
++        char key[64];
++        snprintf(key, sizeof(key), "reason-key-%d", round);
++        while ((int)s.tokens.len < 512 * round)
++            ds4_tokens_push(&s.tokens, (int)s.tokens.len % 26);
++        assert(store_seg(&k, e, &s, key, 128));
++    }
++    /* The eviction line adds up: freed = the manifest it removed + the segments no
++     * other checkpoint named, and the words say so. */
++    kv_cache_refresh(&k);
++    uint64_t held0 = k.bytes_held;
++    k.budget_bytes = held0 / 2;
++    ds4_kvstore_evict(&k, NULL, 0, NULL);
++    assert(strstr(cap_log, "evicted reason=disk-cache-full"));
++    const char *ev = strstr(cap_log, "evicted reason=disk-cache-full");
++    const char *eol = strchr(ev, '\n');
++    assert(eol);
++    {   /* the honest line: freed, and the two numbers that add up to it */
++        char seg[512];
++        size_t n = (size_t)(eol - ev);
++        if (n >= sizeof(seg)) n = sizeof(seg) - 1;
++        memcpy(seg, ev, n);
++        seg[n] = 0;
++        assert(strstr(seg, " freed="));
++        assert(strstr(seg, "(manifest="));
++        assert(strstr(seg, "segments="));
++    }
++    assert(k.bytes_held < held0);
++    /* Now the shape a downgraded manifest leaves: a hex-named file no manifest reads.
++     * The inventory refuses, and the refusal says why. */
++    /* Back to a budget the next write fits: this case is about the inventory, not
++     * about room. */
++    k.budget_bytes = 1024ull * 1024ull * 1024ull;
++    const char *bogus = "0123456789abcdef0123456789abcdef01234567";
++    char bp[400];
++    snprintf(bp, sizeof(bp), "%s/%s.kv", dir, bogus);
++    FILE *bf = fopen(bp, "wb");
++    assert(bf && fwrite("nobody names me", 1, 15, bf) == 15 && fclose(bf) == 0);
++    assert(!kv_cache_refresh_checked(&k));
++    assert(k.inventory_error[0]);
++    assert(strstr(k.inventory_error, "unclaimed"));
++    assert(strstr(k.inventory_error, bogus));
++    errno = 0;
++    cap_log_n = 0;
++    cap_log[0] = '\0';
++    assert(!store_seg(&k, e, &s, "reason-key-refused", 128));
++    const char *r = strstr(cap_log, "could not be read");
++    assert(r);
++    assert(strstr(r, "unclaimed"));
++    assert(!strstr(r, "Inappropriate ioctl"));
++    assert(!strstr(r, "(Success)"));
++    /* The other writer takes the same refusal (ds4_kvstore_store_live_prefix_text),
++     * and it printed the same stale errno on the box. Both sites are gated. */
++    cap_log_n = 0;
++    cap_log[0] = '\0';
++    char err2[160];
++    assert(!ds4_kvstore_store_live_prefix_text(&k, e, &s, &s.tokens, s.tokens.len,
++               "near-tail", "reason-key-text", DS4_KVSTORE_EXT_RESPONSES_VISIBLE,
++               "responses-prompt", NULL, err2, sizeof(err2)));
++    const char *r2 = strstr(cap_log, "could not be read");
++    assert(r2);
++    assert(strstr(r2, "unclaimed"));
++    assert(!strstr(r2, "Inappropriate ioctl"));
++    assert(!strstr(r2, "(Success)"));
++    ds4_kvstore_close(&k);
++    DIR *d = opendir(dir);
++    assert(d);
++    struct dirent *de;
++    while ((de = readdir(d))) {
++        if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
++        char *q = malloc(strlen(dir) + strlen(de->d_name) + 2);
++        sprintf(q, "%s/%s", dir, de->d_name);
++        assert(!unlink(q));
++        free(q);
++    }
++    closedir(d);
++    assert(!rmdir(dir));
++    mock_row_rate = 0;
++    mock_pred_row = 0;
++    ds4_tokens_free(&s.tokens);
++}
++
  /* C11(c) (owner ruling 2026-11-28): a request never destroys a checkpoint, so a
   * candidate it rejects is passed over by the search instead of unlinked. For the
   * server's fork walk the store owes two things: a reject list the request owns,
-@@ -820,6 +1677,152 @@ int main(void){
+@@ -820,6 +1796,152 @@ int main(void){
          assert(!rmdir(vdir));
          assert(!rmdir(fixture_dir));
      }
@@ -6176,7 +6353,7 @@ index b6ccb6f..117dac1 100644
      /* C10: the operator's --kv-disk-space-mb is the only ceiling, and the exit
       * order is the store's own, chosen by --kv-cache-evict-order. Both orders run
       * against real files in their own directory, and the two must disagree. */
-@@ -827,6 +1830,11 @@ int main(void){
+@@ -827,6 +1949,12 @@ int main(void){
      evict_order_case(0,&e);
      evict_order_case(1,&e);
      fork_walk_case(&e);
@@ -6184,6 +6361,7 @@ index b6ccb6f..117dac1 100644
 +    coverage_refusal_case(&e);
 +    conv_id_case(&e);
 +    trailer_rewrite_case(&e);
++    inventory_reason_case(&e);
 +    retire_rule_case(&e);
      assert(!rmdir(fixture_dir));
      puts("KV checkpoint store fixture PASS (mock payload; no model oracle)");

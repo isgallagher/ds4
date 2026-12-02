@@ -901,7 +901,7 @@ index d43717f..0ef1a19 100644
  }
  
 diff --git a/ds4_kvstore.c b/ds4_kvstore.c
-index 27305f2..df4f76a 100644
+index 27305f2..b0ba5ba 100644
 --- a/ds4_kvstore.c
 +++ b/ds4_kvstore.c
 @@ -25,7 +25,7 @@
@@ -1870,15 +1870,26 @@ index 27305f2..df4f76a 100644
                        e.ctx_size <= (uint32_t)ctx_size &&
                        kv_cache_file_text_matches(path, sha, text, text_len);
      ds4_kvstore_entry_free(&e);
-@@ -992,6 +1773,7 @@ static void kv_cache_rewrite_trailer(ds4_kvstore *kc, const char *path,
+@@ -992,6 +1773,18 @@ static void kv_cache_rewrite_trailer(ds4_kvstore *kc, const char *path,
                                                hooks->extra_ext_flags),
                                      hdr.tokens, hdr.hits, hdr.ctx_size,
                                      hdr.created_at, now, hdr.payload_bytes);
 +            kv_header_set_frame(h, hdr.frame_id); /* re-stamp: fill_header memsets */
++            /* fill_header stamps the version-2 whole-payload envelope.  A manifest
++             * has to keep version 3 here for the same reason ds4_kvstore_touch_file
++             * restates it: the reader parses the segment index only when the version
++             * byte says manifest, so a downgrade leaves the file's size proof true
++             * and stops it naming anything -- every segment it points at reads as
++             * unclaimed, and the store then refuses every write.  Field receipt:
++             * file 87e57d6970d3, ver=2 on disk, re-stamped 2026-12-01 22:32, and
++             * from 22:38:12 every frontier write printed
++             * `kv cache segment unclaimed` + `the store inventory could not be
++             * read` and the disk cache wrote nothing. */
++            h[3] = (uint8_t)hdr.version;
              ok = fseeko(fp, 0, SEEK_SET) == 0 &&
                   fwrite(h, 1, sizeof(h), fp) == sizeof(h) &&
                   fflush(fp) == 0;
-@@ -1007,12 +1789,23 @@ static void kv_cache_rewrite_trailer(ds4_kvstore *kc, const char *path,
+@@ -1007,12 +1800,23 @@ static void kv_cache_rewrite_trailer(ds4_kvstore *kc, const char *path,
   * 16 GiB per resident session, and at most two per session. Existing atomic
   * publication completes before pruning.
   * A replacement temporarily needs room for both old and new published files. */
@@ -1902,7 +1913,7 @@ index 27305f2..df4f76a 100644
      for (;;) {
          errno = 0;
          de = readdir(dir);
-@@ -1021,12 +1814,59 @@ static bool kv_cache_refresh_checked(ds4_kvstore *kc) {
+@@ -1021,12 +1825,59 @@ static bool kv_cache_refresh_checked(ds4_kvstore *kc) {
          if (!ds4_kvstore_sha_hex_name(de->d_name, sha)) continue;
          char *path = ds4_kvstore_path_join(kc->dir, de->d_name);
          ds4_kvstore_entry entry = {0};
@@ -1964,7 +1975,7 @@ index 27305f2..df4f76a 100644
      return ok;
  }
  
-@@ -1050,6 +1890,598 @@ static bool kv_cache_tail_promote(const char *path, uint8_t reason) {
+@@ -1050,6 +1901,598 @@ static bool kv_cache_tail_promote(const char *path, uint8_t reason) {
      return ok;
  }
  
@@ -2563,7 +2574,7 @@ index 27305f2..df4f76a 100644
  bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
                                          ds4_engine *engine,
                                          ds4_session *session,
-@@ -1132,7 +2564,6 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
+@@ -1132,7 +2575,6 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
              ds4_kvstore_entry entry = {0};
              bool compatible = ds4_kvstore_read_entry_file(path, sha, &entry) &&
                  entry.model_id == (uint8_t)model_id &&
@@ -2571,7 +2582,7 @@ index 27305f2..df4f76a 100644
                  entry.ctx_size <= (uint32_t)ds4_session_ctx(session) &&
                  kv_cache_file_text_matches(path, sha, text, text_len);
              ds4_kvstore_entry_free(&entry);
-@@ -1225,7 +2656,6 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
+@@ -1225,7 +2667,6 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
          .model_id = (uint8_t)model_id,
          .quant_bits = (uint8_t)quant_bits,
          .ctx_size = (uint32_t)ds4_session_ctx(session),
@@ -2579,7 +2590,7 @@ index 27305f2..df4f76a 100644
      };
      /* One admission rule for every checkpoint, the frontier included: the store
       * fills to --kv-disk-space-mb and the exit order then frees room. There is
-@@ -1295,6 +2725,7 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
+@@ -1295,6 +2736,7 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
                              (uint32_t)store_tokens.len, 0,
                              (uint32_t)ds4_session_ctx(session),
                              now, now, payload_bytes);
@@ -2587,7 +2598,7 @@ index 27305f2..df4f76a 100644
      uint8_t tb[4];
      ds4_kvstore_le_put32(tb, (uint32_t)text_len);
      uint64_t trailer_bytes = 0;
-@@ -1444,6 +2875,7 @@ static bool kv_text_path_excluded(const ds4_kvstore_lookup_bound *bound,
+@@ -1444,6 +2886,7 @@ static bool kv_text_path_excluded(const ds4_kvstore_lookup_bound *bound,
  int ds4_kvstore_find_text_prefix_bound(ds4_kvstore *kc, const char *prompt_text,
                                         int model_id, int quant_bits, int ctx_size,
                                         const ds4_kvstore_lookup_bound *bound) {
@@ -2595,7 +2606,7 @@ index 27305f2..df4f76a 100644
      if (!prompt_text) return -1;
      const size_t prompt_bytes = strlen(prompt_text);
      kv_cache_refresh(kc);
-@@ -1458,7 +2890,6 @@ int ds4_kvstore_find_text_prefix_bound(ds4_kvstore *kc, const char *prompt_text,
+@@ -1458,7 +2901,6 @@ int ds4_kvstore_find_text_prefix_bound(ds4_kvstore *kc, const char *prompt_text,
          if ((int)e->tokens < kc->opt.min_tokens) continue;
          if (e->model_id != (uint8_t)model_id) continue;
          if ((uint32_t)ctx_size < e->ctx_size) continue;
@@ -2603,7 +2614,7 @@ index 27305f2..df4f76a 100644
          cand[n++] = (kv_text_candidate){ e->text_bytes, i };
      }
      qsort(cand, (size_t)n, sizeof(cand[0]), kv_text_candidate_cmp);
-@@ -1507,6 +2938,72 @@ int ds4_kvstore_try_load_text(ds4_kvstore *kc,
+@@ -1507,6 +2949,72 @@ int ds4_kvstore_try_load_text(ds4_kvstore *kc,
                                             responses_protocol, NULL);
  }
  
@@ -2676,7 +2687,7 @@ index 27305f2..df4f76a 100644
  int ds4_kvstore_try_load_text_bound(ds4_kvstore *kc,
                                      ds4_engine *engine,
                                      ds4_session *session,
-@@ -1539,7 +3036,9 @@ int ds4_kvstore_try_load_text_bound(ds4_kvstore *kc,
+@@ -1539,7 +3047,9 @@ int ds4_kvstore_try_load_text_bound(ds4_kvstore *kc,
      uint32_t text_bytes = 0;
      ds4_kvstore_entry hdr = {0};
      const char *fail_reason = "invalid header";
@@ -2687,7 +2698,7 @@ index 27305f2..df4f76a 100644
      char *cached_text = NULL;
      if (header_ok) {
          if (hdr.model_id != (uint8_t)model_id) {
-@@ -1550,7 +3049,10 @@ int ds4_kvstore_try_load_text_bound(ds4_kvstore *kc,
+@@ -1550,7 +3060,10 @@ int ds4_kvstore_try_load_text_bound(ds4_kvstore *kc,
              fail_reason = "cached text is longer than prompt";
          } else {
              cached_text = kv_xmalloc((size_t)text_bytes + 1);
@@ -2699,7 +2710,7 @@ index 27305f2..df4f76a 100644
                  header_ok = false;
                  fail_reason = "truncated cached text";
              } else {
-@@ -1573,28 +3075,51 @@ int ds4_kvstore_try_load_text_bound(ds4_kvstore *kc,
+@@ -1573,28 +3086,51 @@ int ds4_kvstore_try_load_text_bound(ds4_kvstore *kc,
      bool tail_rebuild_failed = false;
      /* The trailer authenticates a payload *before* any of it becomes live
       * state.  A checkpoint this request cannot match is a miss and is never
@@ -2770,7 +2781,7 @@ index 27305f2..df4f76a 100644
      {
          const ds4_tokens *loaded_tokens = ds4_session_tokens(session);
          if (loaded_tokens && loaded_tokens->len == (int)hdr.tokens) {
-@@ -1647,6 +3172,14 @@ int ds4_kvstore_try_load_text_bound(ds4_kvstore *kc,
+@@ -1647,6 +3183,14 @@ int ds4_kvstore_try_load_text_bound(ds4_kvstore *kc,
          } else {
              ds4_session_invalidate(session);
              unlink(path);
@@ -2785,7 +2796,7 @@ index 27305f2..df4f76a 100644
              kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
                      "%s: kv cache discarded corrupt text-prefix payload%s%s %s",
                      kv_log_name(kc),
-@@ -1689,6 +3222,7 @@ int ds4_kvstore_try_load_text_bound(ds4_kvstore *kc,
+@@ -1689,6 +3233,7 @@ int ds4_kvstore_try_load_text_bound(ds4_kvstore *kc,
      }
      free(cached_text);
      free(path);
@@ -3127,7 +3138,7 @@ index e970477..6846565 100644
          id<MTLLibrary> library = [g_device newLibraryWithSource:source options:options error:&error];
          if (!library) {
 diff --git a/ds4_server.c b/ds4_server.c
-index baeda11..7d53c53 100644
+index baeda11..da132d6 100644
 --- a/ds4_server.c
 +++ b/ds4_server.c
 @@ -4944,7 +4944,8 @@ static bool parse_responses_content_array_multimodal(
@@ -3389,7 +3400,28 @@ index baeda11..7d53c53 100644
          fread(f, 1, sizeof(f), fp) != sizeof(f)) return false;
      const bool framed = f[0] == KV_VISION_FOOTER_MAGIC0 &&
                          f[1] == KV_VISION_FOOTER_MAGIC1 &&
-@@ -11826,7 +11934,7 @@ static bool kv_vision_section_verify(FILE *fp, uint64_t trailer_start,
+@@ -11811,9 +11919,18 @@ static bool kv_vision_section_verify(FILE *fp, uint64_t trailer_start,
+                         f[15] == KV_VISION_SECTION_MAGIC3;
+     if (!framed) return false;
+     const uint32_t total = le_get32(f + 8);
++    /* The conversation-id section is written last, so when it is present the vision
++     * section ends KV_CONV_ID_TOTAL bytes in front of the end of the file.  The
++     * footer above already accounts for it; the section start must move with it.
++     * Field receipt 2026-12-01 22:29:19, file 5c099843c400 (388,054 tokens, ten
++     * images, id bit set): the footer read total=432 correctly, `file_size - total`
++     * landed 52 bytes inside the record area, the KVIS magic check failed, the
++     * verdict was depth 0, the candidate walk stopped, and a 390,956-token picture
++     * prompt rebuilt from token 0 in 532.9 s. */
++    const uint64_t vision_end = file_size - (has_conv_id ? KV_CONV_ID_TOTAL : 0);
+     if (total < KV_VISION_SECTION_HEADER + KV_VISION_FOOTER ||
+-        total > (uint32_t)(file_size - trailer_start)) return false;
+-    const uint64_t section_start = file_size - total;
++        total > (uint64_t)(vision_end - trailer_start)) return false;
++    const uint64_t section_start = vision_end - total;
+     uint8_t h[KV_VISION_SECTION_HEADER];
+     if (fseeko(fp, (off_t)section_start, SEEK_SET) != 0 ||
+         fread(h, 1, sizeof(h), fp) != sizeof(h)) return false;
+@@ -11826,7 +11943,7 @@ static bool kv_vision_section_verify(FILE *fp, uint64_t trailer_start,
          (uint64_t)KV_VISION_SECTION_HEADER + (uint64_t)count * KV_VISION_RECORD +
              KV_VISION_FOOTER != (uint64_t)total)
          return false;
@@ -3398,7 +3430,7 @@ index baeda11..7d53c53 100644
      /* The checkpoint must cover every image it names.  It used to also have to
       * cover every image the *request* names, because the disk tier rebuilt the
       * tail by tokenizing the text after the cached prefix and image markers in
-@@ -11840,26 +11948,53 @@ static bool kv_vision_section_verify(FILE *fp, uint64_t trailer_start,
+@@ -11840,26 +11957,53 @@ static bool kv_vision_section_verify(FILE *fp, uint64_t trailer_start,
       * frontier the loader is about to continue from. */
      for (uint32_t i = 0; i < count; i++) {
          uint8_t rec[KV_VISION_RECORD];
@@ -3459,7 +3491,7 @@ index baeda11..7d53c53 100644
      if (!ctx || !ctx->s) return true;
      uint64_t extra = 0;
      if (!kv_tool_map_serialized_size(ctx->s, text, &extra)) return false;
-@@ -11876,7 +12011,13 @@ static bool kv_cache_tool_map_write_cb(void *ud, FILE *fp, const char *text,
+@@ -11876,7 +12020,13 @@ static bool kv_cache_tool_map_write_cb(void *ud, FILE *fp, const char *text,
      if (!kv_tool_map_write(ctx->s, fp, text, &map_bytes)) return false;
      uint64_t vis_bytes = 0;
      if (!kv_vision_section_write(ctx, fp, &vis_bytes)) return false;
@@ -3474,7 +3506,7 @@ index baeda11..7d53c53 100644
      return true;
  }
  
-@@ -11903,10 +12044,12 @@ static ds4_kvstore_trailer_hooks kv_cache_tool_map_hooks(const kv_store_ctx *ctx
+@@ -11903,10 +12053,12 @@ static ds4_kvstore_trailer_hooks kv_cache_tool_map_hooks(const kv_store_ctx *ctx
   * for the request that wrote it. */
  static bool kv_cache_vision_verify_cb(void *ud, FILE *fp,
                                        const ds4_kvstore_entry *hdr,
@@ -3488,7 +3520,7 @@ index baeda11..7d53c53 100644
      const long now = ftell(fp);
      if (fseeko(fp, 0, SEEK_END) != 0) return false;
      const long size = ftell(fp);
-@@ -11919,9 +12062,21 @@ static bool kv_cache_vision_verify_cb(void *ud, FILE *fp,
+@@ -11919,9 +12071,21 @@ static bool kv_cache_vision_verify_cb(void *ud, FILE *fp,
          /* Fail closed: the bit promises an identity, so an unreadable one is a
           * reject even for a request with no images. */
          ok = kv_vision_section_verify(fp, trailer_start, file_size,
@@ -3512,7 +3544,7 @@ index baeda11..7d53c53 100644
      }
      if (fseeko(fp, now < 0 ? 0 : (off_t)now, SEEK_SET) != 0) return false;
      return ok;
-@@ -11939,6 +12094,8 @@ static ds4_kvstore_trailer_hooks kv_cache_store_hooks(const kv_store_ctx *ctx,
+@@ -11939,6 +12103,8 @@ static ds4_kvstore_trailer_hooks kv_cache_store_hooks(const kv_store_ctx *ctx,
      }
      if (ctx->vision && ctx->image_count > 0)
          hooks.extra_ext_flags = DS4_KVSTORE_EXT_VISION_IDENTITY;
@@ -3521,7 +3553,7 @@ index baeda11..7d53c53 100644
      return hooks;
  }
  
-@@ -11968,15 +12125,36 @@ static bool kv_cache_store_live_prefix_text(server *s, server_slot *slot,
+@@ -11968,15 +12134,36 @@ static bool kv_cache_store_live_prefix_text(server *s, server_slot *slot,
          }
          ctx.vision = ctx.image_count != 0;
      }
@@ -3560,7 +3592,7 @@ index baeda11..7d53c53 100644
      pthread_mutex_unlock(&s->kv_mu);
      pthread_mutex_unlock(&s->inference_mu);
      return ok;
-@@ -12044,14 +12222,21 @@ static void kv_cache_maybe_store_prompt_tail(server *s, server_slot *slot,
+@@ -12044,14 +12231,21 @@ static void kv_cache_maybe_store_prompt_tail(server *s, server_slot *slot,
                                                       cold_saved_tokens,
                                                       &coverage_cleared);
      if (coverage_cleared) {
@@ -3585,7 +3617,7 @@ index baeda11..7d53c53 100644
      /* A multimodal prompt is keyed by its text with every image marker masked
       * to \036 -- the normalization the live tiers already use and the load side
       * reproduces.  The raw text cannot serve as a key: the marker carries a
-@@ -12079,7 +12264,7 @@ static void kv_cache_maybe_store_prompt_tail(server *s, server_slot *slot,
+@@ -12079,7 +12273,7 @@ static void kv_cache_maybe_store_prompt_tail(server *s, server_slot *slot,
          /* REQ-9: a conversation left behind its last checkpoint is a failure
           * the operator has to see.  The store prints its own refusal; this
           * names the request that lost the checkpoint. */
@@ -3594,7 +3626,7 @@ index baeda11..7d53c53 100644
                     "ds4-server: prompt checkpoint not written reason=store-refused "
                     "prompt=%d covered=%d chunk=%u",
                     prompt->len, covered, chunk);
-@@ -12244,7 +12429,7 @@ static void kv_cache_keep_disk_entry(server *s, server_slot *slot,
+@@ -12244,7 +12438,7 @@ static void kv_cache_keep_disk_entry(server *s, server_slot *slot,
                                       const char *path, const char *reason) {
      if (!s || !slot) return;
      if (path)
@@ -3603,7 +3635,7 @@ index baeda11..7d53c53 100644
                     "ds4-server: kv cache entry kept reason=%s file=%s",
                     reason, path);
      slot->continued_last_store_tokens = 0;
-@@ -12285,10 +12470,12 @@ static int kv_cache_try_load_text(server *s, server_slot *slot,
+@@ -12285,10 +12479,12 @@ static int kv_cache_try_load_text(server *s, server_slot *slot,
                                    char **loaded_path_out,
                                    uint8_t *loaded_ext_flags_out,
                                    bool responses_protocol,
@@ -3617,7 +3649,7 @@ index baeda11..7d53c53 100644
      ds4_kvstore_load_result lr = {0};
      kv_store_ctx ctx = { .s = s, .session = slot->session };
      size_t covered = 0;
-@@ -12321,6 +12508,12 @@ static int kv_cache_try_load_text(server *s, server_slot *slot,
+@@ -12321,6 +12517,12 @@ static int kv_cache_try_load_text(server *s, server_slot *slot,
      if (loaded > 0) {
          if (loaded_path_out && lr.path) *loaded_path_out = xstrdup(lr.path);
          if (loaded_ext_flags_out) *loaded_ext_flags_out = lr.ext_flags;
@@ -3630,7 +3662,7 @@ index baeda11..7d53c53 100644
      }
      ds4_kvstore_load_result_free(&lr);
      return loaded;
-@@ -12330,7 +12523,8 @@ static int kv_cache_try_load(server *s, server_slot *slot, request *req,
+@@ -12330,7 +12532,8 @@ static int kv_cache_try_load(server *s, server_slot *slot, request *req,
                               ds4_tokens *effective_prompt,
                               char **loaded_path_out,
                               uint8_t *loaded_ext_flags_out,
@@ -3640,7 +3672,7 @@ index baeda11..7d53c53 100644
      if (!req) return 0;
      const char *key_text = req->prompt_text;
      char *normalized = NULL;
-@@ -12364,7 +12558,8 @@ static int kv_cache_try_load(server *s, server_slot *slot, request *req,
+@@ -12364,7 +12567,8 @@ static int kv_cache_try_load(server *s, server_slot *slot, request *req,
                                          req->image_count ? &tail : NULL,
                                          effective_prompt, loaded_path_out,
                                          loaded_ext_flags_out,
@@ -3650,7 +3682,7 @@ index baeda11..7d53c53 100644
      if (loaded > 0 && req->image_count) {
          /* The consequence 0016 never asserted: a spliced prompt carries the
           * placeholder rows, so it cannot be shorter than its frontier plus the
-@@ -12377,7 +12572,7 @@ static int kv_cache_try_load(server *s, server_slot *slot, request *req,
+@@ -12377,7 +12581,7 @@ static int kv_cache_try_load(server *s, server_slot *slot, request *req,
          for (size_t i = 0; i < req->image_count; i++)
              if (tail_imgs[i].in_tail) spliced_rows += tail_imgs[i].block_rows + 2;
          if ((size_t)effective_prompt->len < (size_t)loaded + spliced_rows) {
@@ -3659,7 +3691,7 @@ index baeda11..7d53c53 100644
                         "ds4-server: kv cache vision frontier rejected prompt=%d frontier=%d spliced_rows=%zu",
                         effective_prompt->len, loaded, spliced_rows);
              pthread_mutex_lock(&s->inference_mu);
-@@ -13200,7 +13395,10 @@ static void log_decode_progress(req_kind kind, int prompt_tokens, int completion
+@@ -13200,7 +13404,10 @@ static void log_decode_progress(req_kind kind, int prompt_tokens, int completion
      char flags[80];
      log_flags(flags, sizeof(flags), responses_protocol,
                tools, thinking, dsml_start, dsml_end);
@@ -3671,7 +3703,7 @@ index baeda11..7d53c53 100644
                 "ds4-server: %s ctx=%s gen=%d%s%s decoding chunk=%.2f t/s avg=%.2f t/s %.3fs",
                 kind == REQ_CHAT ? "chat" : "completion",
                 ctx,
-@@ -13737,7 +13935,7 @@ static void log_tool_calls_summary(const char *ctx, const tool_calls *calls,
+@@ -13737,7 +13944,7 @@ static void log_tool_calls_summary(const char *ctx, const tool_calls *calls,
      }
      char flags[32];
      log_flags(flags, sizeof(flags), responses_protocol, false, false, false, false);
@@ -3680,7 +3712,7 @@ index baeda11..7d53c53 100644
                 "ds4-server: tool calls ctx=%s%s%s n=%d raw_tool_text=%d ids=[%s] names=[%s]",
                 ctx,
                 flags[0] ? " " : "",
-@@ -13815,7 +14013,9 @@ static void server_progress_cb(void *ud, const char *event, int current, int tot
+@@ -13815,7 +14022,9 @@ static void server_progress_cb(void *ud, const char *event, int current, int tot
      log_flags(flags, sizeof(flags), p->responses_protocol,
                p->has_tools, false, false, false);
      const char *phase = p->phase ? p->phase : "prefill";
@@ -3691,7 +3723,7 @@ index baeda11..7d53c53 100644
                 "ds4-server: %s ctx=%s%s%s %s chunk %d/%d (%.1f%%) chunk=%.2f t/s avg=%.2f t/s %.3fs",
                 p->kind == REQ_CHAT ? "chat" : "completion",
                 p->ctx,
-@@ -13840,14 +14040,14 @@ static void send_prefill_failure_response(server *s, const job *j,
+@@ -13840,14 +14049,14 @@ static void send_prefill_failure_response(server *s, const job *j,
      const char *kind = j->req.kind == REQ_CHAT ? "chat" : "completion";
      if (j->req.stream && progress && progress->headers_sent) {
          if (progress->stream_failed) {
@@ -3708,7 +3740,7 @@ index baeda11..7d53c53 100644
                         "ds4-server: %s ctx=%s%s%s prefill SSE error failed: %s",
                         kind, ctx, flags && flags[0] ? " " : "",
                         flags && flags[0] ? flags : "", err);
-@@ -14130,7 +14330,7 @@ static void remember_thinking_checkpoint(server *s, server_slot *slot,
+@@ -14130,7 +14339,7 @@ static void remember_thinking_checkpoint(server *s, server_slot *slot,
      slot->thinking_live.token_text_disk_key =
          j->req.prompt_preserves_reasoning && !visible_continuation;
      pthread_mutex_unlock(&s->tool_mu);
@@ -3717,7 +3749,7 @@ index baeda11..7d53c53 100644
                 "ds4-server: thinking live checkpoint remembered ctx=%s live=%d visible=%zu",
                 ctx, ds4_session_pos(slot->session), strlen(visible));
      trace_event(s, trace_id,
-@@ -14181,7 +14381,7 @@ static bool remember_qwen_tool_turn_visible_checkpoint(server *s, server_slot *s
+@@ -14181,7 +14390,7 @@ static bool remember_qwen_tool_turn_visible_checkpoint(server *s, server_slot *s
      slot->thinking_live.token_text_disk_key =
          j->req.qwen_chat_replays_reasoning && !visible_continuation;
      pthread_mutex_unlock(&s->tool_mu);
@@ -3726,7 +3758,7 @@ index baeda11..7d53c53 100644
                 "ds4-server: qwen tool-turn visible checkpoint remembered ctx=%s live=%d visible=%zu",
                 ctx, ds4_session_pos(slot->session),
                 strlen(visible));
-@@ -14231,7 +14431,7 @@ static void canonicalize_tool_checkpoint(server *s, server_slot *slot,
+@@ -14231,7 +14440,7 @@ static void canonicalize_tool_checkpoint(server *s, server_slot *slot,
          /* Rebuilding through the text-only disk cache would either lose the
           * vision embeddings or restore rows for an unverified image. Keep the
           * correctly conditioned sampled frontier instead. */
@@ -3735,7 +3767,7 @@ index baeda11..7d53c53 100644
                     "ds4-server: multimodal tool checkpoint canonicalization skipped ctx=%s common=%d live=%d canonical=%d reason=preserve-image-state",
                     ctx, common, live_len, canonical.len);
          trace_event(s, trace_id,
-@@ -14254,7 +14454,7 @@ static void canonicalize_tool_checkpoint(server *s, server_slot *slot,
+@@ -14254,7 +14463,7 @@ static void canonicalize_tool_checkpoint(server *s, server_slot *slot,
                                          err, sizeof(err));
      pthread_mutex_unlock(&s->inference_mu);
      if (rr == DS4_SESSION_REWRITE_OK) {
@@ -3744,7 +3776,7 @@ index baeda11..7d53c53 100644
                     "ds4-server: tool checkpoint canonicalized ctx=%s common=%d live=%d canonical=%d",
                     ctx, common, live_len, canonical.len);
          trace_event(s, trace_id,
-@@ -14280,7 +14480,7 @@ static void canonicalize_tool_checkpoint(server *s, server_slot *slot,
+@@ -14280,7 +14489,7 @@ static void canonicalize_tool_checkpoint(server *s, server_slot *slot,
                                              &effective, &path, NULL, false,
                                              /* No reject list here: this is the
                                               * request's first lookup. */
@@ -3753,7 +3785,7 @@ index baeda11..7d53c53 100644
          if (loaded == 0) {
              pthread_mutex_lock(&s->inference_mu);
              ds4_session_invalidate(slot->session);
-@@ -14299,7 +14499,7 @@ static void canonicalize_tool_checkpoint(server *s, server_slot *slot,
+@@ -14299,7 +14508,7 @@ static void canonicalize_tool_checkpoint(server *s, server_slot *slot,
          if (discarded_live_tokens < 0) discarded_live_tokens = 0;
          const char *source = loaded > 0 ? "disk" : "full";
          const double rebuild_t0 = now_sec();
@@ -3762,7 +3794,7 @@ index baeda11..7d53c53 100644
                     "ds4-server: tool checkpoint canonicalization needs %d tokens rebuild ctx=%s request_ctx=%s reason=canonical-tail-rewrite tail=%d discard=%d common=%d live=%d target=%d cached=%d source=%s%s%s",
                     replay_tokens,
                     rebuild_ctx,
-@@ -14341,14 +14541,14 @@ static void canonicalize_tool_checkpoint(server *s, server_slot *slot,
+@@ -14341,14 +14550,14 @@ static void canonicalize_tool_checkpoint(server *s, server_slot *slot,
              ds4_session_set_display_progress(slot->session, NULL, NULL);
              const double rebuild_sec = now_sec() - rebuild_t0;
              if (loaded > 0) {
@@ -3779,7 +3811,7 @@ index baeda11..7d53c53 100644
                             "ds4-server: tool checkpoint rebuild done ctx=%s request_ctx=%s source=full cached=0 replay=%d target=%d %.3fs",
                             rebuild_ctx, ctx, replay_tokens, canonical.len, rebuild_sec);
                  trace_event(s, trace_id,
-@@ -14358,7 +14558,7 @@ static void canonicalize_tool_checkpoint(server *s, server_slot *slot,
+@@ -14358,7 +14567,7 @@ static void canonicalize_tool_checkpoint(server *s, server_slot *slot,
          } else {
              ds4_session_set_progress(slot->session, NULL, NULL);
              ds4_session_set_display_progress(slot->session, NULL, NULL);
@@ -3788,7 +3820,7 @@ index baeda11..7d53c53 100644
                         "ds4-server: tool checkpoint rebuild failed ctx=%s request_ctx=%s source=%s cached=%d replay=%d target=%d error=\"%s\"",
                         rebuild_ctx, ctx, source, loaded, replay_tokens,
                         canonical.len, sync_err);
-@@ -14367,7 +14567,7 @@ static void canonicalize_tool_checkpoint(server *s, server_slot *slot,
+@@ -14367,7 +14576,7 @@ static void canonicalize_tool_checkpoint(server *s, server_slot *slot,
          ds4_tokens_free(&effective);
          free(path);
      } else {
@@ -3797,7 +3829,7 @@ index baeda11..7d53c53 100644
                     "ds4-server: tool checkpoint canonicalization failed ctx=%s common=%d live=%d canonical=%d error=\"%s\"",
                     ctx, common, live_len, canonical.len, err);
          trace_event(s, trace_id, "tool checkpoint canonicalization failed: %s", err);
-@@ -14522,7 +14722,9 @@ static void *decode_worker_main(void *arg) {
+@@ -14522,7 +14731,9 @@ static void *decode_worker_main(void *arg) {
      int (*accepted)[2] = xmalloc((size_t)s->slot_count * sizeof(*accepted));
      int *n_accepted = xmalloc((size_t)s->slot_count * sizeof(*n_accepted));
      const long coalesce_us = server_decode_coalesce_us();
@@ -3808,7 +3840,7 @@ index baeda11..7d53c53 100644
  
      pthread_mutex_lock(&s->model_mu);
      for (;;) {
-@@ -14590,7 +14792,7 @@ static void *decode_worker_main(void *arg) {
+@@ -14590,7 +14801,7 @@ static void *decode_worker_main(void *arg) {
              for (int i = 0; i < count; i++) ds4_session_invalidate(items[i].session);
          pthread_mutex_unlock(&s->inference_mu);
          if (log_batches) {
@@ -3817,7 +3849,7 @@ index baeda11..7d53c53 100644
                         "ds4-server: decode batch count=%d elapsed=%.3f ms status=%s",
                         count, (now_sec() - batch_t0) * 1000.0,
                         rc == 0 ? "ok" : "error");
-@@ -14641,6 +14843,26 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
+@@ -14641,6 +14852,26 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
      pthread_mutex_lock(&s->inference_mu);
      const int old_pos = ds4_session_pos(slot->session);
      const int common = ds4_session_common_prefix(slot->session, &j->req.prompt);
@@ -3844,7 +3876,7 @@ index baeda11..7d53c53 100644
      const bool live_vision_match =
          ds4_session_vision_prefix_matches(slot->session,
                                           j->req.images, j->req.image_count);
-@@ -14773,12 +14995,12 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
+@@ -14773,12 +15004,12 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
              live_materialized = true;
              cache_source = "memory-rewind";
              cache_diag.rewind_to = reuse.reuse_tokens;
@@ -3859,7 +3891,7 @@ index baeda11..7d53c53 100644
                         "ds4-server: GLM live prefix rewind from %d to %d requires rebuild",
                         old_pos, reuse.reuse_tokens);
          }
-@@ -14831,12 +15053,33 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
+@@ -14831,12 +15062,33 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
      char *disk_cache_path = NULL;
      uint8_t disk_cache_ext_flags = 0;
      if (cached == 0 && old_pos > 0) {
@@ -3894,7 +3926,7 @@ index baeda11..7d53c53 100644
          /* Diagnostic (env-gated, DS4_CACHE_MISS_DEBUG=1): dump a token window
           * around the first live/prompt divergence as base64 plus raw token ids,
           * so the mismatch can be read without re-deriving it. The live KV is
-@@ -14853,7 +15096,7 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
+@@ -14853,7 +15105,7 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
              if (s0 < 0) s0 = 0;
              int e0 = common + w + 1;
              if (e0 > live_len && e0 > prompt_len) e0 = (live_len > prompt_len ? live_len : prompt_len);
@@ -3903,7 +3935,7 @@ index baeda11..7d53c53 100644
                         "ds4-server: CACHEMISS_DEBUG first_diff=%d window=[%d..%d) live_len=%d prompt_len=%d",
                         common, s0, e0, live_len, prompt_len);
              for (int pos = s0; pos < e0; pos++) {
-@@ -14879,14 +15122,14 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
+@@ -14879,14 +15131,14 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
                          free(pt);
                      }
                  }
@@ -3920,7 +3952,7 @@ index baeda11..7d53c53 100644
                     "ds4-server: multimodal live kv hit images=%zu cached=%d prompt=%d identity=fingerprint-match",
                     j->req.image_count, cached, prompt_for_sync->len);
      }
-@@ -14910,7 +15153,7 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
+@@ -14910,7 +15162,7 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
      const bool heal_persists_live =
          responses_fork_heal && !kv_current_checkpoint_is_visible_keyed(s, slot);
      if (cached == 0 && responses_fork_heal) {
@@ -3929,7 +3961,7 @@ index baeda11..7d53c53 100644
                     "ds4-server: responses live checkpoint forks from client re-render RESPPROTO live=%d prompt=%d common=%d; healing from canonical prompt (%s)",
                     old_pos, j->req.prompt.len, common,
                     heal_persists_live ? "token-text key: persist live prefix, accept byte-verified disk payload"
-@@ -14980,13 +15223,14 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
+@@ -14980,13 +15232,14 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
          char *fork_seen[disk_fork_attempts] = {0};
          int fork_seen_count = 0;
          ds4_kvstore_lookup_bound disk_bound = {0};
@@ -3945,7 +3977,7 @@ index baeda11..7d53c53 100644
              bool retry_shorter = false;
              if (disk_cached > 0) {
                  /* Forked disk-load guard, visible keys only: the payload was
-@@ -15036,7 +15280,7 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
+@@ -15036,7 +15289,7 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
                          const bool can_retry =
                              loaded_common > 0 &&
                              disk_attempt + 1 < disk_fork_attempts;
@@ -3954,7 +3986,7 @@ index baeda11..7d53c53 100644
                                     "ds4-server: responses disk checkpoint forks from client re-render RESPPROTO loaded=%d common=%d prompt=%d; file kept, %s",
                                     disk_cached, loaded_common, j->req.prompt.len,
                                     can_retry ? "searching below the fork"
-@@ -15077,6 +15321,36 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
+@@ -15077,6 +15330,36 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
                      prompt_for_sync = &effective_prompt;
                  }
              }
@@ -3991,7 +4023,7 @@ index baeda11..7d53c53 100644
              if (!retry_shorter) break;
          }
          for (int i = 0; i < fork_seen_count; i++) free(fork_seen[i]);
-@@ -15122,20 +15396,20 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
+@@ -15122,20 +15405,20 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
      log_flags(req_flags, sizeof(req_flags), responses_protocol,
                j->req.has_tools, false, false, false);
      if (responses_live_continuation) {
@@ -4015,7 +4047,7 @@ index baeda11..7d53c53 100644
                     "ds4-server: thinking live continuation match=visible-prefix cached=%d prompt=%d",
                     cached,
                     prompt_tokens);
-@@ -15148,7 +15422,7 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
+@@ -15148,7 +15431,7 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
           * of surfacing a hard error to the user.  This is lower fidelity, but it
           * lets old / restarted agent sessions recover and is exactly what the
           * client asked us to prefill. */
@@ -4024,7 +4056,7 @@ index baeda11..7d53c53 100644
                     "ds4-server: responses replay RESPPROTO missing reasoning state; continuing from visible history source=%s cached=%d prompt=%d",
                     cache_source,
                     cached,
-@@ -15157,7 +15431,7 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
+@@ -15157,7 +15440,7 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
                      "responses replay missing reasoning state; continuing from visible history source=%s cached=%d",
                      cache_source, cached);
      }
@@ -4033,7 +4065,7 @@ index baeda11..7d53c53 100644
                 "ds4-server: %s ctx=%s%s%s prompt start",
                 j->req.kind == REQ_CHAT ? "chat" : "completion",
                 ctx_span,
-@@ -15284,7 +15558,7 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
+@@ -15284,7 +15567,7 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
      ds4_session_set_progress(slot->session, NULL, NULL);
      ds4_session_set_display_progress(slot->session, NULL, NULL);
      if (!multimodal) kv_cache_maybe_store_continued(s, slot);
@@ -4042,7 +4074,7 @@ index baeda11..7d53c53 100644
                 "ds4-server: %s ctx=%s%s%s prompt done %.3fs",
                 j->req.kind == REQ_CHAT ? "chat" : "completion",
                 ctx_span,
-@@ -15316,7 +15590,7 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
+@@ -15316,7 +15599,7 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
      long responses_created_at = (long)time(NULL);
      if (j->req.stream) {
          if (progress.stream_failed) {
@@ -4051,7 +4083,7 @@ index baeda11..7d53c53 100644
                         "ds4-server: %s ctx=%s%s%s stream closed during prefill",
                         j->req.kind == REQ_CHAT ? "chat" : "completion",
                         ctx_span,
-@@ -15331,7 +15605,7 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
+@@ -15331,7 +15614,7 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
           * here when prefill never fired (e.g. fully cached prompt). */
          if (!progress.headers_sent && !sse_headers(j->fd, s->enable_cors)) {
              job_mark_cancelled(j);
@@ -4060,7 +4092,7 @@ index baeda11..7d53c53 100644
                         "ds4-server: %s ctx=%s%s%s sse headers failed",
                         j->req.kind == REQ_CHAT ? "chat" : "completion",
                         ctx_span,
-@@ -15346,7 +15620,7 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
+@@ -15346,7 +15629,7 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
              !anthropic_sse_start_live(j->fd, &j->req, id,
                                        prompt_tokens, &anthropic_live)) {
              job_mark_cancelled(j);
@@ -4069,7 +4101,7 @@ index baeda11..7d53c53 100644
              request_live_state_clear(s, slot);
              ds4_tokens_free(&effective_prompt);
              return;
-@@ -15354,7 +15628,7 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
+@@ -15354,7 +15637,7 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
          if (j->req.api == API_OPENAI && j->req.kind == REQ_CHAT &&
              !sse_chunk(j->fd, &j->req, id, NULL, NULL)) {
              job_mark_cancelled(j);
@@ -4078,7 +4110,7 @@ index baeda11..7d53c53 100644
              request_live_state_clear(s, slot);
              ds4_tokens_free(&effective_prompt);
              return;
-@@ -15365,7 +15639,7 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
+@@ -15365,7 +15648,7 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
              responses_live.active = true;
              if (!responses_sse_created(j->fd, &j->req, &responses_live, responses_created_at)) {
                  job_mark_cancelled(j);
@@ -4087,7 +4119,7 @@ index baeda11..7d53c53 100644
                             "ds4-server: chat ctx=%s%s%s responses created event failed",
                             ctx_span,
                             req_flags[0] ? " " : "",
-@@ -15631,7 +15905,7 @@ decode_again:
+@@ -15631,7 +15914,7 @@ decode_again:
                          saw_tool_end = true;
                          finish = "tool_calls";
                          stop_decode = true;
@@ -4096,7 +4128,7 @@ index baeda11..7d53c53 100644
                                     "ds4-server: chat ctx=%s%s%s recovered a complete tool call from unclosed reasoning after %d generated tokens",
                                     ctx_span,
                                     req_flags[0] ? " " : "",
-@@ -15660,7 +15934,7 @@ decode_again:
+@@ -15660,7 +15943,7 @@ decode_again:
                                           &saw_tool_start, &saw_tool_end, &orphan_end);
                      if (orphan_end && !saw_orphan_tool_end) {
                          saw_orphan_tool_end = true;
@@ -4105,7 +4137,7 @@ index baeda11..7d53c53 100644
                                     "ds4-server: chat ctx=%s%s%s ignored orphan tool-call end marker after %d generated tokens",
                                     ctx_span,
                                     req_flags[0] ? " " : "",
-@@ -15767,7 +16041,7 @@ decode_again:
+@@ -15767,7 +16050,7 @@ decode_again:
      {
          turn_end_committed = server_eval_token(s, slot, turn_end_token, err, sizeof(err)) == 0;
          if (!turn_end_committed)
@@ -4114,7 +4146,7 @@ index baeda11..7d53c53 100644
                         "ds4-server: turn end token not kept in live KV: %s",
                         err[0] ? err : "decode failed");
      }
-@@ -15777,7 +16051,7 @@ decode_again:
+@@ -15777,7 +16060,7 @@ decode_again:
      if (job_cancelled(j)) {
          const bool cancel_visible = responses_cancel_release_live_partial(
              s, slot, j, text.ptr ? text.ptr : "", saw_tool_start);
@@ -4123,7 +4155,7 @@ index baeda11..7d53c53 100644
                     "ds4-server: generation cancelled mid-turn live=%d visible-state=%s",
                     ds4_session_pos(slot->session),
                     cancel_visible ? "remembered-partial" : "cleared");
-@@ -15798,7 +16072,7 @@ decode_again:
+@@ -15798,7 +16081,7 @@ decode_again:
      if (j->req.kind == REQ_CHAT && j->req.has_tools &&
          saw_tool_start && !saw_tool_end && strcmp(finish, "error") != 0)
      {
@@ -4132,7 +4164,7 @@ index baeda11..7d53c53 100644
                     "ds4-server: incomplete %s tool call: stop=%s token=%d generated=%d limit=%d room=%d",
                     j->req.model_syntax == SERVER_MODEL_SYNTAX_GLM ? "GLM" : "DeepSeek",
                     stop_detail, stop_token, completion, max_tokens, room);
-@@ -15831,7 +16105,7 @@ decode_again:
+@@ -15831,7 +16114,7 @@ decode_again:
                  text.len = strlen(text.ptr);
                  saw_tool_end = true;
                  completed_truncation = true;
@@ -4141,7 +4173,7 @@ index baeda11..7d53c53 100644
                             "ds4-server: chat ctx=%s%s%s repaired unterminated tool call (%d calls recovered)",
                             ctx_span,
                             req_flags[0] ? " " : "",
-@@ -15845,7 +16119,7 @@ decode_again:
+@@ -15845,7 +16128,7 @@ decode_again:
              if (!j->req.stream && !dsml_recovery_attempted && completion < max_tokens) {
                  int recovery_tokens = 0;
                  char recovery_err[160] = {0};
@@ -4150,7 +4182,7 @@ index baeda11..7d53c53 100644
                             "ds4-server: chat ctx=%s%s%s unterminated tool call; continuing with model-visible tool error",
                             ctx_span,
                             req_flags[0] ? " " : "",
-@@ -15860,7 +16134,7 @@ decode_again:
+@@ -15860,7 +16143,7 @@ decode_again:
                  {
                      dsml_recovery_attempted = true;
                      recovery_completion += completion;
@@ -4159,7 +4191,7 @@ index baeda11..7d53c53 100644
                                 "ds4-server: chat ctx=%s%s%s tool-error continuation appended %d tokens",
                                 ctx_span,
                                 req_flags[0] ? " " : "",
-@@ -15947,7 +16221,7 @@ decode_again:
+@@ -15947,7 +16230,7 @@ decode_again:
                  int recovery_tokens = 0;
                  char recovery_err[160] = {0};
                  const char *detail = err[0] ? err : "invalid tool call";
@@ -4168,7 +4200,7 @@ index baeda11..7d53c53 100644
                             "ds4-server: chat ctx=%s%s%s invalid tool call; continuing with model-visible tool error",
                             ctx_span,
                             req_flags[0] ? " " : "",
-@@ -15962,7 +16236,7 @@ decode_again:
+@@ -15962,7 +16245,7 @@ decode_again:
                  {
                      dsml_recovery_attempted = true;
                      recovery_completion += completion;
@@ -4177,7 +4209,7 @@ index baeda11..7d53c53 100644
                                 "ds4-server: chat ctx=%s%s%s tool-error continuation appended %d tokens",
                                 ctx_span,
                                 req_flags[0] ? " " : "",
-@@ -15991,7 +16265,7 @@ decode_again:
+@@ -15991,7 +16274,7 @@ decode_again:
                  }
                  /* Also log a snippet of the full text to see what the model output */
                  size_t text_snippet_len = text.len > 300 ? 300 : text.len;
@@ -4186,7 +4218,7 @@ index baeda11..7d53c53 100644
                             "ds4-server: chat ctx=%s%s%s invalid tool call returned as assistant text finish=%s [text_len=%zu saw_start=%d saw_end=%d text_snippet: %.*s]",
                             ctx_span,
                             req_flags[0] ? " " : "",
-@@ -16002,7 +16276,7 @@ decode_again:
+@@ -16002,7 +16285,7 @@ decode_again:
                             saw_tool_end,
                             (int)text_snippet_len,
                             text.ptr ? text.ptr : "(null)");
@@ -4195,7 +4227,7 @@ index baeda11..7d53c53 100644
                             "ds4-server: chat ctx=%s%s%s invalid tool call dsml_snippet: %.*s",
                             ctx_span,
                             req_flags[0] ? " " : "",
-@@ -16018,7 +16292,7 @@ decode_again:
+@@ -16018,7 +16301,7 @@ decode_again:
              const bool cancel_visible =
                  responses_cancel_release_live(s, slot, j, parsed_content,
                                                parsed_reasoning, &parsed_calls);
@@ -4204,7 +4236,7 @@ index baeda11..7d53c53 100644
                         "ds4-server: generation cancelled mid-turn live=%d visible-state=%s",
                         ds4_session_pos(slot->session),
                         cancel_visible ? "remembered" : "cleared");
-@@ -16048,7 +16322,7 @@ decode_again:
+@@ -16048,7 +16331,7 @@ decode_again:
          const bool cancel_visible =
              responses_cancel_release_live(s, slot, j, parsed_content,
                                            parsed_reasoning, &parsed_calls);
@@ -4213,7 +4245,7 @@ index baeda11..7d53c53 100644
                     "ds4-server: generation cancelled mid-turn live=%d visible-state=%s",
                     ds4_session_pos(slot->session),
                     cancel_visible ? "remembered" : "cleared");
-@@ -16192,7 +16466,7 @@ decode_again:
+@@ -16192,7 +16475,7 @@ decode_again:
          final_finish = "error";
          snprintf(err, sizeof(err), "client disconnected");
          request_live_state_clear(s, slot);
@@ -4222,7 +4254,7 @@ index baeda11..7d53c53 100644
                     "ds4-server: %s ctx=%s%s%s client disconnected",
                     j->req.kind == REQ_CHAT ? "chat" : "completion",
                     ctx_span,
-@@ -16208,7 +16482,7 @@ decode_again:
+@@ -16208,7 +16491,7 @@ decode_again:
                    saw_tool_start,
                    saw_tool_end);
          if (!strcmp(final_finish, "error") && err[0]) {
@@ -4231,7 +4263,7 @@ index baeda11..7d53c53 100644
                         "ds4-server: chat ctx=%s gen=%d%s%s finish=%s error=\"%s\" %.3fs",
                         ctx_span,
                         completion,
-@@ -16218,7 +16492,7 @@ decode_again:
+@@ -16218,7 +16501,7 @@ decode_again:
                         err,
                         now_sec() - t0);
          } else {
@@ -4240,7 +4272,7 @@ index baeda11..7d53c53 100644
                         "ds4-server: chat ctx=%s gen=%d%s%s finish=%s %.3fs",
                         ctx_span,
                         completion,
-@@ -16236,7 +16510,7 @@ decode_again:
+@@ -16236,7 +16519,7 @@ decode_again:
                    false,
                    false);
          if (!strcmp(final_finish, "error") && err[0]) {
@@ -4249,7 +4281,7 @@ index baeda11..7d53c53 100644
                         "ds4-server: %s ctx=%s gen=%d%s%s finish=%s error=\"%s\" %.3fs",
                         j->req.kind == REQ_CHAT ? "chat" : "completion",
                         ctx_span,
-@@ -16247,7 +16521,7 @@ decode_again:
+@@ -16247,7 +16530,7 @@ decode_again:
                         err,
                         now_sec() - t0);
          } else {
@@ -4258,7 +4290,7 @@ index baeda11..7d53c53 100644
                         "ds4-server: %s ctx=%s gen=%d%s%s finish=%s %.3fs",
                         j->req.kind == REQ_CHAT ? "chat" : "completion",
                         ctx_span,
-@@ -16404,7 +16678,7 @@ static void dispatch_jobs_locked(server *s) {
+@@ -16404,7 +16687,7 @@ static void dispatch_jobs_locked(server *s) {
          chosen_slot->assigned = chosen;
          chosen_slot->busy = true;
          if (chosen_evict_live > 0) {
@@ -4267,7 +4299,7 @@ index baeda11..7d53c53 100644
                         "slot %d: request reuses nothing; evicting checkpoint "
                         "(%d tokens, idle %lld s)",
                         chosen_slot->id, chosen_evict_live,
-@@ -16936,7 +17210,9 @@ typedef struct {
+@@ -16936,7 +17219,9 @@ typedef struct {
      const char *kv_disk_dir;
      uint64_t kv_disk_space_mb;
      kv_cache_options kv_cache;
@@ -4278,7 +4310,7 @@ index baeda11..7d53c53 100644
      bool disable_exact_dsml_tool_replay;
      int tool_memory_max_ids;
      bool enable_cors;
-@@ -16949,7 +17225,7 @@ static int parse_int_arg(const char *s, const char *opt) {
+@@ -16949,7 +17234,7 @@ static int parse_int_arg(const char *s, const char *opt) {
      char *end = NULL;
      long v = strtol(s, &end, 10);
      if (!s[0] || *end || v <= 0 || v > INT_MAX) {
@@ -4287,7 +4319,7 @@ index baeda11..7d53c53 100644
          exit(2);
      }
      return (int)v;
-@@ -16959,7 +17235,7 @@ static int parse_nonneg_int_arg(const char *s, const char *opt) {
+@@ -16959,7 +17244,7 @@ static int parse_nonneg_int_arg(const char *s, const char *opt) {
      char *end = NULL;
      long v = strtol(s, &end, 10);
      if (!s[0] || *end || v < 0 || v > INT_MAX) {
@@ -4296,7 +4328,7 @@ index baeda11..7d53c53 100644
          exit(2);
      }
      return (int)v;
-@@ -16969,7 +17245,7 @@ static float parse_float_arg(const char *s, const char *opt, float minv, float m
+@@ -16969,7 +17254,7 @@ static float parse_float_arg(const char *s, const char *opt, float minv, float m
      char *end = NULL;
      float v = strtof(s, &end);
      if (!s[0] || *end || v < minv || v > maxv) {
@@ -4305,7 +4337,7 @@ index baeda11..7d53c53 100644
          exit(2);
      }
      return v;
-@@ -16977,7 +17253,7 @@ static float parse_float_arg(const char *s, const char *opt, float minv, float m
+@@ -16977,7 +17262,7 @@ static float parse_float_arg(const char *s, const char *opt, float minv, float m
  
  static const char *need_arg(int *i, int argc, char **argv, const char *opt) {
      if (*i + 1 >= argc) {
@@ -4314,7 +4346,7 @@ index baeda11..7d53c53 100644
          exit(2);
      }
      return argv[++(*i)];
-@@ -16992,7 +17268,7 @@ static void log_context_memory(ds4_backend backend, int ctx_size,
+@@ -16992,7 +17277,7 @@ static void log_context_memory(ds4_backend backend, int ctx_size,
                                                        ctx_size,
                                                        prefill_chunk,
                                                        ssd_streaming);
@@ -4323,7 +4355,7 @@ index baeda11..7d53c53 100644
                 "ds4-server: context buffers %.2f MiB (ctx=%d, backend=%s, prefill_chunk=%u, raw_kv_rows=%u, compressed_kv_rows=%u)",
                 (double)m.total_bytes / (1024.0 * 1024.0),
                 ctx_size,
-@@ -17005,7 +17281,7 @@ static void log_context_memory(ds4_backend backend, int ctx_size,
+@@ -17005,7 +17290,7 @@ static void log_context_memory(ds4_backend backend, int ctx_size,
           * workspace across slots, the transients are paid once instead. */
          const double gib = 1024.0 * 1024.0 * 1024.0;
          const double caches = (double)(m.raw_bytes + m.compressed_bytes);
@@ -4332,7 +4364,7 @@ index baeda11..7d53c53 100644
                     "ds4-server: %d resident sessions request at least %.2f GiB of "
                     "context buffers, or %.2f GiB when the model shares one prefill "
                     "workspace",
-@@ -17059,11 +17335,11 @@ static ds4_backend parse_backend_arg(const char *s, const char *arg) {
+@@ -17059,11 +17344,11 @@ static ds4_backend parse_backend_arg(const char *s, const char *arg) {
      if (!strcmp(s, "cuda")) return DS4_BACKEND_CUDA;
  #endif
      if (!strcmp(s, "cpu")) return DS4_BACKEND_CPU;
@@ -4347,7 +4379,7 @@ index baeda11..7d53c53 100644
  #endif
      exit(2);
  }
-@@ -17097,9 +17373,40 @@ static server_config parse_options(int argc, char **argv) {
+@@ -17097,9 +17382,40 @@ static server_config parse_options(int argc, char **argv) {
      c.kv_cache = kv_cache_default_options();
  
      bool directional_steering_scale_set = false;
@@ -4389,7 +4421,7 @@ index baeda11..7d53c53 100644
              const char *topic = (i + 1 < argc && argv[i + 1][0] != '-') ?
                  argv[i + 1] : NULL;
              usage(stdout, topic);
-@@ -17115,7 +17422,7 @@ static server_config parse_options(int argc, char **argv) {
+@@ -17115,7 +17431,7 @@ static server_config parse_options(int argc, char **argv) {
                                     dist_parse_err,
                                     sizeof(dist_parse_err));
          if (dist_parse == DS4_DIST_CLI_ERROR) {
@@ -4398,7 +4430,7 @@ index baeda11..7d53c53 100644
                         "ds4-server: %s",
                         dist_parse_err[0] ? dist_parse_err : "invalid distributed option");
              exit(2);
-@@ -17132,7 +17439,7 @@ static server_config parse_options(int argc, char **argv) {
+@@ -17132,7 +17448,7 @@ static server_config parse_options(int argc, char **argv) {
                                   tp_parse_err,
                                   sizeof(tp_parse_err));
          if (tp_parse == DS4_TP_CLI_ERROR) {
@@ -4407,7 +4439,7 @@ index baeda11..7d53c53 100644
                         "ds4-server: %s",
                         tp_parse_err[0] ? tp_parse_err :
                         "invalid tensor-parallel option");
-@@ -17205,7 +17512,24 @@ static server_config parse_options(int argc, char **argv) {
+@@ -17205,7 +17521,24 @@ static server_config parse_options(int argc, char **argv) {
          } else if (!strcmp(arg, "--kv-cache-boundary-align-tokens")) {
              c.kv_cache.boundary_align_tokens = parse_nonneg_int_arg(need_arg(&i, argc, argv, arg), arg);
          } else if (!strcmp(arg, "--kv-cache-reject-different-quant")) {
@@ -4433,7 +4465,7 @@ index baeda11..7d53c53 100644
          } else if (!strncmp(arg, "--kv-cache-evict-order=",
                              strlen("--kv-cache-evict-order="))) {
              /* Which checkpoint leaves when the store runs out of room. `read` is
-@@ -17220,7 +17544,7 @@ static server_config parse_options(int argc, char **argv) {
+@@ -17220,7 +17553,7 @@ static server_config parse_options(int argc, char **argv) {
              } else if (!strcmp(v, "write")) {
                  c.kv_cache.evict_write_oldest = 1;
              } else {
@@ -4442,7 +4474,7 @@ index baeda11..7d53c53 100644
                             "--kv-cache-evict-order", v);
                  exit(2);
              }
-@@ -17239,7 +17563,7 @@ static server_config parse_options(int argc, char **argv) {
+@@ -17239,7 +17572,7 @@ static server_config parse_options(int argc, char **argv) {
              uint64_t bytes = 0;
              if (!ds4_parse_streaming_cache_experts_arg(
                      need_arg(&i, argc, argv, arg), &experts, &bytes)) {
@@ -4451,7 +4483,7 @@ index baeda11..7d53c53 100644
                             "ds4-server: --ssd-streaming-cache-experts must be a positive count or <number>GB");
                  exit(2);
              }
-@@ -17252,7 +17576,7 @@ static server_config parse_options(int argc, char **argv) {
+@@ -17252,7 +17585,7 @@ static server_config parse_options(int argc, char **argv) {
          } else if (!strcmp(arg, "--ssd-streaming-preload-experts")) {
              int v = parse_int_arg(need_arg(&i, argc, argv, arg), arg);
              if (v <= 0) {
@@ -4460,7 +4492,7 @@ index baeda11..7d53c53 100644
                             "ds4-server: --ssd-streaming-preload-experts must be positive");
                  exit(2);
              }
-@@ -17260,14 +17584,14 @@ static server_config parse_options(int argc, char **argv) {
+@@ -17260,14 +17593,14 @@ static server_config parse_options(int argc, char **argv) {
          } else if (!strcmp(arg, "--simulate-used-memory")) {
              if (!ds4_parse_gib_arg(need_arg(&i, argc, argv, arg),
                                     &c.engine.simulate_used_memory_bytes)) {
@@ -4477,7 +4509,7 @@ index baeda11..7d53c53 100644
                             "ds4-server: --prefill-chunk must be positive");
                  exit(2);
              }
-@@ -17275,7 +17599,7 @@ static server_config parse_options(int argc, char **argv) {
+@@ -17275,7 +17608,7 @@ static server_config parse_options(int argc, char **argv) {
          } else if (!strcmp(arg, "--power")) {
              c.engine.power_percent = parse_int_arg(need_arg(&i, argc, argv, arg), arg);
              if (c.engine.power_percent < 1 || c.engine.power_percent > 100) {
@@ -4486,7 +4518,7 @@ index baeda11..7d53c53 100644
                  exit(2);
              }
          } else if (!strcmp(arg, "--dir-steering-file")) {
-@@ -17308,7 +17632,7 @@ static server_config parse_options(int argc, char **argv) {
+@@ -17308,7 +17641,7 @@ static server_config parse_options(int argc, char **argv) {
          } else if (!strcmp(arg, "--cpu")) {
              c.engine.backend = DS4_BACKEND_CPU;
          } else {
@@ -4495,7 +4527,7 @@ index baeda11..7d53c53 100644
              usage(stderr, NULL);
              exit(2);
          }
-@@ -17316,7 +17640,7 @@ static server_config parse_options(int argc, char **argv) {
+@@ -17316,7 +17649,7 @@ static server_config parse_options(int argc, char **argv) {
      if (c.kv_cache.cold_max_tokens > 0 &&
          c.kv_cache.cold_max_tokens < c.kv_cache.min_tokens)
      {
@@ -4504,7 +4536,7 @@ index baeda11..7d53c53 100644
                     "ds4-server: --kv-cache-cold-max-tokens must be 0 or >= --kv-cache-min-tokens");
          exit(2);
      }
-@@ -17328,7 +17652,7 @@ static server_config parse_options(int argc, char **argv) {
+@@ -17328,7 +17661,7 @@ static server_config parse_options(int argc, char **argv) {
                                            &c.engine.distributed,
                                            tp_err,
                                            sizeof(tp_err))) {
@@ -4513,7 +4545,7 @@ index baeda11..7d53c53 100644
          exit(2);
      }
      char dist_err[256];
-@@ -17336,17 +17660,17 @@ static server_config parse_options(int argc, char **argv) {
+@@ -17336,17 +17669,17 @@ static server_config parse_options(int argc, char **argv) {
                                          &c.engine,
                                          dist_err,
                                          sizeof(dist_err)) != 0) {
@@ -4534,7 +4566,7 @@ index baeda11..7d53c53 100644
                     "ds4-server: --role worker is a serving mode; start tensor-parallel workers with ./ds4");
          exit(2);
      }
-@@ -17381,7 +17705,7 @@ int main(int argc, char **argv) {
+@@ -17381,7 +17714,7 @@ int main(int argc, char **argv) {
  
      server_config cfg = parse_options(argc, argv);
      if (cfg.chdir_path && chdir(cfg.chdir_path) != 0) {
@@ -4543,7 +4575,7 @@ index baeda11..7d53c53 100644
                     cfg.chdir_path, strerror(errno));
          return 1;
      }
-@@ -17452,7 +17776,7 @@ int main(int argc, char **argv) {
+@@ -17452,7 +17785,7 @@ int main(int argc, char **argv) {
                             tp_err, sizeof(tp_err)) ||
              !ds4_engine_tp_bind(engine, tp_leader,
                                  tp_err, sizeof(tp_err))) {
@@ -4552,7 +4584,7 @@ index baeda11..7d53c53 100644
              ds4_tp_free(tp_leader);
              ds4_engine_close(engine);
              return 1;
-@@ -17512,7 +17836,7 @@ int main(int argc, char **argv) {
+@@ -17512,7 +17845,7 @@ int main(int argc, char **argv) {
          slot->srv = &s;
          slot->id = i;
          if (ds4_session_create(&slot->session, engine, cfg.ctx_size) != 0) {
@@ -4561,7 +4593,7 @@ index baeda11..7d53c53 100644
                         "ds4-server: failed to create %s session %d/%d",
                         ds4_backend_name(cfg.engine.backend), i + 1, slot_count);
              server_close_resources(&s);
-@@ -17521,44 +17845,49 @@ int main(int argc, char **argv) {
+@@ -17521,44 +17854,49 @@ int main(int argc, char **argv) {
      }
  
      if (cfg.kv_disk_dir) {
@@ -4618,7 +4650,7 @@ index baeda11..7d53c53 100644
      }
  
      pthread_t worker = (pthread_t){0};
-@@ -17566,7 +17895,7 @@ int main(int argc, char **argv) {
+@@ -17566,7 +17904,7 @@ int main(int argc, char **argv) {
      bool decode_thread_started = false;
      if (s.batched_mode) {
          if (pthread_create(&s.decode_thread, NULL, decode_worker_main, &s) != 0) {
@@ -4627,7 +4659,7 @@ index baeda11..7d53c53 100644
              server_close_resources(&s);
              return 1;
          }
-@@ -17574,7 +17903,7 @@ int main(int argc, char **argv) {
+@@ -17574,7 +17912,7 @@ int main(int argc, char **argv) {
          for (int i = 0; i < s.slot_count; i++) {
              if (pthread_create(&s.slot_threads[i], NULL, slot_worker_main,
                                 &s.slots[i]) != 0) {
@@ -4636,7 +4668,7 @@ index baeda11..7d53c53 100644
                             "ds4-server: failed to start session worker %d/%d",
                             i + 1, s.slot_count);
                  server_request_worker_stop(&s);
-@@ -17589,14 +17918,14 @@ int main(int argc, char **argv) {
+@@ -17589,14 +17927,14 @@ int main(int argc, char **argv) {
              slot_threads_started++;
          }
      } else if (pthread_create(&worker, NULL, worker_main, &s) != 0) {
@@ -4653,7 +4685,7 @@ index baeda11..7d53c53 100644
          server_request_worker_stop(&s);
          if (s.batched_mode) {
              for (int i = 0; i < slot_threads_started; i++) {
-@@ -17611,14 +17940,19 @@ int main(int argc, char **argv) {
+@@ -17611,14 +17949,19 @@ int main(int argc, char **argv) {
          return 1;
      }
      g_listen_fd = lfd;
@@ -4675,7 +4707,7 @@ index baeda11..7d53c53 100644
              continue;
          }
          if (g_stop_requested) {
-@@ -17650,7 +17984,7 @@ int main(int argc, char **argv) {
+@@ -17650,7 +17993,7 @@ int main(int argc, char **argv) {
          g_listen_fd = -1;
      }
  
@@ -4684,7 +4716,7 @@ index baeda11..7d53c53 100644
      server_request_worker_stop(&s);
      if (s.batched_mode) {
          for (int i = 0; i < slot_threads_started; i++) {
-@@ -17669,7 +18003,7 @@ int main(int argc, char **argv) {
+@@ -17669,7 +18012,7 @@ int main(int argc, char **argv) {
          server_slot *slot = &s.slots[i];
          const ds4_tokens *tokens = ds4_session_tokens(slot->session);
          if (!tokens || tokens->len < s.kv.opt.min_tokens) continue;
@@ -4693,7 +4725,7 @@ index baeda11..7d53c53 100644
                     "ds4-server: persisting resident KV cache before shutdown slot=%d tokens=%d",
                     i, tokens->len);
          kv_cache_store_current(&s, slot, "shutdown", false);
-@@ -25229,7 +25563,6 @@ static void test_kv_cache_eviction_gives_no_priority_to_superseded_prefix(void)
+@@ -25229,7 +25572,6 @@ static void test_kv_cache_eviction_gives_no_priority_to_superseded_prefix(void)
          .model_id = 0,
          .quant_bits = 2,
          .ctx_size = 32768,
@@ -4701,7 +4733,7 @@ index baeda11..7d53c53 100644
      };
      kv_cache_evict(&kc, NULL, incoming_bytes, &incoming);
  
-@@ -25283,7 +25616,6 @@ static void test_kv_cache_eviction_breaks_a_tie_by_freeing_the_bigger_file(void)
+@@ -25283,7 +25625,6 @@ static void test_kv_cache_eviction_breaks_a_tie_by_freeing_the_bigger_file(void)
          .model_id = 0,
          .quant_bits = 2,
          .ctx_size = 65536,
@@ -4709,16 +4741,54 @@ index baeda11..7d53c53 100644
      };
      kv_cache_evict(&kc, NULL, incoming_bytes, &incoming);
  
-@@ -26330,7 +26662,7 @@ static void test_vision_identity_trailer(void) {
+@@ -26330,8 +26671,45 @@ static void test_vision_identity_trailer(void) {
      kv_vision_verify want = { .images = spans, .image_count = 2,
                                .covered_out = &got };
      TEST_ASSERT(kv_vision_section_verify(fp, trailer_start, (uint64_t)size,
 -                                        2096, &want));
 +                                        2096, &want, NULL, false));
      TEST_ASSERT(got == 2);
++    /* T-15 (docs/KV_CHECKPOINT_FORMAT.md §18): the same section with the conversation-id
++     * section appended after it -- the shape every checkpoint written since Part A has on
++     * disk. The footer is located from the end of the file and already steps back over
++     * the id, so the section start has to step back with it. Field receipt 2026-12-01
++     * 22:29:19, file 5c099843c400 (388,054 tokens, ten images, id bit set): the footer
++     * read total=432 correctly, `file_size - total` landed 52 bytes inside the record
++     * area, the KVIS check failed, the verdict was depth 0, the candidate walk stopped,
++     * and a 390,956-token picture prompt rebuilt from token 0 in 532.9 s. The mutation
++     * that turns this red is dropping KV_CONV_ID_TOTAL from the section start. */
++    {
++        FILE *fp_id = tmpfile();
++        TEST_ASSERT(fp_id != NULL);
++        uint64_t section_bytes = 0;
++        TEST_ASSERT(kv_vision_section_write(&ctx, fp_id, &section_bytes));
++        const uint8_t cid[20] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10,
++                                 11, 12, 13, 14, 15, 16, 17, 18, 19, 20};
++        uint64_t id_bytes = 0;
++        TEST_ASSERT(ds4_kvstore_conv_id_section_write(fp_id, cid, &id_bytes));
++        TEST_ASSERT(id_bytes == KV_CONV_ID_TOTAL);
++        TEST_ASSERT(fseeko(fp_id, 0, SEEK_END) == 0);
++        const long size_id = ftell(fp_id);
++        TEST_ASSERT((uint64_t)size_id == trailer_start + section_bytes + KV_CONV_ID_TOTAL);
++        size_t got_id = 99;
++        kv_vision_verify want_id = { .images = spans, .image_count = 2,
++                                     .covered_out = &got_id };
++        uint32_t depth_id = 12345;
++        TEST_ASSERT(kv_vision_section_verify(fp_id, trailer_start, (uint64_t)size_id,
++                                            2096, &want_id, &depth_id, true));
++        TEST_ASSERT(got_id == 2 && depth_id == 0);
++        /* Read the same file as if it had no id: the bytes at the end are the id
++         * footer, not the vision one, so the framing check refuses it. This is the
++         * old reader's mistake, and it is a refusal rather than a wrong load. */
++        want_id.covered_out = NULL;
++        TEST_ASSERT(!kv_vision_section_verify(fp_id, trailer_start, (uint64_t)size_id,
++                                             2096, &want_id, NULL, false));
++        fclose(fp_id);
++    }
      /* A checkpoint that does not cover every image it names must never be
       * loaded: its payload holds rows of an image the identity cannot name. */
-@@ -26343,7 +26675,7 @@ static void test_vision_identity_trailer(void) {
+     ctx.covered = 1;
+@@ -26343,7 +26721,7 @@ static void test_vision_identity_trailer(void) {
      got = 99;
      TEST_ASSERT(!kv_vision_section_verify(fp_partial, 0,
                                           (uint64_t)ftell(fp_partial), 2096,
@@ -4727,7 +4797,7 @@ index baeda11..7d53c53 100644
      ctx.covered = 2;
      fclose(fp_partial);
  
-@@ -26354,17 +26686,49 @@ static void test_vision_identity_trailer(void) {
+@@ -26354,17 +26732,49 @@ static void test_vision_identity_trailer(void) {
      got = 99;
      want.images = other;
      TEST_ASSERT(!kv_vision_section_verify(fp, trailer_start, (uint64_t)size,
@@ -4782,7 +4852,7 @@ index baeda11..7d53c53 100644
      /* One image appended at or after the frontier: the file covers everything
       * it names, and the loader splices the new image's rows from the request.
       * This is the owner's escape shape -- the request 0017 made a miss. */
-@@ -26376,19 +26740,19 @@ static void test_vision_identity_trailer(void) {
+@@ -26376,19 +26786,19 @@ static void test_vision_identity_trailer(void) {
      want.images = three;
      want.image_count = 3;
      TEST_ASSERT(kv_vision_section_verify(fp, trailer_start, (uint64_t)size,
@@ -4805,7 +4875,7 @@ index baeda11..7d53c53 100644
      fclose(fp);
  
      /* A file with no section at all: the shape every checkpoint written before
-@@ -26404,10 +26768,35 @@ static void test_vision_identity_trailer(void) {
+@@ -26404,10 +26814,35 @@ static void test_vision_identity_trailer(void) {
      memset(&hdr, 0, sizeof(hdr));
      want.images = NULL;
      want.image_count = 0;
@@ -4844,7 +4914,7 @@ index baeda11..7d53c53 100644
      /* Truncated garbage is not a footer, and a bit that promises an identity
       * the file cannot produce is a reject for every request, text included. */
      uint8_t junk[64] = { 0 };
-@@ -26415,9 +26804,9 @@ static void test_vision_identity_trailer(void) {
+@@ -26415,9 +26850,9 @@ static void test_vision_identity_trailer(void) {
      TEST_ASSERT(fseeko(fp, 0, SEEK_END) == 0);
      want.image_count = 0;
      want.images = NULL;
@@ -4856,7 +4926,7 @@ index baeda11..7d53c53 100644
      /* A real framed checkpoint: header, cached text, payload, then the
       * section.  This is the one shape that may serve a multimodal request, and
       * the trailer starts where the fixed header says it must. */
-@@ -26440,13 +26829,13 @@ static void test_vision_identity_trailer(void) {
+@@ -26440,13 +26875,13 @@ static void test_vision_identity_trailer(void) {
      want.image_count = 2;
      got = 99;
      want.covered_out = &got;
@@ -4872,7 +4942,7 @@ index baeda11..7d53c53 100644
      fclose(fp);
  
      /* Fail closed on a file that cannot hold a footer at all. */
-@@ -26459,9 +26848,9 @@ static void test_vision_identity_trailer(void) {
+@@ -26459,9 +26894,9 @@ static void test_vision_identity_trailer(void) {
      want.images = NULL;
      want.image_count = 0;
      want.covered_out = NULL;
@@ -4884,7 +4954,7 @@ index baeda11..7d53c53 100644
      /* The verify hook must leave the position where the payload loader finds
       * it, because that loader continues from the current offset. */
      uint8_t payload[4] = { 0xAA, 0xBB, 0xCC, 0xDD };
-@@ -26469,13 +26858,68 @@ static void test_vision_identity_trailer(void) {
+@@ -26469,13 +26904,68 @@ static void test_vision_identity_trailer(void) {
      TEST_ASSERT(fflush(fp) == 0);
      TEST_ASSERT(fseeko(fp, 2, SEEK_SET) == 0);
      hdr2.ext_flags = DS4_KVSTORE_EXT_VISION_IDENTITY;
@@ -4955,7 +5025,7 @@ index baeda11..7d53c53 100644
      test_deepseek41_server_tools();
      test_deepseek41_anthropic_results();
 diff --git a/tests/test_kvstore_near_tail.c b/tests/test_kvstore_near_tail.c
-index b6ccb6f..68279b4 100644
+index b6ccb6f..99a4f83 100644
 --- a/tests/test_kvstore_near_tail.c
 +++ b/tests/test_kvstore_near_tail.c
 @@ -19,6 +19,11 @@ struct ds4_session {
@@ -5028,7 +5098,7 @@ index b6ccb6f..68279b4 100644
  }
  int ds4_session_stage_payload(ds4_session *s,ds4_session_payload_file *out,char *err,size_t cap){
      (void)err;
-@@ -314,10 +361,621 @@ static void evict_order_case(int write_oldest,ds4_engine *e){
+@@ -314,10 +361,725 @@ static void evict_order_case(int write_oldest,ds4_engine *e){
  static int entry_index(ds4_kvstore *k,const char *path){
      kv_cache_refresh(k);
      for(int i=0;i<k->len;i++)if(!strcmp(k->entry[i].path,path))return i;
@@ -5631,6 +5701,33 @@ index b6ccb6f..68279b4 100644
 +               &k, "conv-id-key and the turn that follows it", 0, 4, 262144,
 +               &bound) == entry_index(&k, ep));
 +    free(ep);
++    /* T-16 (docs/KV_CHECKPOINT_FORMAT.md §18, field receipt 2026-12-01 22:32): re-writing
++     * the trailer keeps the envelope version it found. ds4_kvstore_fill_header stamps the
++     * version-2 whole-payload envelope, and a manifest downgraded that way keeps its
++     * size proof true, stops naming any segment (the reader parses the index only for
++     * version 3), and poisons the store: every later write is refused because the
++     * segments of that one file read as unclaimed. On the box that was 109 refusals
++     * over 10 hours and zero checkpoints written. The manifest case is in
++     * compartment_case; this fixture publishes a whole-payload file, so the property
++     * here is that the rewrite changes nothing the reader depends on. */
++    uint8_t hv[DS4_KVSTORE_FIXED_HEADER];
++    FILE *vf = fopen(p, "rb");
++    assert(vf);
++    int rd = (int)fread(hv, 1, sizeof(hv), vf);
++    fclose(vf);
++    assert(rd == (int)sizeof(hv));
++    const uint8_t version_before_rewrite = hv[3];
++    kv_cache_rewrite_trailer(&k, p, "conv-id-key", &hooks);
++    vf = fopen(p, "rb");
++    assert(vf);
++    rd = (int)fread(hv, 1, sizeof(hv), vf);
++    fclose(vf);
++    assert(rd == (int)sizeof(hv));
++    assert(hv[3] == version_before_rewrite);
++    assert(hv[6] & DS4_KVSTORE_EXT_CONVERSATION_ID);
++    /* The whole-store property the field lost: an inventory rebuilt from the disk
++     * still claims every byte in it, so a write is admitted. */
++    assert(kv_cache_refresh_checked(&k));
 +    free(p);
 +    ds4_kvstore_close(&k);
 +    ds4_tokens_free(&s.tokens);
@@ -5647,10 +5744,87 @@ index b6ccb6f..68279b4 100644
 +    closedir(d);
 +    assert(!rmdir(dir));
 +}
++/* T-16 (docs/KV_CHECKPOINT_FORMAT.md §18): re-writing a published manifest's trailer
++ * keeps the envelope version. ds4_kvstore_fill_header stamps the version-2 whole-payload
++ * envelope, and a manifest downgraded that way keeps its size proof true and stops naming
++ * any segment -- the reader parses the 4KVM index only for version 3 -- so every segment
++ * it points at reads as unclaimed and the store refuses every write after it. Field
++ * receipt: file 87e57d6970d3 re-stamped 2026-12-01 22:32, and from 22:38:12 the box
++ * printed `kv cache segment unclaimed` plus `the store inventory could not be read` on
++ * 109 turns and wrote no checkpoint at all. The mutation that turns this red is deleting
++ * the version restore in kv_cache_rewrite_trailer. */
++static void trailer_rewrite_case(ds4_engine *e) {
++    mock_row_rate = 8;
++    mock_pred_row = 3;
++    ds4_session s = {0};
++    for (int i = 0; i < 512; i++) ds4_tokens_push(&s.tokens, i % 26);
++    uint32_t state[4] = {1, 2, 3, 4};
++    memcpy(s.state, state, sizeof(state));
++    uint8_t expect[20];
++    ds4_kvstore_sha1_bytes(s.tokens.v, (size_t)s.tokens.len * sizeof(int), expect);
++    char dir[256];
++    strcpy(dir, "/tmp/ds4-kvstore-rewrite-XXXXXX");
++    assert(mkdtemp(dir));
++    ds4_kvstore k = {0};
++    assert(ds4_kvstore_open(&k, dir, 1024, false, ds4_kvstore_default_options(),
++                            "kvstore-rewrite", NULL, NULL));
++    assert(store_seg(&k, e, &s, "rewrite-key", 128));
++    char *p = key_path(&k, "rewrite-key");
++    kv_cache_refresh(&k);
++    assert(entry_index(&k, p) >= 0);
++    uint8_t h[DS4_KVSTORE_FIXED_HEADER];
++    FILE *fp = fopen(p, "rb");
++    assert(fp && fread(h, 1, sizeof(h), fp) == sizeof(h) && fclose(fp) == 0);
++    assert(h[3] == (uint8_t)DS4_KVSTORE_VERSION_MANIFEST);
++    const int segments_claimed = k.entry[entry_index(&k, p)].segment_count;
++    assert(segments_claimed > 0);
++
++    ds4_kvstore_trailer_hooks hooks = {
++        .ud = (void *)expect,
++        .extra_ext_flags = DS4_KVSTORE_EXT_CONVERSATION_ID,
++        .serialized_size = conv_id_trailer_size,
++        .write = conv_id_trailer_write,
++    };
++    kv_cache_rewrite_trailer(&k, p, "rewrite-key", &hooks);
++
++    fp = fopen(p, "rb");
++    assert(fp && fread(h, 1, sizeof(h), fp) == sizeof(h) && fclose(fp) == 0);
++    assert(h[3] == (uint8_t)DS4_KVSTORE_VERSION_MANIFEST);
++    assert(h[6] & DS4_KVSTORE_EXT_CONVERSATION_ID);
++    /* The property the box lost: an inventory rebuilt from the disk still claims
++     * every byte in the directory, so the next frontier write is admitted. */
++    assert(kv_cache_refresh_checked(&k));
++    /* And the rebuilt inventory still reads the index: the manifest still names its
++     * state and its ranges. With the version byte downgraded this entry comes back
++     * naming nothing, which is what made its segments look unclaimed. */
++    const int ri = entry_index(&k, p);
++    assert(ri >= 0);
++    assert(k.entry[ri].segment_count == segments_claimed);
++    assert(k.entry[ri].state_sha[0]);
++    ds4_kvstore_close(&k);
++
++    DIR *d = opendir(dir);
++    assert(d);
++    struct dirent *de;
++    while ((de = readdir(d))) {
++        if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
++        char *q = malloc(strlen(dir) + strlen(de->d_name) + 2);
++        sprintf(q, "%s/%s", dir, de->d_name);
++        assert(!unlink(q));
++        free(q);
++    }
++    closedir(d);
++    assert(!rmdir(dir));
++    mock_row_rate = 0;
++    mock_pred_row = 0;
++    free(p);
++    ds4_tokens_free(&s.tokens);
++}
++
  /* C11(c) (owner ruling 2026-11-28): a request never destroys a checkpoint, so a
   * candidate it rejects is passed over by the search instead of unlinked. For the
   * server's fork walk the store owes two things: a reject list the request owns,
-@@ -820,6 +1478,152 @@ int main(void){
+@@ -820,6 +1582,152 @@ int main(void){
          assert(!rmdir(vdir));
          assert(!rmdir(fixture_dir));
      }
@@ -5803,13 +5977,14 @@ index b6ccb6f..68279b4 100644
      /* C10: the operator's --kv-disk-space-mb is the only ceiling, and the exit
       * order is the store's own, chosen by --kv-cache-evict-order. Both orders run
       * against real files in their own directory, and the two must disagree. */
-@@ -827,6 +1631,10 @@ int main(void){
+@@ -827,6 +1735,11 @@ int main(void){
      evict_order_case(0,&e);
      evict_order_case(1,&e);
      fork_walk_case(&e);
 +    compartment_case(&e);
 +    coverage_refusal_case(&e);
 +    conv_id_case(&e);
++    trailer_rewrite_case(&e);
 +    retire_rule_case(&e);
      assert(!rmdir(fixture_dir));
      puts("KV checkpoint store fixture PASS (mock payload; no model oracle)");

@@ -795,7 +795,73 @@ still present and still named by a survivor), the forked frontier is **not** ret
 deepest same-branch frontier keeps its state. Mutate the predicate to pure-depth: the forked
 frontier must then be retired, and the test must go red.
 
-**Status 2026-12-02.** Built and landed (Part A the id trailer, Part B the retire rule), on the box as `b61732b6`. T-14 is in `tests/test_kvstore_near_tail.c` and forces the boot re-derive so the byte-prefix predicate -- not the store's donor mark -- is the decision under test; the pure-depth mutation goes red. Two defects were found and fixed while landing Part B: the byte-prefix compare had its operands swapped (it tested deeper-is-prefix-of-shallower, so the derive marked nothing), and the loader resurrected a retired head's state bytes after a rebuild (the manifest header still names the unlinked state) -- `kv_cache_reconcile_states` now checks each state claim against the disk before the bill. The boot sweep is budget-driven: with the store under budget it retires nothing, which is correct; the rule fires on the next store that crosses the budget.
+**Status 2026-12-01.** Built and landed (Part A the id trailer, Part B the retire rule), on the box as `b61732b6` (installed 2026-12-01 20:11:19, pid 52554). T-14 is in `tests/test_kvstore_near_tail.c` and forces the boot re-derive so the byte-prefix predicate -- not the store's donor mark -- is the decision under test; the pure-depth mutation goes red. Two defects were found and fixed while landing Part B: the byte-prefix compare had its operands swapped (it tested deeper-is-prefix-of-shallower, so the derive marked nothing), and the loader resurrected a retired head's state bytes after a rebuild (the manifest header still names the unlinked state) -- `kv_cache_reconcile_states` now checks each state claim against the disk before the bill. The boot sweep is budget-driven: with the store under budget it retires nothing, which is correct; the rule fires on the next store that crosses the budget.
+
+---
+
+## 19. Two envelope defects behind one full rebuild (2026-12-02)
+
+A picture conversation re-prefilled its whole prompt the moment a second session arrived on the box.
+The rebuild and the reason nothing shallower served it are two defects, and both sit in the envelope,
+not in the identity rule.
+
+**D-19.1 — the identity section was located from the wrong end of the file.** §18 Part A appends the
+conversation-id section *after* the vision section, so the vision section's last byte sits
+`KV_CONV_ID_TOTAL` (52) in front of the end of the file. `kv_vision_section_verify` reads the footer at
+`file_size - (KV_VISION_FOOTER + 52)` — that lookup moved with the id — and then locates the section
+header at `file_size - total`, where `total` is the vision section's own size. That second expression
+did not move. The `KVIS` magic check failed, the verify returned a rejection with depth 0, and a depth-0
+verdict stops the candidate walk (§7, I-13), so no shallower checkpoint was tried at all.
+
+Field receipt, 2026-12-01 22:29:19: request `prompt=390956` with ten images; candidate
+`5c099843c400…` (388,054 tokens, state present, 12 ranges, ext bit 5 set) printed
+`kv cache identity miss … resume_below=0`, then `chat ctx=0..390956:390956`, prompt done 532.9 s.
+Read off the file: footer `KVVS`, version 1, `total=432`; `file_size - 432` = offset 1430523 holds
+`41 7b 99 0b`; `file_size - 52 - 432` = offset 1430471 holds `KVIS`, version 1, count 10.
+
+Fix: the section start is `file_size - (has_conv_id ? KV_CONV_ID_TOTAL : 0) - total`, the same
+expression the footer lookup uses. A file without the id bit is unaffected. **T-15**
+(`test_vision_identity_trailer`) writes the vision section, appends the id section, and requires the
+verify to load with `has_conv_id = true`; the mutation that turns it red is dropping the 52 from the
+section start. The gate that shipped Part A passed because every case in it wrote the vision section as
+the file's last bytes and passed `false` — the combination the field produces was never exercised.
+
+**D-19.2 — a trailer rewrite downgraded a manifest to the version-2 envelope.**
+`kv_cache_rewrite_trailer` re-stamps the header through `ds4_kvstore_fill_header`, which writes
+`h[3] = KV_CACHE_VERSION` (2), and restored the frame byte but not the version byte.
+`ds4_kvstore_touch_file` carries that line and states the reason; the trailer path is the second writer
+of the same header and was missed. A manifest at version 2 still passes `ds4_kvstore_read_entry_file`
+— the reader accepts both envelopes — but parses the `4KVM` index only for version 3, so the entry is
+inventoried with no state name and no ranges while its size proof stays true. Every segment it names is
+then unnamed in the inventory, `kv_cache_refresh_checked` reports each one `kv cache segment unclaimed`,
+the inventory is declared unreadable, and **every** store write is refused for the life of the process —
+the sweep that would remove the file runs at startup only.
+
+Field receipt: `87e57d6970d3…` (131,072 tokens, version byte 2 on disk, re-stamped 2026-12-01 22:32:06)
+is the only manifest of 369 whose version byte is not 3, and it is the file whose state `47ff91ba…`
+(119,597,152 B, present on disk and named inside that manifest) the warnings name. From 22:38:12 on
+1201 to 09:03 on 1202 the box printed 190 `segment unclaimed` warnings and 190 refusals; on 1202 the
+store wrote **0** checkpoints and refused 97. The refusal line prints `strerror(errno)` — "Inappropriate
+ioctl for device" — which is a stale errno from an unrelated call, not the reason; the reason is the
+`segment unclaimed` line printed directly above it. Making that message carry its real reason is open
+work.
+
+Fix: `h[3] = (uint8_t)hdr.version;` in the rewrite, as the touch path already does. **T-16**
+(`trailer_rewrite_case`) publishes a manifest, rewrites its trailer, and requires the version byte, the
+index, and a clean `kv_cache_refresh_checked` afterwards; the mutation that turns it red is deleting the
+restore.
+
+**What recovery costs.** A restart heals the store: the startup sweep removes the version-2 manifest
+(`reason=version`) and then removes the segments it named, which are unclaimed once it is gone — 114 MiB
+of state plus the manifest. Nothing else is touched: 143 manifests legitimately name a state that
+retirement unlinked, `kv_cache_reconcile_states` keeps those bytes out of the bill, and the audit of the
+directory on 2026-12-02 08:20 found 998 files, 369 manifests, 629 segments, and no unclaimed segment
+other than the one the poisoned manifest hid.
+
+**The shape to watch for.** Both defects are silent at the gate and loud in the field for the same
+reason: an envelope byte that every writer copies from `fill_header` and every reader interprets
+differently. Any new writer of a published header takes the version byte with it, and any new section
+appended to the trailer moves *both* end-relative lookups of every section before it.
 
 ---
 

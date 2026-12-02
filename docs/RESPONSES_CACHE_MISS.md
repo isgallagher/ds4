@@ -169,7 +169,7 @@ Four mechanisms, each addressed separately:
    produced false positives — it threw away the long spliced checkpoint and kept a
    short fresh one. Fix: `0007` narrows the guard to visible-keyed checkpoints,
    which genuinely can hide a fork because they omit hidden reasoning.
-3. **The near-tail pool could not hold two frontiers.** It is capped
+3. **The near-tail pool could not hold two frontiers.** *(Closed 2026-11-28 the other way: the pool was deleted, not resized — M21 part 1, design C10. One eviction now runs against the whole store budget.)* It is capped
    independently of the disk budget at `min(budget/8, 16 GiB)` and holds two
    entries; a 393k checkpoint is ~12.3 GiB, so no budget made room for two
    clients. Fix: `0009` sizes it per resident session, and `0007` writes the
@@ -469,8 +469,11 @@ vision frontier silently stops being written. Three ways out, none built:
 > vision use, not after eight days — which raises the value of options 1 and 2 and lowers the
 > value of "clear the store once".
 
-- **Admit the near-tail pool against its own share** (`kv_cache_tail_budget`), letting it
-  evict only other near-tail files. Semantically right; it is a change to A4/B8's policy.
+- ~~**Admit the near-tail pool against its own share** (`kv_cache_tail_budget`), letting it
+  evict only other near-tail files.~~ **Closed 2026-11-28 without taking this option:** the
+  pool was deleted outright (M21 part 1, design C10), so there is no share to admit
+  against and no `near-tail-bound` eviction. The starvation this list was written about is
+  answered by read-order eviction plus the §20 retire rule and its reclaim pass.
 - **Raise `--kv-disk-space-mb`** (today 245760 = 240 GiB) — the volume has 387 GiB free, so
   480 GiB fits. Operator change, no code, immediate.
 - **Prune stale checkpoints** — `rm` of the 8–12 GiB files older than the current

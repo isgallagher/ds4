@@ -339,7 +339,7 @@ An invariant with no running test is listed in §13 as a defect, not as done.
 |---|---|---|
 | I-1 | A published checkpoint covers the payload exactly once: §6's identity holds against the bytes on disk. | the publish-time check (ds4_kvstore.c:2061) **and** the oracle, §15 T-1 — today it fails in the field, D-1 |
 | I-2 | A manifest on disk names only files that exist. | the manifest is renamed last; the sweep's pass 2 removes the rest |
-| I-3 | A segment leaves the disk only when no manifest names it. | `kv_manifest_drop_orphans` + the sweep; fixture `test_kvstore_near_tail` shared-segment case |
+| I-3 | A segment leaves the disk only when no **loadable** manifest names it — a manifest whose state is on disk. Two retired heads sharing a range do not keep it alive, because neither can ever read it (amended 2026-12-02 with §20). | `kv_manifest_drop_orphans` + the sweep; fixture `test_kvstore_near_tail` shared-segment case |
 | I-4 | The store never exceeds `--kv-disk-space-mb`, counted as bytes actually held with each file once. | `kv_cache_bill` + the two admission checks; fixture |
 | I-5 | A request never unlinks a checkpoint. | `strings ./ds4-server \| grep -c "kv cache discarded reason"` → **0** (the loose form reads 1 legitimately: `ds4_kvstore.c:2837`'s corrupt-file report) |
 | I-6 | A file this build cannot load is a miss, never a partial load. | every read validates its declared size before reading; the sweep deletes only at boot |

@@ -720,6 +720,83 @@ retire rule.
 
 ---
 
+## 18. The conversation id and the state-retire rule (M26.7)
+
+**The problem (D-17.6).** Space, not speed. A head costs one 114 MiB state segment; ~2,100 of
+them fill the 240 GiB budget, and the store held 238 GiB on 2026-12-01. The lever is the state
+segment of a head that a deeper manifest of the same conversation has superseded: its row ranges
+are shared and stay (I-3); only its state dies with it. The rule needs to know which heads belong
+to one conversation. That is the id below, carried in a trailer section behind a new ext bit —
+**never a header field**, so no `KV_CACHE_VERSION` bump and the store is never swept for it.
+
+**The id.** SHA-1 over the first `min(4096, tokens)` prompt token ids, each in its native
+4-byte little-endian form, computed once when the checkpoint is stored and written into the
+trailer. It is a **fast grouping index, not the rule**: C11's longest-prefix search stays the
+resume rule, so a forked conversation still lands on its own longest prefix. Two conversations that
+share their first 4,096 tokens share the id (the measured 2026-11-29 pair shared 129,790 tokens).
+That is correct for a space rule, and it is safe, because the retire rule below retires a head only
+when a deeper same-id manifest *extends* it — which a forked branch does not do.
+
+**The trailer section.** Footer-located and magic-framed, the vision-identity section's shape
+(§7) with a fixed 52-byte body, written after the tool map and the vision section. It sits behind
+`DS4_KVSTORE_EXT_CONVERSATION_ID (1u << 5)`, the first ext bit above `VISION_IDENTITY
+(1u << 4)`. The reader is fail-closed like §7: the header bit set without a readable footer is a
+miss for everyone; a well-framed footer is the only thing that establishes the id.
+
+| offset | size | field |
+|---|---|---|
+| 0 | 4 | section magic `KVCI` |
+| 4 | 4 | version u32 (1) |
+| 8 | 4 | digest bytes u32 (20) |
+| 12 | 4 | reserved u32 (0) |
+| 16 | 20 | digest (SHA-1 of the first 4,096 token ids) |
+| 36 | 4 | footer magic `KVCS` |
+| 40 | 4 | version u32 (1) |
+| 44 | 4 | total section bytes u32 (52) |
+| 48 | 4 | section magic `KVCI` (echoed) |
+
+Absence of a well-framed footer means no id: a pre-id file, or a write where the digest was not
+computed. Such a manifest does not group and the retire rule never touches it, so old files and the
+known-good revert stay safe reading new files (the `ext_flags` read at `ds4_kvstore.c:668` keeps
+unknown bits and validates none).
+
+**The retire rule.** A manifest `M` is *superseded* when a deeper manifest `M'` in the same id
+group **extends** it: `tokens(M') > tokens(M)` and `M`'s key text is a byte prefix of `M'`'s key
+text. Retiring frees `M`'s state segment (`e->state_sha`, the only part rewritten every write);
+`M`'s manifest and every row range it names stay, reference-counted as today. The test is a
+byte-prefix test, **not a depth test**: a forked branch's frontier is not extended by the other
+branch's deeper manifest, so it keeps its state and its conversation still lands on its own longest
+prefix. Within one conversation the frontiers form a prefix chain, so the rule reduces to "keep the
+frontier, retire the older heads" — the ~114 MiB the older heads' states cost.
+
+**Where it runs.** Two sites, both the same primitive (unlink a superseded manifest's state
+segment when it is not referenced, then rebill):
+1. **Eviction** — the operational lever. When the store cannot fit a write or crosses budget,
+   retire the superseded states before evicting a whole manifest, because a state segment is the
+   cheapest 114 MiB to free and keeps the frontier's rows on disk.
+2. **Startup sweep** — durability. After the version/frame judgment, re-derive the retirement from
+   the on-disk id so a restart leaves no superseded state behind even if a crash skipped the
+   in-operation retirement.
+
+The store path does **not** run the rule; it writes the id trailer and the donor it inherits from
+stays on disk until eviction or the sweep retires it. One retirement primitive, two callers.
+
+**Invariants.**
+- **I-15 — the id is an index, not the rule.** The resume path never consults the id; C11's
+  longest-prefix search is unchanged. A wrong or missing id costs a missed retirement (space), never
+  a wrong load.
+- **I-16 — retirement is idempotent and row-safe.** Retiring a manifest never unlinks a row range
+  another manifest names, and retiring the same manifest twice frees bytes the first time only.
+
+**Test (T-14, mock store, no GPU and no server stop).** Write one conversation's three frontiers
+(1024 / 2048 / 3072 tokens, a prefix chain) plus one forked frontier at 2560 tokens in the same id
+group. Assert the two shallower same-branch frontiers are retired (state segment gone, row ranges
+still present and still named by a survivor), the forked frontier is **not** retired, and the
+deepest same-branch frontier keeps its state. Mutate the predicate to pure-depth: the forked
+frontier must then be retired, and the test must go red.
+
+---
+
 ## 🔗 Related
 
 - `docs/LOG_LEVELS.md` — the level design the diagnostic in §17 depends on

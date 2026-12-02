@@ -349,8 +349,11 @@ An invariant with no running test is listed in §13 as a defect, not as done.
 | I-10 | `evicted size=` and `stored … size=` report bytes the reader can tie to a file. | **not true for v3 today** — D-4 |
 | I-11 | Every write that is skipped prints a reason. | REQ-9, and the M22 fix made coverage the conversation's own |
 | I-12 | No file outside the `<40 hex>.kv` pattern is ever deleted. | `ds4_kvstore_sha_hex_name` gates the sweep and the eviction |
-| I-13 | **A checkpoint's loadability is decided at a depth, never as a whole-file predicate.** The resume point is the first token position where the request's token sequence and the checkpoint's differ; every image whose span starts at or after that depth is the splice's job. A rejection therefore carries a depth, and the walk continues below it. | **not true today** — D-6; the verify hook returns a bool (`ds4_kvstore.c:2739`), so a rejection names no depth and the search stops |
-| I-14 | **Image identity is written and read in one coordinate space.** The field that decides loadability must mean the same thing on both sides of the equality, or it must not be compared at all. | **not true today** — the writer stores the session's spans (`kv_vision_section_write`, ds4_server.c:11824, from `ds4_session_active_image_identity`) and the verifier compares them against the request's (`ds4_server.c:11888-11893`), while the live tier *overwrites* the request's positions from the session and checks only rows and fingerprint (`ds4_session_rebase_vision_state`, ds4.c:79053-79065). Two spaces, one equality |
+| I-13 | **A checkpoint's loadability is decided at a depth, never as a whole-file predicate.** The resume point is the first token position where the request's token sequence and the checkpoint's differ; every image whose span starts at or after that depth is the splice's job. A rejection therefore carries a depth, and the walk continues below it. | **true since M26.3 (D-17.2, 2026-12-01)** — the verify hook returns `rejected_depth` with the path, and the walk excludes the refused file and caps the next search at the depth. T-11 and the F5 field receipts name the depths. **The depth-0 case is still the blind spot: a trailer this build cannot parse answers 0, which ends the walk (D-19.1 was exactly that, and F9 shows a malformed trailer must not be confused with nothing-below-resumable).** |
+| I-14 | **Image identity is written and read in one coordinate space.** The field that decides loadability must mean the same thing on both sides of the equality, or it must not be compared at all. | **true since M26.3 (D-17.1, 2026-12-01)** — the derived field left the equality instead of being reconciled: `token_start` is no longer compared, rows and fingerprint are, and the rebase that moved positions in the server's own space no longer decides loadability. T-10 guards it. The stale wording below is kept as the record of what was wrong — the writer stores the session's spans (`kv_vision_section_write`, ds4_server.c:11824, from `ds4_session_active_image_identity`) and the verifier compares them against the request's (`ds4_server.c:11888-11893`), while the live tier *overwrites* the request's positions from the session and checks only rows and fingerprint (`ds4_session_rebase_vision_state`, ds4.c:79053-79065). Two spaces, one equality |
+| I-15 | **The conversation id is an index, not the rule.** The resume path never consults it; a wrong or missing id costs a missed retirement, never a wrong load. | §18, and T-14's fail-closed cases |
+| I-16 | **Retirement is idempotent and row-safe.** Retiring a manifest never unlinks a range another manifest names, and retiring the same manifest twice frees bytes the first time only. | §18, T-14 |
+| I-17 | **The bill is the disk.** A claim stands for bytes this store owns on disk; a claim whose file is gone is a bug, not a margin. | §20 — `bytes_held`, the room check and the eviction order all read that number, so an untrue bill is an untrue eviction policy. T-14 asserts `bytes_held + manifests x KV_CONV_ID_TOTAL == directory bytes` |
 
 ## 13. Defects open today
 
@@ -788,6 +791,8 @@ stays on disk until eviction or the sweep retires it. One retirement primitive, 
 - **I-16 — retirement is idempotent and row-safe.** Retiring a manifest never unlinks a row range
   another manifest names, and retiring the same manifest twice frees bytes the first time only.
 
+**Amendment (2026-12-02, §20).** The rule as built freed the state and kept every range the head named, which left 80.88 GiB of unreachable bytes on a store at budget. §20 is the second half: a retired head loses the ranges only it names, the reconcile stops billing claims whose files are gone, and a reclaim pass spends the backlog the first half never touches.
+
 **Test (T-14, mock store, no GPU and no server stop).** Write one conversation's three frontiers
 (1024 / 2048 / 3072 tokens, a prefix chain) plus one forked frontier at 2560 tokens in the same id
 group. Assert the two shallower same-branch frontiers are retired (state segment gone, row ranges
@@ -795,7 +800,7 @@ still present and still named by a survivor), the forked frontier is **not** ret
 deepest same-branch frontier keeps its state. Mutate the predicate to pure-depth: the forked
 frontier must then be retired, and the test must go red.
 
-**Status 2026-12-01.** Built and landed (Part A the id trailer, Part B the retire rule), on the box as `b61732b6` (installed 2026-12-01 20:11:19, pid 52554). T-14 is in `tests/test_kvstore_near_tail.c` and forces the boot re-derive so the byte-prefix predicate -- not the store's donor mark -- is the decision under test; the pure-depth mutation goes red. Two defects were found and fixed while landing Part B: the byte-prefix compare had its operands swapped (it tested deeper-is-prefix-of-shallower, so the derive marked nothing), and the loader resurrected a retired head's state bytes after a rebuild (the manifest header still names the unlinked state) -- `kv_cache_reconcile_states` now checks each state claim against the disk before the bill. The boot sweep is budget-driven: with the store under budget it retires nothing, which is correct; the rule fires on the next store that crosses the budget.
+**Status 2026-12-01, amended 2026-12-02 by §20.** Built and landed (Part A the id trailer, Part B the retire rule), on the box as `b61732b6` (installed 2026-12-01 20:11:19, pid 52554). T-14 is in `tests/test_kvstore_near_tail.c` and forces the boot re-derive so the byte-prefix predicate -- not the store's donor mark -- is the decision under test; the pure-depth mutation goes red. Two defects were found and fixed while landing Part B: the byte-prefix compare had its operands swapped (it tested deeper-is-prefix-of-shallower, so the derive marked nothing), and the loader resurrected a retired head's state bytes after a rebuild (the manifest header still names the unlinked state) -- `kv_cache_reconcile_states` now checks each state claim against the disk before the bill. The boot sweep is budget-driven: with the store under budget it retires nothing, which is correct; the rule fires on the next store that crosses the budget.
 
 ---
 
@@ -862,6 +867,64 @@ other than the one the poisoned manifest hid.
 reason: an envelope byte that every writer copies from `fill_header` and every reader interprets
 differently. Any new writer of a published header takes the version byte with it, and any new section
 appended to the trailer moves *both* end-relative lookups of every section before it.
+
+---
+
+## 20. The retire rule's second half, and the bill that carried bytes the disk did not hold (2026-12-02)
+
+§18 freed a superseded head's **state** and kept every row range it named,
+reference-counted. That was right about the shared ranges and wrong about the rest: a
+head with no state can never load, so a range that **no other manifest names** behind it
+is not a fallback, it is unreachable bytes.
+
+**Measured on the live store, 2026-12-02 09:50** (351 manifests, 629 segments, read with
+the reader's own index rules): **169 manifests had no state and still named 80.88 GiB of
+ranges nothing else named** — 34 % of a store pinned at its 240 GiB budget, which in the
+same window evicted 368 whole checkpoints on 1201 and 49 on 1202. Retirement itself had
+freed 18.90 GiB of states. The waste was larger than the win.
+
+**The rule, as amended.**
+- **At retirement** (`kv_manifest_retire_state`): unlink the state, then unlink every
+  range the retiring head names that no other manifest names. A range another manifest
+  names stays (I-16 unchanged). A range whose unlink fails for a reason other than
+  `ENOENT` keeps both its file and its claim.
+- **`ENOENT` drops the claim.** The index can name a range the carry rewrite replaced —
+  the donor's frontier range is rewritten under a new name and the old file goes — and
+  until now a retired head billed bytes the disk did not hold.
+- **Across every rebuild** (`kv_cache_reconcile_states`): the manifest header on disk
+  still lists what was unlinked and the loader trusts it, so the reconcile drops range
+  claims for a manifest that has **no** state. A manifest that still has its state is
+  left alone on purpose: there a missing range is a hard load miss, and shortening the
+  coverage list would turn a miss into a resume with a hole in the rows. That is the
+  same trust that produced the state-side fix, and the same answer.
+- **The backlog** (`kv_cache_free_unreachable`, run at the top of every evict pass after
+  the boot re-derive): heads the rule retired *before* this change have no state, so
+  retirement returns early for them and their exclusive ranges would never be freed.
+  The pass unlinks the ranges named only by a stateless manifest, which is why the
+  80.88 GiB comes back on the first write that needs room rather than never.
+
+**New invariant.** **I-17 — the bill is the disk.** A claim stands for bytes this store
+owns on disk; a claim whose file is gone is a bug, not a margin. The store's whole
+budget logic (`bytes_held`, the room check, the eviction order) reads that number, so an
+untrue bill is an untrue eviction policy.
+
+**Test (T-14, extended).** Four checkpoints (1024 / 2048 / 3072 / a 2560 fork), the
+budget set to owe exactly the two shallower states, and the boot re-derive forced. The
+case snapshots which ranges the inventory names once and which more than once **before**
+the evict, then asserts after it: the exclusive ranges are gone from disk, every shared
+range is present, the retired entries keep only the shared ones, and
+`bytes_held + 4 × KV_CONV_ID_TOTAL == directory bytes` — the equality is exact, and the
+only thing the bill does not carry is a manifest's 52-byte id trailer (`kv_cache_bill`
+sizes a manifest at header + text + index). Then the case simulates the upgraded store:
+it unlinks the deepest head's state behind the inventory's back, rebuilds, and requires
+the reclaim pass to free that head's exclusive ranges and leave every shared one.
+**Three mutations, three reds:** no range unlink at retirement → the exclusive-range
+assertion; no range reconcile → the bill equality; reclaim pass disabled → the
+freed-bytes assertion.
+
+**What the box owes this change.** A restart and one frontier write that needs room. The
+observable is `kv cache ranges reclaimed ranges=N freed=X MiB` and a `du` of the store
+that falls by roughly the exclusive bytes of the heads it retires.
 
 ---
 

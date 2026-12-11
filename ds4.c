@@ -2146,7 +2146,77 @@ bool ds4_log_is_tty(FILE *fp) {
     return fd >= 0 && isatty(fd) != 0;
 }
 
-static void ds4_vlog(FILE *fp, ds4_log_type type, const char *fmt, va_list ap) {
+/* The one threshold. Resolved once at startup from --log-level / DS4_LOG_LEVEL and
+ * read here; no getenv call in a request path. Default INFO is the operator's ask,
+ * and it is a behavior change on purpose: the live log was 67% chunk progress. */
+static ds4_log_level ds4_log_threshold = DS4_LOG_LVL_INFO;
+
+bool ds4_log_enabled(ds4_log_level level) {
+    if (level < DS4_LOG_LVL_ERROR || level >= DS4_LOG_LVL_COUNT) return true;
+    return level <= ds4_log_threshold;
+}
+
+void ds4_log_set_level(ds4_log_level level) {
+    if (level < DS4_LOG_LVL_ERROR || level >= DS4_LOG_LVL_COUNT) return;
+    ds4_log_threshold = level;
+}
+
+ds4_log_level ds4_log_get_level(void) {
+    return ds4_log_threshold;
+}
+
+static int ds4_log_level_match(const char *text, const char *name) {
+    const size_t n = strlen(name);
+    for (size_t i = 0; i < n; i++)
+        if (tolower((unsigned char)text[i]) != tolower((unsigned char)name[i]))
+            return 0;
+    return text[n] == '\0';
+}
+
+bool ds4_log_level_parse(const char *text, ds4_log_level *out) {
+    if (!text) return false;
+    /* "warning" and "err" are accepted because they are what people type; the
+     * printed name is always the canonical one below. */
+    if (ds4_log_level_match(text, "error") || ds4_log_level_match(text, "err") ||
+        ds4_log_level_match(text, "fatal")) {
+        if (out) *out = DS4_LOG_LVL_ERROR;
+        return true;
+    }
+    if (ds4_log_level_match(text, "warn") || ds4_log_level_match(text, "warning")) {
+        if (out) *out = DS4_LOG_LVL_WARN;
+        return true;
+    }
+    if (ds4_log_level_match(text, "info") || ds4_log_level_match(text, "notice")) {
+        if (out) *out = DS4_LOG_LVL_INFO;
+        return true;
+    }
+    if (ds4_log_level_match(text, "debug") || ds4_log_level_match(text, "verbose")) {
+        if (out) *out = DS4_LOG_LVL_DEBUG;
+        return true;
+    }
+    if (ds4_log_level_match(text, "trace") || ds4_log_level_match(text, "all")) {
+        if (out) *out = DS4_LOG_LVL_TRACE;
+        return true;
+    }
+    return false;
+}
+
+const char *ds4_log_level_name(ds4_log_level level) {
+    switch (level) {
+        case DS4_LOG_LVL_ERROR: return "ERROR";
+        case DS4_LOG_LVL_WARN:  return "WARN";
+        case DS4_LOG_LVL_INFO:  return "INFO";
+        case DS4_LOG_LVL_DEBUG: return "DEBUG";
+        case DS4_LOG_LVL_TRACE: return "TRACE";
+        default:                return "INFO";
+    }
+}
+
+static void ds4_vlog(FILE *fp, ds4_log_type type, ds4_log_level level,
+                     const char *fmt, va_list ap) {
+    /* The gate. Everything that reached here from a levelled caller is filtered by
+     * one comparison, which is the whole point of the change. */
+    if (!ds4_log_enabled(level)) return;
     const bool colorize = type != DS4_LOG_DEFAULT && ds4_log_is_tty(fp);
     if (colorize) fputs(ds4_log_color_code(type), fp);
     vfprintf(fp, fmt, ap);
@@ -2156,7 +2226,15 @@ static void ds4_vlog(FILE *fp, ds4_log_type type, const char *fmt, va_list ap) {
 void ds4_log(FILE *fp, ds4_log_type type, const char *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
-    ds4_vlog(fp, type, fmt, ap);
+    ds4_vlog(fp, type, DS4_LOG_LVL_INFO, fmt, ap);
+    va_end(ap);
+}
+
+void ds4_log_at(FILE *fp, ds4_log_type type, ds4_log_level level,
+                const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    ds4_vlog(fp, type, level, fmt, ap);
     va_end(ap);
 }
 
@@ -7280,6 +7358,26 @@ static bool g_qwen4_rope_yarn = false;
  * _compute_yarn_parameters with beta_fast 32 / beta_slow 1), the model card's
  * recipe for prompts beyond 262k tokens; it costs some quality on short text,
  * so it stays off unless asked for. */
+/* The rope frame this process actually computed: the 32 inverse frequencies, the
+ * mscale, the native context and whether YaRN is applied. KV rows are only
+ * meaningful under the frame that produced them, and a checkpoint header has no
+ * room for a factor, so the store keys on a digest of exactly these bytes.
+ * Owner ruling 2026-11-26: the frame belongs in the checkpoint metadata, because
+ * a YaRN-2.0 file and a native file are otherwise byte-identical to any reader. */
+size_t ds4_qwen4_rope_frame_bytes(uint8_t *buf, size_t cap) {
+    const size_t need = sizeof(g_qwen4_rope_freq) + sizeof(float) + sizeof(uint32_t) + 1u;
+    if (!buf || cap < need) return 0;
+    size_t n = 0;
+    memcpy(buf + n, g_qwen4_rope_freq, sizeof(g_qwen4_rope_freq));
+    n += sizeof(g_qwen4_rope_freq);
+    float ms = g_qwen4_rope_mscale;
+    memcpy(buf + n, &ms, sizeof(ms)); n += sizeof(ms);
+    uint32_t nc = g_qwen4_native_ctx;
+    memcpy(buf + n, &nc, sizeof(nc)); n += sizeof(nc);
+    buf[n++] = g_qwen4_rope_yarn ? 1u : 0u;
+    return n;
+}
+
 static void qwen4_rope_configure(uint32_t native_ctx) {
     const uint32_t n_rot = DS4_N_ROT, half = n_rot / 2u;
     const double base = DS4_ROPE_FREQ_BASE;
@@ -65995,6 +66093,149 @@ static uint64_t qwen4_payload_tensor_bytes(uint32_t rows, uint32_t mtp_rows, boo
     return bytes;
 }
 
+/* M25 compartments: the payload splits on the branch the writer already makes.
+ * Everything fixed-size (the predictor tail row, every linear layer's state and
+ * conv history, the PLE conv history and n-gram context, the mRoPE delta) is the
+ * state segment; everything sized by a row count (the four attention tensors and
+ * the position rows) is a row segment.  A row range must start on the 4-token
+ * compressed block, because a pooled block key is written per four rows and
+ * floor(end/4) - floor(start/4) would otherwise disagree with floor((end-start)/4). */
+static uint64_t qwen4_payload_row_bytes(uint32_t rows) {
+    uint64_t bytes = 0;
+    for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
+        if (ds4_qwen4_layer_is_linear(il)) continue;
+        bytes += 2u * qwen4_payload_kv_bytes(rows) + qwen4_payload_ik_bytes(rows) +
+                 qwen4_payload_block_key_bytes(rows);
+    }
+    return bytes + (uint64_t)rows * 16u;
+}
+
+/* One range as the writer actually clips it.  The predictor block holds only
+ * mtp_rows, so the range that covers the frontier row writes one row less than a
+ * plain count says, and every other range reduces to qwen4_payload_row_bytes().
+ * The reader of a row segment validates against this, so a segment whose stored
+ * length is anything else is a miss rather than a short read into the next tensor. */
+static uint64_t qwen4_payload_row_bytes_range(uint32_t rows, uint32_t mtp_rows,
+                                              uint32_t row_start, uint32_t row_end) {
+    uint64_t bytes = 0;
+    for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
+        if (ds4_qwen4_layer_is_linear(il)) continue;
+        const uint32_t n = ds4_qwen4_layer_is_nextn(il) ? mtp_rows : rows;
+        const uint32_t start = row_start > n ? n : row_start;
+        const uint32_t end = row_end > n ? n : row_end;
+        if (end <= start) continue;
+        bytes += 2u * qwen4_payload_kv_bytes(end - start) +
+                 qwen4_payload_ik_bytes(end - start) +
+                 qwen4_payload_block_key_bytes(end - start);
+    }
+    return bytes + (row_end > row_start ? (uint64_t)(row_end - row_start) * 16u : 0u);
+}
+
+/* The state segment's own body: the two predictor fields, the pending trunk row
+ * when it is present, every linear layer, and the PLE and mRoPE context.  It is
+ * written as one grouped run, so it is NOT the whole payload minus a row count --
+ * the whole payload interleaves the two sides layer by layer, and the predictor
+ * block is sized by its own row count.  The split therefore covers the same bytes
+ * in a different order, and the acceptance is that a session rebuilt from the
+ * segments writes the whole payload again, not that the files concatenate to it. */
+static uint64_t qwen4_payload_state_bytes(bool tail) {
+    uint64_t bytes = 2u * sizeof(uint32_t);   /* canonical mtp_rows, tail present */
+    if (tail) bytes += (uint64_t)DS4_N_EMBD * DS4_N_HC * sizeof(float);
+    for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
+        if (!ds4_qwen4_layer_is_linear(il)) continue;
+        bytes += qwen4_payload_lin_state_bytes() + qwen4_payload_lin_hist_bytes();
+    }
+    bytes += qwen4_payload_ple_hist_bytes();
+    bytes += (uint64_t)DS4_MAX_PLE_NGRAM * sizeof(uint32_t);
+    return bytes + sizeof(uint32_t);          /* mrope delta */
+}
+
+/* A row segment's start must sit on the 4-token compressed block, because a pooled
+ * block key is written per four rows and floor(end/4) - floor(start/4) would
+ * otherwise disagree with floor((end-start)/4).  The end may stay unaligned only at
+ * the checkpoint's own frontier, which is what the whole-payload write and the last
+ * segment both use: a real conversation stops at any row count, and floor of the
+ * total is exactly what the whole payload holds. */
+static bool qwen4_payload_row_range_ok(uint32_t rows_total, uint32_t row_start, uint32_t row_end) {
+    return row_start <= row_end && row_end <= rows_total &&
+           row_start % 4u == 0u && (row_end % 4u == 0u || row_end == rows_total);
+}
+
+/* One payload body.  with_state selects the grouped fixed-size part, which the
+ * whole-payload writer and the state segment both write and a row segment never
+ * does: a row segment holds only its own range, so a checkpoint's segments cover
+ * every payload byte exactly once. */
+static int qwen4_payload_write_body(ds4_session *s, FILE *fp, uint8_t *buf,
+                                    uint32_t row_start, uint32_t row_end,
+                                    bool with_state,
+                                    char *err, size_t errlen) {
+    ds4_qwen4_gpu_graph *g = &s->qwen4_graph;
+    const uint32_t rows = (uint32_t)s->checkpoint.len;
+    const bool tail = g->mtp_R && rows && g->mtp_tail_valid &&
+        g->mtp_tail_pos == rows - 1u && g->mtp_pos >= rows - 1u;
+    const uint32_t mtp_rows = tail ? rows - 1u : 0u;
+    if (!qwen4_payload_row_range_ok(rows, row_start, row_end)) {
+        payload_set_err(err, errlen, "Qwen3.8 payload row segment start is not on a block boundary");
+        return 1;
+    }
+    const bool want_state = with_state;
+    int rc = 0;
+    if (want_state) {
+        if (rc == 0) rc = payload_write_u32(fp, mtp_rows, err, errlen);
+        if (rc == 0) rc = payload_write_u32(fp, tail ? 1u : 0u, err, errlen);
+        if (rc == 0 && tail) rc = payload_write_tensor_span(fp, g->mtp_tail_R, 0,
+            (uint64_t)DS4_N_EMBD * DS4_N_HC * sizeof(float), buf, DS4_SESSION_IO_CHUNK, err, errlen);
+    }
+    for (uint32_t il = 0; rc == 0 && il < DS4_N_LAYER; il++) {
+        if (ds4_qwen4_layer_is_linear(il)) {
+            if (!want_state) continue;
+            rc = payload_write_tensor_span(fp, g->layer_lin_state[il], 0, qwen4_payload_lin_state_bytes(),
+                                           buf, DS4_SESSION_IO_CHUNK, err, errlen);
+            if (rc == 0) {
+                rc = payload_write_tensor_span(fp, g->layer_lin_hist[il], 0, qwen4_payload_lin_hist_bytes(),
+                                               buf, DS4_SESSION_IO_CHUNK, err, errlen);
+            }
+            continue;
+        }
+        const uint32_t n = ds4_qwen4_layer_is_nextn(il) ? mtp_rows : rows;
+        const uint32_t start = row_start > n ? n : row_start;
+        const uint32_t end = row_end > n ? n : row_end;
+        if (end <= start) continue;
+        rc = payload_write_tensor_span(fp, g->layer_k_cache[il],
+                                       (uint64_t)start * DS4_N_HEAD_KV * DS4_N_HEAD_DIM * 2u,
+                                       qwen4_payload_kv_bytes(end - start),
+                                       buf, DS4_SESSION_IO_CHUNK, err, errlen);
+        if (rc == 0) rc = payload_write_tensor_span(fp, g->layer_v_cache[il],
+                                                    (uint64_t)start * DS4_N_HEAD_KV * DS4_N_HEAD_DIM * 2u,
+                                                    qwen4_payload_kv_bytes(end - start),
+                                                    buf, DS4_SESSION_IO_CHUNK, err, errlen);
+        if (rc == 0) rc = payload_write_tensor_span(fp, g->layer_ik_cache[il],
+                                                    (uint64_t)start * DS4_N_INDEXER_HEAD_DIM * sizeof(float),
+                                                    qwen4_payload_ik_bytes(end - start),
+                                                    buf, DS4_SESSION_IO_CHUNK, err, errlen);
+        if (rc == 0) rc = payload_write_tensor_span(fp, g->layer_block_key[il],
+                                                    (uint64_t)(start / 4u) * DS4_N_INDEXER_HEAD_DIM * 2u,
+                                                    qwen4_payload_block_key_bytes(end - start),
+                                                    buf, DS4_SESSION_IO_CHUNK, err, errlen);
+    }
+    if (want_state) {
+        if (rc == 0) {
+            rc = payload_write_tensor_span(fp, g->ple_hist, 0, qwen4_payload_ple_hist_bytes(),
+                                           buf, DS4_SESSION_IO_CHUNK, err, errlen);
+        }
+        for (uint32_t i = 0; rc == 0 && i < DS4_MAX_PLE_NGRAM; i++) {
+            rc = payload_write_u32(fp, (uint32_t)g->ple_prev[i], err, errlen);
+        }
+        if (rc == 0) rc = payload_write_u32(fp, (uint32_t)g->mrope_delta, err, errlen);
+    }
+    if (rc == 0 && row_end > row_start) {
+        rc = payload_write_tensor_span(fp, g->pos3, (uint64_t)row_start * 16u,
+                                       (uint64_t)(row_end - row_start) * 16u,
+                                       buf, DS4_SESSION_IO_CHUNK, err, errlen);
+    }
+    return rc;
+}
+
 static int qwen4_session_save_payload(ds4_session *s, FILE *fp, char *err, size_t errlen) {
     if (!s->qwen4_graph_ready || s->qwen4_rewound ||
         s->qwen4_graph.pos != (uint32_t)s->checkpoint.len) {
@@ -66034,51 +66275,13 @@ static int qwen4_session_save_payload(ds4_session *s, FILE *fp, char *err, size_
     }
     if (payload_write_bytes(fp, s->logits, (uint64_t)DS4_N_VOCAB * sizeof(float), err, errlen) != 0) return 1;
     uint8_t *buf = xmalloc(DS4_SESSION_IO_CHUNK);
-    int rc = 0;
-    const bool tail = g->mtp_R && rows && g->mtp_tail_valid &&
-        g->mtp_tail_pos == rows - 1u && g->mtp_pos >= rows - 1u;
-    const uint32_t mtp_rows = tail ? rows - 1u : 0u;
-    if (g->mtp_R && rows && !tail) {
+    if (g->mtp_R && rows &&
+        !(g->mtp_tail_valid && g->mtp_tail_pos == rows - 1u && g->mtp_pos >= rows - 1u)) {
         free(buf);
         payload_set_err(err, errlen, "Qwen3.8 predictor prefix requires replay before snapshot");
         return 1;
     }
-    if (rc == 0) rc = payload_write_u32(fp, mtp_rows, err, errlen);
-    if (rc == 0) rc = payload_write_u32(fp, tail ? 1u : 0u, err, errlen);
-    if (rc == 0 && tail) rc = payload_write_tensor_span(fp, g->mtp_tail_R, 0,
-        (uint64_t)DS4_N_EMBD * DS4_N_HC * sizeof(float), buf, DS4_SESSION_IO_CHUNK, err, errlen);
-    for (uint32_t il = 0; rc == 0 && il < DS4_N_LAYER; il++) {
-        if (ds4_qwen4_layer_is_linear(il)) {
-            rc = payload_write_tensor_span(fp, g->layer_lin_state[il], 0, qwen4_payload_lin_state_bytes(),
-                                           buf, DS4_SESSION_IO_CHUNK, err, errlen);
-            if (rc == 0) {
-                rc = payload_write_tensor_span(fp, g->layer_lin_hist[il], 0, qwen4_payload_lin_hist_bytes(),
-                                               buf, DS4_SESSION_IO_CHUNK, err, errlen);
-            }
-        } else {
-            const uint32_t n = ds4_qwen4_layer_is_nextn(il) ? mtp_rows : rows;
-            rc = payload_write_tensor_span(fp, g->layer_k_cache[il], 0, qwen4_payload_kv_bytes(n),
-                                           buf, DS4_SESSION_IO_CHUNK, err, errlen);
-            if (rc == 0) rc = payload_write_tensor_span(fp, g->layer_v_cache[il], 0, qwen4_payload_kv_bytes(n),
-                                                        buf, DS4_SESSION_IO_CHUNK, err, errlen);
-            if (rc == 0) rc = payload_write_tensor_span(fp, g->layer_ik_cache[il], 0, qwen4_payload_ik_bytes(n),
-                                                        buf, DS4_SESSION_IO_CHUNK, err, errlen);
-            if (rc == 0) rc = payload_write_tensor_span(fp, g->layer_block_key[il], 0, qwen4_payload_block_key_bytes(n),
-                                                        buf, DS4_SESSION_IO_CHUNK, err, errlen);
-        }
-    }
-    if (rc == 0) {
-        rc = payload_write_tensor_span(fp, g->ple_hist, 0, qwen4_payload_ple_hist_bytes(),
-                                       buf, DS4_SESSION_IO_CHUNK, err, errlen);
-    }
-    for (uint32_t i = 0; rc == 0 && i < DS4_MAX_PLE_NGRAM; i++) {
-        rc = payload_write_u32(fp, (uint32_t)g->ple_prev[i], err, errlen);
-    }
-    if (rc == 0) rc = payload_write_u32(fp, (uint32_t)g->mrope_delta, err, errlen);
-    if (rc == 0) {
-        rc = payload_write_tensor_span(fp, g->pos3, 0, (uint64_t)rows * 16u,
-                                       buf, DS4_SESSION_IO_CHUNK, err, errlen);
-    }
+    int rc = qwen4_payload_write_body(s, fp, buf, 0u, rows, true, err, errlen);
     free(buf);
     return rc;
 }
@@ -66211,6 +66414,243 @@ static int qwen4_session_load_payload(ds4_session *s, FILE *fp, const uint32_t *
     s->qwen4_rewound = false;
     return 0;
 }
+
+/* The state half of a payload: header, token list, logits, and every fixed-size
+ * tensor, validated against exactly that many remaining bytes, so a state segment
+ * with row bytes appended to it is refused rather than half-read.  The session's
+ * checkpoint becomes valid here, because the state segment carries the token list;
+ * the rows are still missing until every range of [0, rows) has been loaded.
+ * h[] receives the header plus the two predictor fields the row loader needs,
+ * which is why this reads the segment's own bytes rather than a borrowed header. */
+static int qwen4_session_load_state_payload(ds4_session *s, FILE *fp, uint64_t payload_bytes,
+                                            uint32_t *h, size_t h_count,
+                                            char *err, size_t errlen) {
+    if (!s->qwen4_graph_ready) {
+        payload_set_err(err, errlen, "Qwen3.8 graph is not ready for restore");
+        return 1;
+    }
+    if (h_count < DS4_QWEN4_PAYLOAD_HEADER_FIELDS) {
+        payload_set_err(err, errlen, "state payload header is too small");
+        return 1;
+    }
+    ds4_qwen4_gpu_graph *g = &s->qwen4_graph;
+    uint64_t remaining = payload_bytes;
+    uint32_t raw[DS4_SESSION_PAYLOAD_U32_FIELDS];
+    for (uint32_t i = 0; i < DS4_SESSION_PAYLOAD_U32_FIELDS; i++) {
+        if (payload_read_u32(fp, &raw[i], &remaining, err, errlen) != 0) return 1;
+    }
+    if (raw[0] != DS4_SESSION_PAYLOAD_MAGIC || raw[1] != DS4_SESSION_PAYLOAD_VERSION) {
+        payload_set_err(err, errlen, "unsupported session payload version");
+        return 1;
+    }
+    const bool legacy = raw[12] == DS4_QWEN4_PAYLOAD_V2;
+    if ((!legacy && raw[12] != DS4_QWEN4_PAYLOAD_TAG) || raw[8] != DS4_N_LAYER ||
+        raw[9] != DS4_N_HEAD_DIM || raw[10] != DS4_N_INDEXER_HEAD_DIM ||
+        raw[11] != DS4_N_VOCAB || raw[6] != DS4_N_EMBD * DS4_N_HC) {
+        payload_set_err(err, errlen, "KV checkpoint was written by a different model family or shape");
+        return 1;
+    }
+    const uint32_t rows = raw[7];
+    if (rows > g->ctx_cap || rows > (uint32_t)s->ctx_size) {
+        payload_set_err(err, errlen, "KV checkpoint is longer than this session's context");
+        return 1;
+    }
+    token_vec new_checkpoint = {0};
+    for (uint32_t i = 0; i < rows; i++) {
+        uint32_t tok;
+        if (payload_read_u32(fp, &tok, &remaining, err, errlen) != 0) {
+            token_vec_free(&new_checkpoint);
+            return 1;
+        }
+        if (tok >= DS4_N_VOCAB) {
+            token_vec_free(&new_checkpoint);
+            payload_set_err(err, errlen, "KV checkpoint token id is outside the vocabulary");
+            return 1;
+        }
+        token_vec_push(&new_checkpoint, (int)tok);
+    }
+    if (payload_read_bytes(fp, s->logits, (uint64_t)DS4_N_VOCAB * sizeof(float), &remaining, err, errlen) != 0) {
+        token_vec_free(&new_checkpoint);
+        return 1;
+    }
+    /* The predictor prefix sits behind the token list and the logits row, and it is
+     * read in place, the way the whole-payload reader reads it: the row segments
+     * need these two values, and the state body that follows must be read from the
+     * position it was written, which is right after them.  An earlier version peeked
+     * the two fields and rewound to BEFORE them, so every body read -- and the
+     * ple_prev the n-gram check validates -- landed 8 bytes early, inside the
+     * ple_hist floats, and every compartment load was refused on a value the
+     * writer never wrote. */
+    uint32_t mtp_rows = 0, tail = 0;
+    int rc = 0;
+    if (rc == 0) rc = payload_read_u32(fp, &mtp_rows, &remaining, err, errlen);
+    if (rc == 0 && !legacy) rc = payload_read_u32(fp, &tail, &remaining, err, errlen);
+    if (rc == 0 && (mtp_rows > rows || tail > 1u ||
+                    (tail && (!rows || mtp_rows != rows - 1u || !g->mtp_tail_R)) ||
+                    (!tail && !legacy && mtp_rows != 0u))) {
+        payload_set_err(err, errlen, "KV checkpoint predictor prefix or pending row is invalid");
+        rc = 1;
+    }
+    /* The two predictor fields above were just consumed, so what remains of the
+     * state segment is the grouped body without them -- the same subtraction the
+     * whole-payload reader makes against tensor_bytes. */
+    if (rc == 0 && remaining != qwen4_payload_state_bytes(tail != 0) - 2u * sizeof(uint32_t)) {
+        payload_set_err(err, errlen, "Qwen3.8 checkpoint state length does not match its layout");
+        rc = 1;
+    }
+    if (rc == 0 && ds4_gpu_synchronize() == 0) {
+        payload_set_err(err, errlen, "failed to synchronize accelerator before Qwen3.8 restore");
+        rc = 1;
+    }
+    /* From the first tensor write onward, failure must leave no reusable checkpoint.
+     * Verifier snapshots belong to the old transcript, even at the same row. */
+    s->checkpoint_valid = false;
+    s->mtp_draft_valid = false;
+    s->glm_mtp_have = 0;
+    s->glm_mtp_have2 = false;
+    g->snap_valid = g->snap2_valid = g->snap0_valid = false;
+    g->mtp_tail_valid = g->mtp_tail_cached = false;
+    g->mtp_last_rows = 0;
+    uint8_t *buf = xmalloc(DS4_SESSION_IO_CHUNK);
+    if (rc == 0 && tail) rc = payload_read_tensor_span(fp, g->mtp_tail_R, 0,
+        (uint64_t)DS4_N_EMBD * DS4_N_HC * sizeof(float), buf, DS4_SESSION_IO_CHUNK, &remaining, err, errlen);
+    for (uint32_t il = 0; rc == 0 && il < DS4_N_LAYER; il++) {
+        if (!ds4_qwen4_layer_is_linear(il)) continue;
+        rc = payload_read_tensor_span(fp, g->layer_lin_state[il], 0, qwen4_payload_lin_state_bytes(),
+                                      buf, DS4_SESSION_IO_CHUNK, &remaining, err, errlen);
+        if (rc == 0) {
+            rc = payload_read_tensor_span(fp, g->layer_lin_hist[il], 0, qwen4_payload_lin_hist_bytes(),
+                                          buf, DS4_SESSION_IO_CHUNK, &remaining, err, errlen);
+        }
+    }
+    if (rc == 0) {
+        rc = payload_read_tensor_span(fp, g->ple_hist, 0, qwen4_payload_ple_hist_bytes(),
+                                      buf, DS4_SESSION_IO_CHUNK, &remaining, err, errlen);
+    }
+    for (uint32_t i = 0; rc == 0 && i < DS4_MAX_PLE_NGRAM; i++) {
+        uint32_t v;
+        rc = payload_read_u32(fp, &v, &remaining, err, errlen);
+        if (rc == 0 && v >= DS4_N_VOCAB) {
+            payload_set_err(err, errlen, "KV checkpoint n-gram history is outside the vocabulary");
+            rc = 1;
+        }
+        if (rc == 0) g->ple_prev[i] = (int)v;
+    }
+    if (rc == 0) {
+        uint32_t v;
+        rc = payload_read_u32(fp, &v, &remaining, err, errlen);
+        if (rc == 0) g->mrope_delta = (int32_t)v;
+    }
+    free(buf);
+    if (rc != 0) {
+        token_vec_free(&new_checkpoint);
+        qwen4_graph_reset(g);
+        s->checkpoint.len = 0;
+        return 1;
+    }
+    g->pos = rows;
+    /* V2 lacks the pending trunk row. An MTP-enabled session rebuilds its
+     * predictor on first use, just as it does for a plain V3 checkpoint. */
+    g->mtp_pos = legacy ? 0u : mtp_rows;
+    g->mtp_tail_valid = tail != 0;
+    g->mtp_tail_pos = rows ? rows - 1u : 0u;
+    g->mtp_tail_cached = false;
+    token_vec_free(&s->checkpoint);
+    s->checkpoint = new_checkpoint;
+    s->checkpoint_valid = true;
+    s->qwen4_rewound = false;
+    h[0] = raw[0]; h[1] = raw[1]; h[2] = raw[2]; h[3] = raw[3];
+    h[4] = raw[4]; h[5] = raw[5]; h[6] = raw[6]; h[7] = raw[7];
+    h[8] = raw[8]; h[9] = raw[9]; h[10] = raw[10]; h[11] = raw[11]; h[12] = raw[12];
+    h[DS4_QWEN4_PAYLOAD_HEADER_MTP_ROWS] = mtp_rows;
+    h[DS4_QWEN4_PAYLOAD_HEADER_TAIL] = tail;
+    return 0;
+}
+
+/* One row segment: the attention rows and position rows of [row_start, row_end)
+ * for every non-linear layer, the same slice the writer produced for that range.
+ * The header comes from the state segment, because the MTP layer is sized by its
+ * own row count and the tail flag decides whether that count is legal.  A range
+ * that holds no MTP row writes nothing, exactly as the writer wrote nothing. */
+static int qwen4_session_load_rows_payload(ds4_session *s, FILE *fp, const uint32_t *h,
+                                           uint32_t row_start, uint32_t row_end,
+                                           uint64_t *remaining, char *err, size_t errlen) {
+    if (!s->qwen4_graph_ready) {
+        payload_set_err(err, errlen, "Qwen3.8 graph is not ready for restore");
+        return 1;
+    }
+    ds4_qwen4_gpu_graph *g = &s->qwen4_graph;
+    const uint32_t rows = h[7];
+    const bool legacy = h[12] == DS4_QWEN4_PAYLOAD_V2;
+    if ((!legacy && h[12] != DS4_QWEN4_PAYLOAD_TAG) || h[8] != DS4_N_LAYER || h[9] != DS4_N_HEAD_DIM ||
+        h[10] != DS4_N_INDEXER_HEAD_DIM || h[11] != DS4_N_VOCAB || h[6] != DS4_N_EMBD * DS4_N_HC) {
+        payload_set_err(err, errlen, "KV checkpoint was written by a different model family or shape");
+        return 1;
+    }
+    if (rows > g->ctx_cap || rows > (uint32_t)s->ctx_size) {
+        payload_set_err(err, errlen, "KV checkpoint is longer than this session's context");
+        return 1;
+    }
+    if (!qwen4_payload_row_range_ok(rows, row_start, row_end)) {
+        payload_set_err(err, errlen, "KV checkpoint row segment start is not on a block boundary");
+        return 1;
+    }
+    const uint32_t mtp_rows = h[DS4_QWEN4_PAYLOAD_HEADER_MTP_ROWS];
+    const uint32_t tail = h[DS4_QWEN4_PAYLOAD_HEADER_TAIL];
+    if (mtp_rows > rows || tail > 1u ||
+        (tail && (!rows || mtp_rows != rows - 1u || !g->mtp_tail_R)) ||
+        (!tail && !legacy && mtp_rows != 0u)) {
+        payload_set_err(err, errlen, "KV checkpoint predictor prefix or pending row is invalid");
+        return 1;
+    }
+    if (*remaining != qwen4_payload_row_bytes_range(rows, mtp_rows, row_start, row_end)) {
+        payload_set_err(err, errlen, "Qwen3.8 checkpoint row segment length does not match its range");
+        return 1;
+    }
+    if (ds4_gpu_synchronize() == 0) {
+        payload_set_err(err, errlen, "failed to synchronize accelerator before Qwen3.8 restore");
+        return 1;
+    }
+    uint8_t *buf = xmalloc(DS4_SESSION_IO_CHUNK);
+    int rc = 0;
+    for (uint32_t il = 0; rc == 0 && il < DS4_N_LAYER; il++) {
+        if (ds4_qwen4_layer_is_linear(il)) continue;
+        const uint32_t n = ds4_qwen4_layer_is_nextn(il) ? mtp_rows : rows;
+        const uint32_t start = row_start > n ? n : row_start;
+        const uint32_t end = row_end > n ? n : row_end;
+        if (end <= start) continue;
+        rc = payload_read_tensor_span(fp, g->layer_k_cache[il],
+                                      (uint64_t)start * DS4_N_HEAD_KV * DS4_N_HEAD_DIM * 2u,
+                                      qwen4_payload_kv_bytes(end - start),
+                                      buf, DS4_SESSION_IO_CHUNK, remaining, err, errlen);
+        if (rc == 0) rc = payload_read_tensor_span(fp, g->layer_v_cache[il],
+                                                   (uint64_t)start * DS4_N_HEAD_KV * DS4_N_HEAD_DIM * 2u,
+                                                   qwen4_payload_kv_bytes(end - start),
+                                                   buf, DS4_SESSION_IO_CHUNK, remaining, err, errlen);
+        if (rc == 0) rc = payload_read_tensor_span(fp, g->layer_ik_cache[il],
+                                                   (uint64_t)start * DS4_N_INDEXER_HEAD_DIM * sizeof(float),
+                                                   qwen4_payload_ik_bytes(end - start),
+                                                   buf, DS4_SESSION_IO_CHUNK, remaining, err, errlen);
+        if (rc == 0) rc = payload_read_tensor_span(fp, g->layer_block_key[il],
+                                                   (uint64_t)(start / 4u) * DS4_N_INDEXER_HEAD_DIM * 2u,
+                                                   qwen4_payload_block_key_bytes(end - start),
+                                                   buf, DS4_SESSION_IO_CHUNK, remaining, err, errlen);
+    }
+    if (rc == 0 && row_end > row_start) {
+        rc = payload_read_tensor_span(fp, g->pos3, (uint64_t)row_start * 16u,
+                                      (uint64_t)(row_end - row_start) * 16u,
+                                      buf, DS4_SESSION_IO_CHUNK, remaining, err, errlen);
+    }
+    free(buf);
+    if (rc != 0) {
+        qwen4_graph_reset(g);
+        s->checkpoint_valid = false;
+        s->checkpoint.len = 0;
+        return 1;
+    }
+    return 0;
+}
+
 #endif
 
 int ds4_session_save_payload(ds4_session *s, FILE *fp, char *err, size_t errlen) {
@@ -66561,6 +67001,184 @@ int ds4_session_save_payload(ds4_session *s, FILE *fp, char *err, size_t errlen)
     }
     free(buf);
     return rc;
+#endif
+}
+
+
+/* ---- Compartment payload API (M25).  The whole-payload path above is unchanged on
+ * disk: one state segment plus every row segment of [0, rows) concatenates to exactly
+ * the file ds4_session_save_payload writes, and the split readers rebuild a session
+ * from that same sequence.  Row ranges are half-open and land on the 4-token
+ * compressed block.  The state load hands back the header the row loads need. */
+uint64_t ds4_session_payload_row_bytes(uint32_t row_count) {
+#ifdef DS4_HAS_QWEN4_GPU
+    return qwen4_payload_row_bytes(row_count);
+#else
+    (void)row_count;
+    return 0;
+#endif
+}
+
+uint64_t ds4_session_payload_state_bytes(ds4_session *s) {
+    if (!s || s->distributed || !ds4_session_is_qwen4(s)) return 0;
+#ifdef DS4_HAS_QWEN4_GPU
+    if (!s->qwen4_graph_ready || !s->checkpoint_valid) return 0;
+    if (s->qwen4_rewound || s->qwen4_graph.pos != (uint32_t)s->checkpoint.len) return 0;
+    const ds4_qwen4_gpu_graph *g = &s->qwen4_graph;
+    const uint32_t rows = (uint32_t)s->checkpoint.len;
+    const bool tail = g->mtp_R && rows && g->mtp_tail_valid &&
+        g->mtp_tail_pos == rows - 1u && g->mtp_pos >= rows - 1u;
+    return (uint64_t)DS4_SESSION_PAYLOAD_U32_FIELDS * sizeof(uint32_t) +
+           (uint64_t)rows * sizeof(uint32_t) +
+           (uint64_t)DS4_N_VOCAB * sizeof(float) +
+           qwen4_payload_state_bytes(tail);
+#else
+    return 0;
+#endif
+}
+
+int ds4_session_save_state_payload(ds4_session *s, FILE *fp, char *err, size_t errlen) {
+    if (!s || !fp) {
+        payload_set_err(err, errlen, "invalid state payload save");
+        return 1;
+    }
+    if (!ds4_session_is_qwen4(s) || s->distributed) {
+        payload_set_err(err, errlen, "payload compartments require a local Qwen3.8 session");
+        return 1;
+    }
+#ifndef DS4_HAS_QWEN4_GPU
+    payload_set_err(err, errlen, "graph backend support is not compiled in");
+    return 1;
+#else
+    if (!s->qwen4_graph_ready || s->qwen4_rewound ||
+        s->qwen4_graph.pos != (uint32_t)s->checkpoint.len) {
+        payload_set_err(err, errlen, "Qwen3.8 snapshot requires sync or eval after rewind");
+        return 1;
+    }
+    ds4_qwen4_gpu_graph *g = &s->qwen4_graph;
+    const uint32_t rows = (uint32_t)s->checkpoint.len;
+    if (g->pos != rows) {
+        payload_set_err(err, errlen, "Qwen3.8 graph position does not match the checkpoint");
+        return 1;
+    }
+    if (g->mtp_R && rows &&
+        !(g->mtp_tail_valid && g->mtp_tail_pos == rows - 1u && g->mtp_pos >= rows - 1u)) {
+        payload_set_err(err, errlen, "Qwen3.8 predictor prefix requires replay before snapshot");
+        return 1;
+    }
+    if (ds4_gpu_synchronize() == 0) {
+        payload_set_err(err, errlen, "failed to synchronize accelerator before Qwen3.8 snapshot");
+        return 1;
+    }
+    uint32_t header[DS4_SESSION_PAYLOAD_U32_FIELDS] = {
+        DS4_SESSION_PAYLOAD_MAGIC,
+        DS4_SESSION_PAYLOAD_VERSION,
+        (uint32_t)s->ctx_size,
+        s->prefill_cap,
+        g->ctx_cap,
+        g->ctx_cap,
+        (uint32_t)(DS4_N_EMBD * DS4_N_HC),
+        rows,
+        DS4_N_LAYER,
+        DS4_N_HEAD_DIM,
+        DS4_N_INDEXER_HEAD_DIM,
+        DS4_N_VOCAB,
+        DS4_QWEN4_PAYLOAD_TAG,
+    };
+    for (uint32_t i = 0; i < DS4_SESSION_PAYLOAD_U32_FIELDS; i++) {
+        if (payload_write_u32(fp, header[i], err, errlen) != 0) return 1;
+    }
+    for (int i = 0; i < s->checkpoint.len; i++) {
+        if (payload_write_u32(fp, (uint32_t)s->checkpoint.v[i], err, errlen) != 0) return 1;
+    }
+    if (payload_write_bytes(fp, s->logits, (uint64_t)DS4_N_VOCAB * sizeof(float), err, errlen) != 0) return 1;
+    uint8_t *buf = xmalloc(DS4_SESSION_IO_CHUNK);
+    int rc = qwen4_payload_write_body(s, fp, buf, 0u, 0u, true, err, errlen);
+    free(buf);
+    return rc;
+#endif
+}
+
+int ds4_session_save_rows_payload(ds4_session *s, FILE *fp, uint32_t row_start, uint32_t row_end,
+                                  char *err, size_t errlen) {
+    if (!s || !fp) {
+        payload_set_err(err, errlen, "invalid row payload save");
+        return 1;
+    }
+    if (!ds4_session_is_qwen4(s) || s->distributed) {
+        payload_set_err(err, errlen, "payload compartments require a local Qwen3.8 session");
+        return 1;
+    }
+#ifndef DS4_HAS_QWEN4_GPU
+    payload_set_err(err, errlen, "graph backend support is not compiled in");
+    return 1;
+#else
+    if (!s->qwen4_graph_ready || s->qwen4_rewound ||
+        s->qwen4_graph.pos != (uint32_t)s->checkpoint.len) {
+        payload_set_err(err, errlen, "Qwen3.8 snapshot requires sync or eval after rewind");
+        return 1;
+    }
+    const uint32_t rows = (uint32_t)s->checkpoint.len;
+    if (!qwen4_payload_row_range_ok(rows, row_start, row_end)) {
+        payload_set_err(err, errlen, "Qwen3.8 row segment start is not on a block boundary");
+        return 1;
+    }
+    if (row_end == row_start) return 0;
+    if (ds4_gpu_synchronize() == 0) {
+        payload_set_err(err, errlen, "failed to synchronize accelerator before Qwen3.8 snapshot");
+        return 1;
+    }
+    uint8_t *buf = xmalloc(DS4_SESSION_IO_CHUNK);
+    int rc = qwen4_payload_write_body(s, fp, buf, row_start, row_end, false, err, errlen);
+    free(buf);
+    return rc;
+#endif
+}
+
+int ds4_session_load_state_payload(ds4_session *s, FILE *fp, uint64_t payload_bytes,
+                                   uint32_t *h, size_t h_count, char *err, size_t errlen) {
+    if (!s || !fp || !h || h_count < DS4_QWEN4_PAYLOAD_HEADER_FIELDS) {
+        payload_set_err(err, errlen, "invalid state payload load");
+        return 1;
+    }
+    if (s->distributed) {
+        payload_set_err(err, errlen, "payload compartments do not support distributed sessions");
+        return 1;
+    }
+    if (!ds4_session_is_qwen4(s)) {
+        payload_set_err(err, errlen, "payload compartments require a Qwen3.8 session");
+        return 1;
+    }
+#ifndef DS4_HAS_QWEN4_GPU
+    payload_set_err(err, errlen, "graph backend support is not compiled in");
+    return 1;
+#else
+    return qwen4_session_load_state_payload(s, fp, payload_bytes, h, h_count, err, errlen);
+#endif
+}
+
+int ds4_session_load_rows_payload(ds4_session *s, FILE *fp, uint64_t payload_bytes,
+                                  const uint32_t *h, size_t h_count,
+                                  uint32_t row_start, uint32_t row_end,
+                                  char *err, size_t errlen) {
+    if (!s || !fp || !h || h_count < DS4_QWEN4_PAYLOAD_HEADER_FIELDS) {
+        payload_set_err(err, errlen, "invalid row payload load");
+        return 1;
+    }
+    if (s->distributed) {
+        payload_set_err(err, errlen, "payload compartments do not support distributed sessions");
+        return 1;
+    }
+    if (!ds4_session_is_qwen4(s)) {
+        payload_set_err(err, errlen, "payload compartments require a Qwen3.8 session");
+        return 1;
+    }
+#ifndef DS4_HAS_QWEN4_GPU
+    payload_set_err(err, errlen, "graph backend support is not compiled in");
+    return 1;
+#else
+    uint64_t remaining = payload_bytes;
+    return qwen4_session_load_rows_payload(s, fp, h, row_start, row_end, &remaining, err, errlen);
 #endif
 }
 
@@ -79099,6 +79717,81 @@ bool ds4_session_rebase_vision_state(const ds4_session *s,
 
 bool ds4_session_has_vision_state(const ds4_session *s) {
     return s && (s->checkpoint_image_count != 0 || s->sync_image_count != 0);
+}
+
+size_t ds4_session_checkpoint_image_count(const ds4_session *s) {
+    return (s && s->checkpoint_valid) ? s->checkpoint_image_count : 0;
+}
+
+bool ds4_session_checkpoint_image_span(const ds4_session *s, size_t i,
+                                       uint32_t *token_start,
+                                       uint32_t *token_count) {
+    if (!s || !s->checkpoint_valid || i >= s->checkpoint_image_count)
+        return false;
+    if (token_start) *token_start = s->checkpoint_images[i].token_start;
+    if (token_count) *token_count = s->checkpoint_images[i].token_count;
+    return true;
+}
+
+/* Identity of the images that condition the session's KV *right now*: the
+ * in-flight sync set while a sync is running (the checkpoint set is not yet
+ * rewritten), the checkpoint set otherwise.  A disk store must describe what
+ * the payload actually contains, and during a prefill progress callback the
+ * checkpoint set is the previous turn's. */
+size_t ds4_session_active_image_count(const ds4_session *s) {
+    if (!s) return 0;
+    if (s->sync_images) return s->sync_image_count;
+    return s->checkpoint_valid ? s->checkpoint_image_count : 0;
+}
+
+bool ds4_session_active_image_identity(const ds4_session *s, size_t i,
+                                       uint32_t *token_start,
+                                       uint32_t *token_count,
+                                       uint8_t fingerprint[32]) {
+    if (!s) return false;
+    if (s->sync_images) {
+        if (i >= s->sync_image_count) return false;
+        const ds4_vision_span *sp = &s->sync_images[i];
+        if (token_start) *token_start = sp->token_start;
+        if (token_count) *token_count = sp->embedding.token_count;
+        if (fingerprint)
+            memcpy(fingerprint, sp->embedding.fingerprint,
+                   sizeof(sp->embedding.fingerprint));
+        return true;
+    }
+    if (!s->checkpoint_valid || i >= s->checkpoint_image_count) return false;
+    if (token_start) *token_start = s->checkpoint_images[i].token_start;
+    if (token_count) *token_count = s->checkpoint_images[i].token_count;
+    if (fingerprint)
+        memcpy(fingerprint, s->checkpoint_images[i].fingerprint,
+               sizeof(s->checkpoint_images[i].fingerprint));
+    return true;
+}
+
+/* Adopt an externally authenticated image identity as the session's vision
+ * state, without touching the KV or the tokens.  Used when a disk checkpoint
+ * is restored: the payload carries image-conditioned rows whose pixels are
+ * named by the checkpoint file, not by the payload, and the next sync must be
+ * able to check them.  Never called while a sync is in flight. */
+void ds4_session_set_vision_identity(ds4_session *s,
+                                     const ds4_vision_span *images,
+                                     size_t image_count) {
+    if (!s || (image_count != 0 && !images)) return;
+    ds4_vision_identity *copy = NULL;
+    if (image_count != 0) {
+        if (image_count > SIZE_MAX / sizeof(copy[0])) return;
+        copy = calloc(image_count, sizeof(copy[0]));
+        if (!copy) return;
+        for (size_t i = 0; i < image_count; i++) {
+            copy[i].token_start = images[i].token_start;
+            copy[i].token_count = images[i].embedding.token_count;
+            memcpy(copy[i].fingerprint, images[i].embedding.fingerprint,
+                   sizeof(copy[i].fingerprint));
+        }
+    }
+    free(s->checkpoint_images);
+    s->checkpoint_images = copy;
+    s->checkpoint_image_count = image_count;
 }
 
 static bool ds4_session_vision_range_overlaps(

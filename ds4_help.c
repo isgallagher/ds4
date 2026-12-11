@@ -150,6 +150,9 @@ static void print_model_runtime(FILE *fp, const help_colors *c,
     if (tool == DS4_HELP_DS4 || tool == DS4_HELP_AGENT || tool == DS4_HELP_SERVER) {
         opt(fp, c, "--vision FILE", "Supply a vision encoder GGUF or override the one built into Qwen4-35B.");
     }
+    if (tool == DS4_HELP_SERVER) {
+        opt(fp, c, "--vision-cache-mb N", "Embedding cache budget per image fingerprint, in MiB. Default: 1024 (0 disables)");
+    }
 #ifdef DS4_ROCM_BUILD
     opt(fp, c, "--metal | --rocm | --cpu", "Select the backend explicitly.");
     opt(fp, c, "--backend NAME", "Backend name: metal, rocm, or cpu.");
@@ -353,7 +356,7 @@ static void print_server_api(FILE *fp, const help_colors *c) {
     opt(fp, c, "--cors", "Add Access-Control-Allow-* headers for browser JS clients.");
     opt(fp, c, "--trace FILE", "Write prompts, cache decisions, output, and tool calls.");
     opt(fp, c, "--batched-session N", "Keep N resident sessions and batch decode-ready requests.");
-    opt(fp, c, "--mixed-prefill-quantum N", "Prefill chunk while generations are active. Default: 128; GLM-5.3 minimum: 1024");
+    opt(fp, c, "--mixed-prefill-quantum N", "Cap the prefill chunk while generations are active. Default: 0, same chunk as when idle; GLM-5.3 minimum: 1024");
     para(fp, c, "Endpoints: /v1/chat/completions, /v1/responses, /v1/completions, and /v1/messages.");
     para(fp, c, "Model endpoint aliases include deepseek-v4-flash and deepseek-v4-pro; both serve the loaded GGUF.");
     fputc('\n', fp);
@@ -378,9 +381,12 @@ static void print_kv_cache(FILE *fp, const help_colors *c) {
     opt(fp, c, "--kv-cache-continued-interval-tokens N", "Save aligned continued frontiers. 0 disables. Default: 10000");
     opt(fp, c, "--kv-cache-boundary-trim-tokens N", "Trim tail tokens for cold boundary saves. Default: 32");
     opt(fp, c, "--kv-cache-boundary-align-tokens N", "Align cold boundary saves to this multiple. Default: 2048");
-    opt(fp, c, "--kv-cache-reject-different-quant", "Reject checkpoints written with different routed-expert quantization.");
+    opt(fp, c, "--kv-cache-reject-different-quant[=on|off]", "Startup sweep over the checkpoint store: delete any file whose format version, payload ABI, or provenance frame (rope frame, model, routed-expert quantization, context, model-file shape) is not this server's. On by default; =off reports what it would delete and unlinks nothing. The bare form is kept for compatibility and means on.");
+    opt(fp, c, "--kv-cache-evict-order=read|write", "Which checkpoint leaves when the store reaches --kv-disk-space-mb. read: the one read back longest ago (default). write: the one written longest ago, ignoring reads. Eviction is triggered only by the store running out of room; no clock decides it.");
     opt(fp, c, "--disable-exact-dsml-tool-replay", "Disable exact sampled DSML tool replay map.");
     opt(fp, c, "--tool-memory-max-ids N", "Exact tool-call IDs kept in RAM. Default: 100000");
+    opt(fp, c, "--log-level LEVEL", "How much the server prints: error, warn, info, debug, trace. Default: info. INFO prints connections, slot handoffs, prompt and decode totals, and every checkpoint store/hit/evict line. DEBUG adds the per-chunk progress lines and the per-image cache hits, which were 67% of a busy day's log. TRACE adds token-window dumps of prompt content around a cache miss, so DEBUG is safe to leave on. DS4_LOG_LEVEL sets the same thing; the flag wins. DS4_CACHE_MISS_DEBUG is honored as the old name for trace.");
+    opt(fp, c, "Log categories", "Every line still carries its category color on a terminal, and the level word after the timestamp, so grep ERROR and grep KVCACHE both work on a file.");
     fputc('\n', fp);
 }
 

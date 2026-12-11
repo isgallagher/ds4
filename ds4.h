@@ -276,6 +276,10 @@ uint64_t ds4_engine_hidden_f32_values(ds4_engine *e);
 int ds4_engine_embd_dim(ds4_engine *e);
 uint64_t ds4_engine_model_bytes(ds4_engine *e);
 bool ds4_engine_has_vision(ds4_engine *e);
+/* Rope frame this process computed (see ds4.c). Returns bytes written, 0 if cap
+ * is short. Feed it to the KV store so checkpoints carry their rotary frame. */
+size_t ds4_qwen4_rope_frame_bytes(uint8_t *buf, size_t cap);
+
 int ds4_engine_vision_encode_file(ds4_engine *e,
                                   const char *path,
                                   ds4_vision_embedding *out,
@@ -348,6 +352,42 @@ ds4_context_memory ds4_context_memory_estimate_with_prefill_mode(
         bool ssd_streaming);
 bool ds4_log_is_tty(FILE *fp);
 void ds4_log(FILE *fp, ds4_log_type type, const char *fmt, ...);
+
+/* Log LEVELS are a second axis, added 2026-12-01 at the owner's direction. The
+ * enum above is a *category*: it says what a line is about, and before this change
+ * ds4_vlog used it only to choose an ANSI color, so nothing filtered and every
+ * call printed -- measured on the live log: 532 of 795 lines were per-chunk
+ * progress. A level says how much the operator asked for. Owner's words: "Default
+ * can be INFO level where it prints connections, sessions, prompt processing
+ * speed, decode speed, etc. DEBUG would be very verbose. ERROR would only show
+ * errors."
+ *
+ * TRACE sits above DEBUG on purpose: the prompt-content token window
+ * (server_cache_miss_dump_window) must not start printing because someone wanted
+ * to see chunk progress. docs/LOG_LEVELS.md owns the category-to-level map. */
+typedef enum {
+    DS4_LOG_LVL_ERROR,
+    DS4_LOG_LVL_WARN,
+    DS4_LOG_LVL_INFO,
+    DS4_LOG_LVL_DEBUG,
+    DS4_LOG_LVL_TRACE,
+    DS4_LOG_LVL_COUNT
+} ds4_log_level;
+
+/* A line prints when its level is at or below the configured threshold. Kept as a
+ * pure function so the table is testable without a captured stderr: the mutation
+ * "always print" has to be observable. */
+bool ds4_log_enabled(ds4_log_level level);
+void ds4_log_set_level(ds4_log_level level);
+ds4_log_level ds4_log_get_level(void);
+/* Accepts error/warn/warning/info/debug/trace, any case. Returns false for anything
+ * else, so the CLI refuses a typo instead of silently taking the default. */
+bool ds4_log_level_parse(const char *text, ds4_log_level *out);
+const char *ds4_log_level_name(ds4_log_level level);
+/* Levelled form. ds4_log() keeps its signature and means INFO, so a component that
+ * has not been reviewed call site by call site keeps printing exactly what it did. */
+void ds4_log_at(FILE *fp, ds4_log_type type, ds4_log_level level,
+                const char *fmt, ...);
 int ds4_engine_generate_argmax(ds4_engine *e, const ds4_tokens *prompt,
                                int n_predict, int ctx_size,
                                ds4_token_emit_fn emit,
@@ -485,6 +525,31 @@ bool ds4_session_rebase_vision_state(const ds4_session *s,
 /* True while a session contains, or is actively syncing, image-conditioned
  * state. Such state must not be written to the text-keyed disk KV cache. */
 bool ds4_session_has_vision_state(const ds4_session *s);
+/* Number of images recorded in the live checkpoint (0 if none, or the
+ * checkpoint is invalid). */
+size_t ds4_session_checkpoint_image_count(const ds4_session *s);
+/* Token span of the i-th checkpoint image (0 <= i < count). Returns false
+ * (leaving the out-params untouched) if i is out of range or the checkpoint
+ * is invalid. */
+bool ds4_session_checkpoint_image_span(const ds4_session *s, size_t i,
+                                       uint32_t *token_start,
+                                       uint32_t *token_count);
+/* Identity of the images that condition the session's KV right now: the
+ * in-flight sync set while a sync runs, the checkpoint set otherwise.  A disk
+ * store written from a prefill progress callback must describe the payload it
+ * is writing, not the previous turn's checkpoint. */
+size_t ds4_session_active_image_count(const ds4_session *s);
+bool ds4_session_active_image_identity(const ds4_session *s, size_t i,
+                                       uint32_t *token_start,
+                                       uint32_t *token_count,
+                                       uint8_t fingerprint[32]);
+/* Adopt an externally authenticated image identity as the session's vision
+ * state without touching KV or tokens.  Called when a disk checkpoint is
+ * restored, so the next sync can verify the pixels the payload was built from.
+ * Not valid while a sync is in flight. */
+void ds4_session_set_vision_identity(ds4_session *s,
+                                     const ds4_vision_span *images,
+                                     size_t image_count);
 bool ds4_session_rewrite_requires_rebuild(int live_len, int canonical_len, int common);
 ds4_session_rewrite_result ds4_session_rewrite_from_common(
         ds4_session *s, const ds4_tokens *prompt, int common,
@@ -659,6 +724,27 @@ int ds4_session_eval_output_head_from_hc(ds4_session *s,
 #define DS4_SESSION_PAYLOAD_MAGIC UINT32_C(0x34565344) /* "DSV4" */
 #define DS4_SESSION_PAYLOAD_VERSION UINT32_C(2)
 #define DS4_SESSION_PAYLOAD_U32_FIELDS 13u
+
+/* The shader-library settings that change the numbers a checkpoint holds, packed
+ * into one word.  ds4_gpu_drift_flags() in the GPU layer is the only place that
+ * computes them: the same word compiles the shader, prints the startup line, and
+ * enters the store's provenance frame digest.  A second copy of that arithmetic
+ * could disagree with the macros the shader was built from, which is worse for the
+ * store than not covering them at all.  See ds4_metal.m for why the two defaults
+ * that ship on are read differently from the three that ship off. */
+#define DS4_DRIFT_FLAG_HC_STABLE       (1ull << 0)
+#define DS4_DRIFT_FLAG_NORM_UNIFY      (1ull << 1)
+#define DS4_DRIFT_FLAG_KV_RAW_F32      (1ull << 2)
+#define DS4_DRIFT_FLAG_ROPE_EXP2_LOG2  (1ull << 3)
+#define DS4_DRIFT_FLAG_MATH_SAFE       (1ull << 4)
+#define DS4_DRIFT_FLAG_TENSOR_MATMUL   (1ull << 5)   /* device capability, not env */
+
+uint64_t ds4_gpu_drift_flags(void);
+/* The compartment row loader needs the predictor prefix, which is not part of the
+ * fixed header: h[0..12] mirrors the payload header and these two slots carry it. */
+#define DS4_QWEN4_PAYLOAD_HEADER_MTP_ROWS 13u
+#define DS4_QWEN4_PAYLOAD_HEADER_TAIL     14u
+#define DS4_QWEN4_PAYLOAD_HEADER_FIELDS   15u
 #define DS4_SESSION_LAYER_PAYLOAD_MAGIC UINT32_C(0x4c565344) /* "DSVL" */
 #define DS4_SESSION_LAYER_PAYLOAD_VERSION UINT32_C(1)
 #define DS4_SESSION_LAYER_PAYLOAD_U32_FIELDS 14u
@@ -671,6 +757,36 @@ int ds4_session_write_staged_payload(const ds4_session_payload_file *payload,
 void ds4_session_payload_file_free(ds4_session_payload_file *payload);
 int ds4_session_save_payload(ds4_session *s, FILE *fp, char *err, size_t errlen);
 int ds4_session_load_payload(ds4_session *s, FILE *fp, uint64_t payload_bytes, char *err, size_t errlen);
+
+/* Compartment payload API (M25).  A checkpoint splits into one state segment and
+ * row segments of a half-open token range.  The state segment is the 13-field
+ * header, the token list, the logits row and every fixed-size tensor; a row
+ * segment holds the attention rows and position rows of its range.  The two sides
+ * cover every byte of the whole-payload file exactly once, but not in the whole-
+ * payload order: that file interleaves the layers, so the segments are not a
+ * concatenation of it.  The acceptance is that a session loaded from the state
+ * segment plus every range of [0, rows) writes that whole payload again.  Writing
+ * the state segment and then the whole range [0, rows) is the split form of
+ * ds4_session_save_payload's content.  A row range must start on the 4-token
+ * compressed block; its end may stay unaligned only at the checkpoint's own
+ * frontier, because a conversation stops at any row count and only the last
+ * segment can end there.  ds4_session_load_state_payload fills h[] with the header
+ * plus the predictor prefix (15 fields, see DS4_QWEN4_PAYLOAD_HEADER_FIELDS), which
+ * every row load of that checkpoint must be handed back.  A row load does not mark
+ * the session usable: the checkpoint is only resumable once every range is present,
+ * which is the caller's bookkeeping.  These entry points are Qwen3.8 only. */
+uint64_t ds4_session_payload_state_bytes(ds4_session *s);
+uint64_t ds4_session_payload_row_bytes(uint32_t row_count);
+int ds4_session_save_state_payload(ds4_session *s, FILE *fp, char *err, size_t errlen);
+int ds4_session_save_rows_payload(ds4_session *s, FILE *fp,
+                                  uint32_t row_start, uint32_t row_end,
+                                  char *err, size_t errlen);
+int ds4_session_load_state_payload(ds4_session *s, FILE *fp, uint64_t payload_bytes,
+                                   uint32_t *h, size_t h_count, char *err, size_t errlen);
+int ds4_session_load_rows_payload(ds4_session *s, FILE *fp, uint64_t payload_bytes,
+                                  const uint32_t *h, size_t h_count,
+                                  uint32_t row_start, uint32_t row_end,
+                                  char *err, size_t errlen);
 int ds4_session_save_snapshot(ds4_session *s, ds4_session_snapshot *snap, char *err, size_t errlen);
 int ds4_session_load_snapshot(ds4_session *s, const ds4_session_snapshot *snap, char *err, size_t errlen);
 void ds4_session_snapshot_free(ds4_session_snapshot *snap);

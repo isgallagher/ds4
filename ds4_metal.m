@@ -2778,6 +2778,39 @@ static int ds4_gpu_env_bool(const char *name) {
     return 1;
 }
 
+/* The settings that change what the shader library computes, in one place.
+ *
+ * These are the reason a checkpoint can be restored at all: a different set of
+ * drift patches means different numbers for the same tokens, and a checkpoint
+ * written under one set and read under the other resumes into a model that agrees
+ * with nothing. The store's provenance frame digest covered the rope mapping, the
+ * model, the quantization and the context; it did not cover these. Owner ruling
+ * 2026-11-29 adds them, in the same bump as the compartment format, so the store
+ * is wiped once instead of twice.
+ *
+ * The defaults are not uniform, and the rule below is the loader's own: the two
+ * that ship on are tested against "unset reads as -1", the three that ship off
+ * are tested for an explicit true. A digest computed by a second copy of this
+ * arithmetic could disagree with the macros the shader was built from, which is
+ * worse than not covering them at all -- so the loader reads these bits instead of
+ * recomputing them, and the print line and the digest can never disagree.
+ *
+ * DS4_DRIFT_FLAG_TENSOR_MATMUL is not an env setting: it is a capability of the
+ * device and the OS, settled during GPU init. It belongs in the digest for the
+ * same reason -- it selects a different matmul path -- and it is why the digest
+ * must be computed after the engine is created, which is where the server does it.
+ */
+uint64_t ds4_gpu_drift_flags(void) {
+    uint64_t bits = 0;
+    if (ds4_gpu_env_bool("DS4_METAL_HC_STABLE") != 0)           bits |= DS4_DRIFT_FLAG_HC_STABLE;
+    if (ds4_gpu_env_bool("DS4_METAL_NORM_RSQRT_DISABLE") != 0)  bits |= DS4_DRIFT_FLAG_NORM_UNIFY;
+    if (ds4_gpu_env_bool("DS4_METAL_KV_RAW_F32") > 0)           bits |= DS4_DRIFT_FLAG_KV_RAW_F32;
+    if (ds4_gpu_env_bool("DS4_METAL_ROPE_EXP2_LOG2") > 0)       bits |= DS4_DRIFT_FLAG_ROPE_EXP2_LOG2;
+    if (ds4_gpu_env_bool("DS4_METAL_MATH_SAFE") > 0)            bits |= DS4_DRIFT_FLAG_MATH_SAFE;
+    if (g_metal4_tensor_api_enabled)                            bits |= DS4_DRIFT_FLAG_TENSOR_MATMUL;
+    return bits;
+}
+
 static uint64_t ds4_gpu_env_u64(const char *name,
                                 uint64_t    fallback,
                                 uint64_t    min_value,
@@ -7040,11 +7073,14 @@ int ds4_gpu_init(void) {
             fprintf(stderr, "ds4: Metal 4 tensor API enabled for Tensor kernels\n");
         }
 
-        const int drift_hc_stable        = ds4_gpu_env_bool("DS4_METAL_HC_STABLE")          != 0; // default ON
-        const int drift_norm_unify       = ds4_gpu_env_bool("DS4_METAL_NORM_RSQRT_DISABLE") != 0; // default ON
-        const int drift_kv_raw_f32       = ds4_gpu_env_bool("DS4_METAL_KV_RAW_F32")         >  0; // default OFF
-        const int drift_rope_exp2_log2   = ds4_gpu_env_bool("DS4_METAL_ROPE_EXP2_LOG2")     >  0; // default OFF
-        const int drift_math_safe        = ds4_gpu_env_bool("DS4_METAL_MATH_SAFE")          >  0; // default OFF
+        /* One source of truth: the same bits the store hashes into its provenance
+         * frame, read back out into the macros the shader is compiled with. */
+        const uint64_t drift_bits = ds4_gpu_drift_flags();
+        const int drift_hc_stable  = (drift_bits & DS4_DRIFT_FLAG_HC_STABLE) != 0;
+        const int drift_norm_unify = (drift_bits & DS4_DRIFT_FLAG_NORM_UNIFY) != 0;
+        const int drift_kv_raw_f32 = (drift_bits & DS4_DRIFT_FLAG_KV_RAW_F32) != 0;
+        const int drift_rope_exp2_log2 = (drift_bits & DS4_DRIFT_FLAG_ROPE_EXP2_LOG2) != 0;
+        const int drift_math_safe  = (drift_bits & DS4_DRIFT_FLAG_MATH_SAFE) != 0;
         g_metal_math_safe = drift_math_safe;
 
         if (drift_math_safe) {
@@ -7080,6 +7116,8 @@ int ds4_gpu_init(void) {
                 drift_rope_exp2_log2 ? "on"  : "off",
                 drift_math_safe      ? "on"  : "off",
                 g_metal4_tensor_api_enabled ? "on" : "off");
+        fprintf(stderr, "ds4: drift-patch flags packed for the checkpoint frame: 0x%02llx\n",
+                (unsigned long long)drift_bits);
         options.preprocessorMacros = macros;
         id<MTLLibrary> library = [g_device newLibraryWithSource:source options:options error:&error];
         if (!library) {

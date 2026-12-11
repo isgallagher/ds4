@@ -25,6 +25,12 @@ DS4_DSPARK_MODEL ?= $(DS4_TEST_MODEL)
 DS4_DSPARK_SUPPORT ?= gguf/DeepSeek-V4-Flash-DSpark-support-0731.gguf
 
 ifeq ($(UNAME_S),Darwin)
+# ds4_image.o decodes images through ImageIO and CoreGraphics -- upstream's image path
+# plus our WebP support (PR #1197, ds4_decode_webp_imageio). Sixteen test targets link
+# ds4_image.o on their own without the Metal object, so the three frameworks belong in
+# LDLIBS rather than in each rule.
+IMAGE_LDLIBS := -framework CoreFoundation -framework CoreGraphics -framework ImageIO
+LDLIBS += $(IMAGE_LDLIBS)
 METAL_LDLIBS := $(LDLIBS) -framework Foundation -framework Metal
 CORE_OBJS = ds4.o ds4_image.o ds4_distributed.o ds4_tp.o ds4_ssd.o ds4_metal.o ds4_layer_pack.o ds4_engram.o
 CPU_CORE_OBJS = ds4_cpu.o ds4_image.o ds4_distributed.o ds4_tp.o ds4_ssd.o ds4_layer_pack.o
@@ -1478,9 +1484,35 @@ tests/test_prompt_prefix: tests/test_prompt_prefix.o ds4_prompt_prefix.o
 	$(CC) $(CFLAGS) -o $@ $^
 
 .PHONY: test-frontends
-test-frontends: ds4_test ds4_agent_test test-web-recovery
+test-frontends: ds4_test ds4_agent_test test-web-recovery test-qwen-tool-disk-key
 	./ds4_test --server
 	./ds4_agent_test
+
+# Optional real Qwen Metal state/logit gate; never run by default make test.
+QWEN4_CHECKPOINT_PROMPT ?= tests/long_context_story_prompt.txt
+QWEN4_CHECKPOINT_PREFIX ?= 16384
+QWEN4_CHECKPOINT_APPEND ?= 8
+.PHONY: test-qwen4-prompt-checkpoint
+test-qwen4-prompt-checkpoint: tests/test_qwen4_prompt_checkpoint
+	@test -n "$(QWEN4_CHECKPOINT_OUTPUT)" || { echo "Set QWEN4_CHECKPOINT_OUTPUT to a fresh test directory"; exit 2; }
+	./tests/test_qwen4_prompt_checkpoint "$(DS4_TEST_MODEL)" "$(QWEN4_CHECKPOINT_PROMPT)" "$(QWEN4_CHECKPOINT_PREFIX)" "$(QWEN4_CHECKPOINT_APPEND)" "$(QWEN4_CHECKPOINT_OUTPUT)"
+
+tests/test_qwen4_prompt_checkpoint.o: tests/test_qwen4_prompt_checkpoint.c ds4.h ds4_kvstore.h
+	$(CC) $(filter-out -ffast-math,$(CFLAGS)) -I. -c -o $@ $<
+
+tests/test_qwen4_prompt_checkpoint: tests/test_qwen4_prompt_checkpoint.o ds4_kvstore.o $(CORE_OBJS)
+ifeq ($(UNAME_S),Darwin)
+	$(CC) $(filter-out -ffast-math,$(CFLAGS)) -o $@ $^ $(METAL_LDLIBS)
+else
+	$(DS4_LINK) -o $@ $^ $(DS4_LINK_LIBS)
+endif
+
+.PHONY: test-kvstore-near-tail
+test-kvstore-near-tail: tests/test_kvstore_near_tail
+	./tests/test_kvstore_near_tail
+
+tests/test_kvstore_near_tail: tests/test_kvstore_near_tail.c ds4_kvstore.c ds4_kvstore.h ds4.h
+	$(CC) $(filter-out -ffast-math,$(CFLAGS)) -DDS4_NO_GPU -I. -o $@ $< -lm -pthread
 
 .PHONY: test-web-recovery
 test-web-recovery: tests/test_web_recovery
@@ -1489,9 +1521,18 @@ test-web-recovery: tests/test_web_recovery
 tests/test_web_recovery: tests/test_web_recovery.c ds4_web.c ds4_web.h
 	$(CC) $(CFLAGS) -Wno-unused-function -o $@ tests/test_web_recovery.c
 
-test: ds4_test ds4_agent_test ds4-eval q4k-dot-test mxfp4-dot-test test-session-state test-linux-memory test-engram test-web-recovery \
+.PHONY: test-qwen-tool-disk-key
+test-qwen-tool-disk-key: tests/test_qwen_tool_disk_key
+	./tests/test_qwen_tool_disk_key
+
+# Model-free server/storage regression; unused inference code is discarded.
+tests/test_qwen_tool_disk_key: tests/test_qwen_tool_disk_key.c ds4_server.c ds4.h ds4_tool_text.h ds4_kvstore.c ds4_kvstore.h rax.c rax.h rax_malloc.h \
+	ds4_distributed.h ds4_gpu_args.h ds4_gpu_mgpu.h ds4_help.h ds4_tp.h ds4_ssd.h
+	$(CC) -O2 -Wall -Wextra -Wno-unused-function -std=c99 -D_GNU_SOURCE -DDS4_NO_GPU -ffunction-sections -fdata-sections -o $@ tests/test_qwen_tool_disk_key.c ds4_kvstore.c rax.c -Wl,$(if $(filter Darwin,$(UNAME_S)),-dead_strip,--gc-sections) -lm -pthread
+
+test: ds4_test ds4_agent_test ds4-eval q4k-dot-test mxfp4-dot-test test-session-state test-linux-memory test-engram test-web-recovery test-qwen-tool-disk-key \
 	tests/test_layer_pack tests/test_engine_mgpu_placement tests/test_gpu_args \
-	tests/test_deepseek4_vision_image tests/test_image_decode tests/test_prompt_prefix $(SAMPLING_TEST) ds4 ds4-server ds4-bench ds4-agent
+	tests/test_deepseek4_vision_image tests/test_image_decode tests/test_prompt_prefix $(SAMPLING_TEST) test-kvstore-near-tail ds4 ds4-server ds4-bench ds4-agent
 	./ds4-eval --validate-cases
 	./ds4-eval --self-test-extractors
 	./ds4_agent_test
@@ -1555,6 +1596,8 @@ ds4_cpu_test_hooks.o ds4_cuda_test_hooks.o tests/test_session_state.o \
 tests/test_session_state_gpu.o: ds4_tool_text.h
 
 clean:
+	rm -f tests/test_qwen4_prompt_checkpoint tests/test_qwen4_prompt_checkpoint.o
+	rm -f tests/test_kvstore_near_tail
 	rm -f tests/test_mmvq_cuda tests/test_mmvq_rocm
 	rm -f tests/test_qwen4_ngrams
 	rm -f tests/test_qwen4_memory tests/test_qwen4_mtp_policy tests/test_qwen4_ssd_experts
@@ -1564,6 +1607,7 @@ clean:
 	rm -f tests/test_qwen4_resident_arithmetic
 	rm -f tests/test_qwen4_ple_prefetch
 	rm -f tests/test_web_recovery
+	rm -f tests/test_qwen_tool_disk_key
 	rm -f tests/test_metal_ssd_experts
 	rm -f tests/test_metal_ssd_reuse
 	rm -f tests/test_metal_command_memory

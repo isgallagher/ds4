@@ -68,10 +68,18 @@
 #   per-turn near-tail frontier at all, because that mechanism is ours (0 near-tail
 #   hits upstream), so every restart there is a full rebuild. In THIS repo the frontier
 #   IS present and stores every turn -- measured 2026-12-11 from the ported tree:
-#   "kv cache stored ... reason=near-tail segments=1/1". That is where Q7 bites: the
-#   16 GiB near-tail literal (ds4_kvstore.c:1130) caps a frontier at about 595k tokens
-#   at the measured 28.21 KiB per token, so a 1M frontier is not storable per turn
-#   until that literal moves. Workstream Q is half met for that reason.
+#   "kv cache stored ... reason=near-tail segments=1/1".
+#   THE SIZE QUESTION, CORRECTED THE SAME NIGHT: there is no 16 GiB cap on a frontier.
+#   C10 (owner ruling 2026-11-28) deleted the near-tail pool's separate ceiling, and the
+#   store now runs one admission rule for every checkpoint -- "the store fills to
+#   --kv-disk-space-mb and the exit order then frees room" (ds4_kvstore.c:2826-2831).
+#   The only size guard is a single checkpoint larger than the whole budget (:2499). So
+#   a 1M frontier at the measured 28.21 KiB/token is 28.2 GiB and FITS this profile's
+#   96 GiB budget -- what is unproven is watching it write at depth, and what the
+#   budget really buys is capacity: 96 GiB is about three such frontiers, so a fourth
+#   deep conversation evicts the oldest by last read. A stale comment at
+#   ds4_kvstore.c:1942-1944 still describes the deleted min(budget/8, 16 GiB) rule; the
+#   admission path is the authority, not that comment.
 #
 # LOG LEVEL — why debug is the default here, and what info actually costs you
 #   Measured on the live log 2026-12-11: the INFO lines are `prompt done 21.562s` and

@@ -126,16 +126,38 @@ box_owner() {
     return 1
 }
 
-# Refuse to start onto a box another profile holds. The engine would refuse anyway
-# (ds4.c:63365) and the second process would never bind 8080, but the cheap refusal
-# here is the one that stops you SIGTERMing the server that serves your agent.
-guard_other_profile() {
-    local owner; owner=$(box_owner) || return 0
-    say "REFUSED — another profile holds the box: $owner"
-    say "  one ds4 process per machine: the engine locks (ds4.c:63365) and 8080 binds once."
-    say "  To move the box to JOB=$JOB, stop the other job first:"
-    say "      JOB=${owner%%=*} ./ds4srv stop     # graceful: it writes its shutdown checkpoint"
-    say "      JOB=$JOB ./ds4srv start"
+# Refuse to start onto a box something else holds. The engine refuses a second
+# process anyway (ds4.c:63365) and the second process would never bind 8080, but the
+# cheap refusal here is the one that stops you SIGTERMing the server that serves your
+# agent, and the one that names a server started by hand from a clone — which is not
+# any job's pid and would otherwise sit here while `start` bootstraps a job that
+# cannot bind. Two cases: another profile's job, or any ds4-server that is not ours.
+guard_box_free() {
+    local owner; owner=$(box_owner) && {
+        say "REFUSED — another profile holds the box: $owner"
+        say "  To move the box to JOB=$JOB, stop the other job first:"
+        say "      JOB=${owner%%=*} ./ds4srv stop     # graceful: it writes its shutdown checkpoint"
+        say "      JOB=$JOB ./ds4srv start"
+        return 1
+    }
+    local jp; jp=$(job_pid)
+    local all; all=$(all_servers)
+    [ -z "$all" ] && return 0
+    local p cwd holders=""
+    while IFS=$'\t' read -r p cwd; do
+        [ -z "$p" ] && continue
+        [ "$p" = "$jp" ] && continue
+        holders="$holders$p(cwd $cwd) "
+    done <<EOF
+$all
+EOF
+    [ -z "$holders" ] && return 0
+    say "REFUSED — a ds4-server is already running and it is NOT this job's process: ${holders% }"
+    say "  One process per machine: the engine locks (ds4.c:63365) and 8080 binds once."
+    say "  A job started now would bootstrap, fail to bind, and KeepAlive would retry it."
+    say "  If that server was started by hand (a terminal, a clone), stop it deliberately:"
+    say "      the private restart runbook — and note that a manual"
+    say "      server writes no launchd log, so ./ds4srv logs cannot show you its start."
     return 1
 }
 
@@ -220,18 +242,22 @@ do_doctor() {
             say "                    does not know is a failed start, not a warning"; bad=1
         fi
     fi
-    local owner; owner=$(box_owner) && { say "  WARNING  another profile's job holds the box: $owner"; bad=1; }
-    local pid; pid=$(server_pid)
-    if [ -n "$pid" ]; then
-        say "  port 8080       held by pid $pid (a second server cannot bind it)"
+    # Who owns the box. The job's own pid is the only one that is not a conflict;
+    # everything else — a terminal start, a clone's build, another profile — is named
+    # with its cwd, because pgrep cannot tell a repo server from a clone's.
+    local jp; jp=$(job_pid)
+    local all; all=$(all_servers)
+    if [ -n "$jp" ]; then
+        say "  running       this job's pid $jp, cwd $(lsof -p "$jp" -a -d cwd -Fn 2>/dev/null | awk '/^n/{print substr($0,2)}' | tail -1)"
+    elif [ -n "$all" ]; then
+        say "  BOX TAKEN     a ds4-server runs and it is not this job's process:"
+        printf '%s\n' "$all" | while IFS=$'\t' read -r p cwd; do
+            say "                pid $p  cwd $cwd"
+        done
+        say "                a start here bootstraps the job and the server fails to bind 8080"
+        bad=1
     else
         say "  port 8080       free"
-    fi
-    if [ "$pid" = "$(job_pid)" ] && [ -n "$pid" ]; then
-        say "  supervised      the running server is this job's process"
-    elif target_loaded; then
-        say "  WARNING  the running server was not started by this job; a start from"
-        say "           your terminal will fail to bind 8080 until it is stopped"
     fi
     [ "$bad" = 0 ] && say "  doctor: nothing blocks a start" || say "  doctor: fix the lines above first"
     return "$bad"
@@ -260,7 +286,7 @@ bootstrap_plist() {
 do_install() {
     [ -f "$PLIST_SRC" ] || fail "no $PLIST_SRC"
     plutil -lint "$PLIST_SRC" >/dev/null || fail "$PLIST_SRC does not parse"
-    guard_other_profile || return 1
+    guard_box_free || return 1
     mkdir -p "$HOME/Library/LaunchAgents"
     if [ -n "$LEGACY_LABEL" ] && launchctl list 2>/dev/null | grep -q "$LEGACY_LABEL"; then
         # TERM first, then retire the job: launchd terminates a removed job its own
@@ -292,7 +318,7 @@ do_uninstall() {
 }
 
 do_start() {
-    guard_other_profile || return 1
+    guard_box_free || return 1
     if target_loaded; then
         say "$LABEL is already loaded; ./ds4srv restart to roll onto the installed binary"
         return 0
@@ -331,6 +357,8 @@ do_stop() {
 
 do_restart() {
     target_loaded || { say "$LABEL is not loaded — starting it instead"; do_start; return $?; }
+    # A restart of a loaded-but-not-running job lands on a box someone else holds.
+    if [ -z "$(job_pid)" ]; then guard_box_free || return 1; fi
     say "restarting onto $(digest "$BIN") (the server takes SIGTERM, writes its shutdown checkpoint, and launchd starts the next one)"
     local out
     if ! out=$(launchctl kickstart -k "$TARGET" 2>&1); then

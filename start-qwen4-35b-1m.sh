@@ -124,6 +124,8 @@ MODEL="${MODEL-$HOME/gguf/Qwen4-35B-A3B-BF16.gguf}"
 CTX="${CTX:-1048576}"
 PROFILE="${PROFILE:-$(awk -v c="$CTX" 'BEGIN { if (c+0 >= 1048576) print "1m"; else if (c+0 >= 524288) print "512k"; else if (c+0 >= 262144) print "256k"; else printf "%dk", c/1024 }')}"
 PORT="${PORT:-8080}"
+# Behind the REQ-11 router the shim passes HOST=127.0.0.1 so the router is the only door.
+HOST="${HOST:-0.0.0.0}"
 SESSIONS="${SESSIONS:-1}"
 KV_GB="${KV_GB:-96}"
 KV_DIR="${KV_DIR:-$HOME/.ds4/kv-cache-qwen4-35b-$PROFILE}"
@@ -189,7 +191,7 @@ if [ "$FREE_GB" -lt "$KV_GB" ]; then
   exit 1
 fi
 
-ARGS=(--ctx "$CTX" -m "$MODEL" --port "$PORT" --host 0.0.0.0 --cors)
+ARGS=(--ctx "$CTX" -m "$MODEL" --port "$PORT" --host "$HOST" --cors)
 [ "$SESSIONS" -ge 1 ] 2>/dev/null && ARGS+=(--batched-session "$SESSIONS")
 [ "$MTP" = 1 ] && ARGS+=(--mtp)
 [ -n "$MTP_DRAFT" ] && ARGS+=(--mtp-draft "$MTP_DRAFT")

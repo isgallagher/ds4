@@ -126,6 +126,10 @@ PROFILE="${PROFILE:-512k}"
 CTX="${CTX:-524288}"
 YARN="${YARN:-2.0}"
 PORT="${PORT:-8080}"
+# Behind the REQ-11 router the shim passes HOST=127.0.0.1: the router must be the only
+# door, or a client that learns the child's port skips the queue and the refusal.
+# Standalone (the default) stays 0.0.0.0 so peers on the tailnet still reach it.
+HOST="${HOST:-0.0.0.0}"
 SESSIONS="${SESSIONS:-1}"
 KV_GB="${KV_GB:-240}"
 # Which checkpoint leaves when the store reaches KV_GB. read = the one read back
@@ -313,7 +317,7 @@ fi
 CMD=(./ds4-server
   --ctx "$CTX"
   ${BATCH[@]+"${BATCH[@]}"}
-  --port "$PORT" --host 0.0.0.0 --cors
+  --port "$PORT" --host "$HOST" --cors
   -m "$MODEL"
   ${VISION[@]+"${VISION[@]}"}
   ${MTPARGS[@]+"${MTPARGS[@]}"}

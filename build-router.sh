@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+# build-router.sh — build the REQ-11 router+shim executable (ADR-004).
+#
+# What it produces: one executable, `ds4-router`, that is llama.cpp's router in
+# router mode and our shim in child mode (the router spawns its own executable,
+# so one binary is both — see ds4_shim.cpp).
+#
+# Governance, the same ritual build.sh runs for ds4 (ADR-001 applied to the second
+# upstream): llama.cpp is pinned by LLAMA_CONTRACT_REF and is NEVER edited. The
+# acceptance line is `git -C $LLAMA_SRC status --porcelain` empty before and after
+# this script (ADR-004). Our code is one file: ds4_shim.cpp.
+#
+# Toolchain fact measured 2026-12-11 (gap G12): the nix clang on PATH fails their
+# build (CF_ENUM in CoreFoundation, -Welaborated-enum-base) — the same class as
+# ds4's residency-API failure. So we pass /usr/bin/clang and /usr/bin/clang++.
+# Measured cost on this box: configure 7 s, server target 128 s at -j6, 184 units.
+# The artifact is a stub executable plus ~25 MB of dylibs, not one static binary.
+#
+# Nothing here loads a model or binds a port. Build only.
+
+set -euo pipefail
+
+LLAMA_CONTRACT_REF="cbd157412"   # master, 2026-12-11 — the pin this was designed against
+LLAMA_SRC="${LLAMA_SRC:-$HOME/repos/llama.cpp-upstream}"
+BUILD_DIR="${BUILD_DIR:-/tmp/llama-ds4-build}"
+REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+OUT="$REPO/ds4-router"
+JOBS="${JOBS:-6}"
+TABLE="${TABLE:-$REPO/router/models.table}"
+STATE_DIR="${STATE_DIR:-$HOME/.ds4/router}"
+
+say() { printf '%s\n' "$*"; }
+die() { printf 'REFUSING: %s\n' "$*" >&2; exit 1; }
+
+[ -d "$LLAMA_SRC/.git" ] || die "no llama.cpp checkout at $LLAMA_SRC"
+git -C "$LLAMA_SRC" cat-file -e "${LLAMA_CONTRACT_REF}^{commit}" 2>/dev/null \
+  || die "pin $LLAMA_CONTRACT_REF is not in $LLAMA_SRC — fetch it, do not move the pin silently"
+
+# ADR-004's acceptance line, checked before and after
+DIRTY_BEFORE="$(git -C "$LLAMA_SRC" status --porcelain | wc -l | tr -d ' ')"
+[ "$DIRTY_BEFORE" = "0" ] || die "the llama.cpp checkout at $LLAMA_SRC is dirty ($DIRTY_BEFORE paths). Our rule is zero edits to their tree — clean it or point LLAMA_SRC at a fresh checkout."
+
+say "llama.cpp pin : $LLAMA_CONTRACT_REF ($(git -C "$LLAMA_SRC" rev-parse --short HEAD))"
+say "checkout      : $LLAMA_SRC (clean)"
+say "build dir     : $BUILD_DIR (-j$JOBS)"
+
+cmake -B "$BUILD_DIR" -S "$LLAMA_SRC" \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DGGML_METAL=ON \
+  -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_APP=OFF \
+  -DCMAKE_C_COMPILER=/usr/bin/clang -DCMAKE_CXX_COMPILER=/usr/bin/clang++ >"$BUILD_DIR/configure.log" 2>&1
+say "configure     : ok"
+
+cmake --build "$BUILD_DIR" --target llama-server-impl -j"$JOBS" >"$BUILD_DIR/compile.log" 2>&1
+say "their library : ok (llama-server-impl)"
+
+mkdir -p "$STATE_DIR"
+
+/usr/bin/clang++ -std=c++17 -O2 \
+
+  -DDS4_SHIM_DEFAULT_TABLE="\"$TABLE\"" \
+  -DDS4_SHIM_STATE_DIR="\"$STATE_DIR\"" \
+  -I "$LLAMA_SRC/tools/server" -I "$LLAMA_SRC/common" -I "$LLAMA_SRC/include" \
+  -I "$LLAMA_SRC/ggml/include" -I "$LLAMA_SRC/tools/chat" -I "$LLAMA_SRC/tools/mtmd" \
+  "$REPO/ds4_shim.cpp" -o "$OUT" \
+  -L "$BUILD_DIR/bin" -lllama-server-impl -lllama-common -lggml-base \
+  -Wl,-rpath,"$BUILD_DIR/bin"
+say "our shim      : ok ($OUT)"
+
+codesign -v "$OUT" 2>&1 | head -3 || true
+DIRTY_AFTER="$(git -C "$LLAMA_SRC" status --porcelain | wc -l | tr -d ' ')"
+[ "$DIRTY_AFTER" = "0" ] || die "their tree is dirty after the build ($DIRTY_AFTER paths) — that breaks ADR-004"
+
+say "their tree    : still clean (ADR-004 holds)"
+say ""
+say "run it (router mode, loopback only, INI as the only model source):"
+say "  LLAMA_CACHE=\$HOME/.ds4/router/empty-cache \\"
+say "  ./ds4-router --host 127.0.0.1 --port 8080 --models-preset router/models.ini \\"
+say "    --models-max 1 --offline --no-models-autoload"

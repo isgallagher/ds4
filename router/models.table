@@ -1,0 +1,23 @@
+# router/models.table — the ds4 half of the model set (REQ-11, design §9.2)
+#
+# Why this file exists: the preset INI (router/models.ini) is llama.cpp's format and
+# it REFUSES any key llama.cpp does not define (common/preset.cpp:328). So a ds4 flag,
+# a KV directory, a budget or an idle timer cannot be expressed there. The INI holds
+# what llama.cpp can say — the name, the GGUF path, the context — and this file holds
+# what only ds4 knows: which launcher runs the model and with which environment.
+#
+# Format: <name> <launcher> [KEY=VALUE ...]   — '#' starts a comment.
+#   <name>      must equal the INI section name. The router hands that name to the
+#               child as --alias, forwards it verbatim in every request body, and the
+#               ds4 child must accept it (design §9.3) — so it has to be a model id
+#               ds4 advertises on /v1/models, not an invented label.
+#   KEY=VALUE   exported before the launcher runs. PORT and HOST come from the router
+#               at spawn time and always win (it forces 127.0.0.1 and an ephemeral
+#               port), so never set them here.
+#
+# A new model = one INI section + one row here. That is the whole upgrade path
+# REQ-12 asked for: the pin move brings the model support, these two lines wire it up.
+
+# name                 launcher                    ds4 knobs (env the launcher already reads)
+qwen3.8-flash-next     @HOME@/repos/ds4/start-qwen38-512k.sh   KV_GB=240 SESSIONS=1 YARN=2.0
+qwen4-35b-a3b          @HOME@/repos/ds4/start-qwen4-35b-1m.sh  KV_GB=96 SESSIONS=1

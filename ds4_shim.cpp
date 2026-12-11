@@ -64,7 +64,7 @@ void logmsg(const char * fmt, ...) {
     va_end(ap);
 }
 
-void tell_router(const char * state, const json & payload) {
+void tell_router(const std::string & state, const json & payload) {
     std::printf("%s%s\n", CMD_CHILD_TO_ROUTER_STATE,
                 json{{"state", state}, {"payload", payload}}.dump().c_str());
     std::fflush(stdout);

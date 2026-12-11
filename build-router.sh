@@ -44,6 +44,7 @@ say "llama.cpp pin : $LLAMA_CONTRACT_REF ($(git -C "$LLAMA_SRC" rev-parse --shor
 say "checkout      : $LLAMA_SRC (clean)"
 say "build dir     : $BUILD_DIR (-j$JOBS)"
 
+mkdir -p "$BUILD_DIR"
 cmake -B "$BUILD_DIR" -S "$LLAMA_SRC" \
   -DCMAKE_BUILD_TYPE=Release \
   -DGGML_METAL=ON \
@@ -57,7 +58,6 @@ say "their library : ok (llama-server-impl)"
 mkdir -p "$STATE_DIR"
 
 /usr/bin/clang++ -std=c++17 -O2 \
-
   -DDS4_SHIM_DEFAULT_TABLE="\"$TABLE\"" \
   -DDS4_SHIM_STATE_DIR="\"$STATE_DIR\"" \
   -I "$LLAMA_SRC/tools/server" -I "$LLAMA_SRC/common" -I "$LLAMA_SRC/include" \

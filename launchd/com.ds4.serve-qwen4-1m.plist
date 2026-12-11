@@ -1,0 +1,81 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  The launchd job for the Qwen4-35B-A3B 1M profile.
+
+  This file is the template. ./ds4srv install copies it to
+  ~/Library/LaunchAgents/com.ds4.serve-qwen4-1m.plist and loads it; ./ds4srv is
+  the only thing you should need to type after that. JOB selects the profile:
+
+      JOB=qwen4-1m ./ds4srv install
+      JOB=qwen4-1m ./ds4srv status
+
+  This job is NOT loaded by default, and it cannot run beside the 512k job. The
+  engine refuses a second ds4 process while another holds the lock (ds4.c:63365)
+  and only one process can bind 8080, so one profile owns the box at a time
+  (design REQ-6). ./ds4srv refuses a start while a different profile's job is
+  loaded, and names the command that releases it.
+
+  Three settings are load-bearing and one of them is easy to miss:
+
+  WorkingDirectory — the server reads its Metal kernel sources from the directory
+  it runs in, so a job that starts in $HOME boots a server with the wrong kernels.
+  This is the same reason build.sh moves the kernel sources with the binary.
+
+  KeepAlive — a crash comes back on its own, which is the whole point of the job.
+  It also means `kill` never stops the server: launchd restarts it within
+  ThrottleInterval seconds. Stop means ./ds4srv stop, which takes the job out
+  entirely, and ./ds4srv start puts it back.
+
+  StandardOutPath / StandardErrorPath — one log per profile. Keep them apart: a
+  Qwen4 checkpoint and a Flash-Next checkpoint do not share a frame, and the
+  startup sweep deletes the one whose frame is not its own (ds4_kvstore.c:1851),
+  so the log has to say which model wrote it when the two stores are compared.
+
+  ExitTimeOut is 180 and not the 512k profile's 90: this model streams its
+  experts from SSD and has 28.20 GiB of KV rows at 1M to flush on the way out.
+  launchd sends SIGKILL when the timeout expires, and a killed server writes no
+  shutdown checkpoint.
+
+  No EnvironmentVariables: the flags and the drift-patch settings belong to
+  start-qwen4-35b-1m.sh. A second place that sets them is a second place that can
+  disagree with the checkpoint format the rows were written under.
+
+  ./ds4srv uninstall JOB=qwen4-1m takes it out and removes the installed copy.
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.ds4.serve-qwen4-1m</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/bash</string>
+    <string>@HOME@/repos/ds4/serve-qwen4-1m.sh</string>
+  </array>
+
+  <key>WorkingDirectory</key>
+  <string>@HOME@/repos/ds4</string>
+
+  <key>RunAtLoad</key>
+  <true/>
+
+  <key>KeepAlive</key>
+  <true/>
+
+  <key>ThrottleInterval</key>
+  <integer>10</integer>
+
+  <key>ExitTimeOut</key>
+  <integer>180</integer>
+
+  <key>StandardOutPath</key>
+  <string>@HOME@/ds4-qwen4-1m.log</string>
+
+  <key>StandardErrorPath</key>
+  <string>@HOME@/ds4-qwen4-1m.log</string>
+
+  <key>ProcessType</key>
+  <string>Interactive</string>
+</dict>
+</plist>

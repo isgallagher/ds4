@@ -1,0 +1,362 @@
+#!/bin/bash
+# ds4srv — start, stop, restart and inspect a launchd job that serves one model
+# profile on this box.
+#
+#   JOB=512k ./ds4srv status             what is running, and whether it is the build on disk
+#   JOB=512k ./ds4srv restart            graceful restart onto the installed binary
+#   JOB=512k ./ds4srv stop               take the job OUT, so it stays down
+#   JOB=512k ./ds4srv start              put the job back (and start it)
+#   JOB=512k ./ds4srv logs [n]           tail the profile log (default 40 lines)
+#   JOB=512k ./ds4srv install            load the job from launchd/*.plist, retire the old one
+#   JOB=512k ./ds4srv uninstall          stop it and remove the installed plist
+#   JOB=512k ./ds4srv doctor             check everything that would break a start
+#   ./ds4srv jobs                        every profile, and which one owns the box
+#
+# JOB selects the profile. It defaults to `512k`, which is the one that serves this
+# agent, so the commands you have been typing keep working unchanged.
+#
+#   JOB value   launchd label              program                     model
+#   512k        com.ds4.serve-512k         serve-qwen38-512k.sh        Qwen3.8-Flash-Next, ctx 524288
+#   qwen4-1m    com.ds4.serve-qwen4-1m     serve-qwen4-1m.sh           Qwen4-35B-A3B,   ctx 1048576
+#
+# ONE AT A TIME, and it is not a preference. Two jobs cannot both run: the engine
+# refuses a second process while another holds the lock (ds4.c:63365) and only one
+# process can bind 8080. So `start` and `install` refuse while a *different* profile
+# holds the box, and say what to run first. Design REQ-6 is the rule; the lock is the
+# enforcement; this script is the place that tells you about it before you lose a
+# shutdown checkpoint to a SIGTERM you did not mean to send.
+#
+# Why stop is not `kill`. The job is KeepAlive, which is the reason to have it: a
+# crash comes back by itself. The same setting means `kill <pid>` never stops the
+# server — launchd starts another one within ThrottleInterval. `stop` therefore
+# boots the job out of the gui domain entirely, and `start` brings it back. Nothing
+# in between is a "temporary" pause: if you want the server gone, stop it; if you
+# want it running the new binary, restart it.
+#
+# Why restart is not the old restart script. `kickstart -k` sends SIGTERM to the
+# job's process, and that process IS the server (the serve script execs the launcher
+# rather than supervising it). The server writes its shutdown checkpoint and exits;
+# launchd starts the next one. The old ~/.ds4/restart-512k.sh did the same thing by
+# polling pgrep from a shell that had to survive the restart — which is how a
+# submitted job named ds4.restart-512k got left behind on 2026-11-29 and made the
+# server impossible to stop by hand. ./ds4srv install retires it.
+#
+# Nothing here builds anything. ./build.sh installs a new binary and snapshots the
+# one it replaced; this script only decides when the server runs it.
+#
+# Related: serve-qwen38-512k.sh / serve-qwen4-1m.sh (a job's program),
+# launchd/*.plist (the jobs), ~/.ds4/ds4-rollback.sh (go back to the previous
+# binary), the private restart runbook (the runbook,
+# including what to read in the log after a start).
+set -u
+
+JOB="${JOB:-512k}"
+REPO="$HOME/repos/ds4"
+DOMAIN="gui/$(id -u)"
+BIN="$REPO/ds4-server"
+
+case "$JOB" in
+    512k)
+        LABEL="com.ds4.serve-512k"
+        LEGACY_LABEL="ds4.restart-512k"
+        SERVE="serve-qwen38-512k.sh"
+        LAUNCHER="start-qwen38-512k.sh"
+        MODEL="Qwen3.8-Flash-Next @ 524288"
+        LOG="$HOME/ds4-512k.log"
+        STORE="$HOME/.ds4/kv-cache-512k"
+        ;;
+    qwen4-1m)
+        LABEL="com.ds4.serve-qwen4-1m"
+        LEGACY_LABEL=""
+        SERVE="serve-qwen4-1m.sh"
+        LAUNCHER="start-qwen4-35b-1m.sh"
+        MODEL="Qwen4-35B-A3B @ 1048576"
+        LOG="$HOME/ds4-qwen4-1m.log"
+        STORE="$HOME/.ds4/kv-cache-qwen4-35b-1m"
+        ;;
+    *)
+        printf '%s\n' "unknown JOB '$JOB'. This box knows two profiles:" >&2
+        printf '%s\n' "  512k        com.ds4.serve-512k      Qwen3.8-Flash-Next @ 524288" >&2
+        printf '%s\n' "  qwen4-1m    com.ds4.serve-qwen4-1m  Qwen4-35B-A3B     @ 1048576" >&2
+        printf '%s\n' "  ./ds4srv jobs lists them with their live state." >&2
+        exit 2
+        ;;
+esac
+
+TARGET="$DOMAIN/$LABEL"
+PLIST_SRC="$REPO/launchd/$LABEL.plist"
+PLIST_DST="$HOME/Library/LaunchAgents/$LABEL.plist"
+
+# Every profile this script knows, for `jobs` and for the "another profile owns the
+# box" guard. Kept as one line per profile so a new job is one line here and one case
+# arm above.
+ALL_JOBS="512k qwen4-1m"
+
+job_label()   { case "$1" in 512k) echo com.ds4.serve-512k;; qwen4-1m) echo com.ds4.serve-qwen4-1m;; esac; }
+job_store()   { case "$1" in 512k) echo "$HOME/.ds4/kv-cache-512k";; qwen4-1m) echo "$HOME/.ds4/kv-cache-qwen4-35b-1m";; esac; }
+job_log()     { case "$1" in 512k) echo "$HOME/ds4-512k.log";; qwen4-1m) echo "$HOME/ds4-qwen4-1m.log";; esac; }
+
+job_loaded()    { launchctl print "gui/$UID/$1" >/dev/null 2>&1; }
+target_loaded() { launchctl print "$TARGET" >/dev/null 2>&1; }
+say()             { printf '%s\n' "$*"; }
+fail()            { printf '%s\n' "$*" >&2; exit 1; }
+digest()          { [ -f "$1" ] && shasum -a 256 "$1" | cut -c1-16 || echo "missing"; }
+
+# The pid launchd reports for THIS job, when it has one. This is the only pid that is
+# authoritative for a job: pgrep cannot tell two profiles apart, and the box has run
+# a server started by hand from a terminal, from a clone, and from the repo.
+job_pid()      { launchctl print "$TARGET" 2>/dev/null | awk '/^\tpid = /{print $3}'; }
+pid_of_job()   { launchctl print "gui/$UID/$(job_label "$1")" 2>/dev/null | awk '/^\tpid = /{print $3}'; }
+
+# Every ds4-server process on the box, as "pid<TAB>cwd". The cwd is what identifies a
+# profile when the job is not loaded: the binary is the same name in every tree.
+all_servers()  { local p; for p in $(pgrep -x ds4-server); do printf '%s\t%s\n' "$p" "$(lsof -p "$p" -a -d cwd -Fn 2>/dev/null | awk '/^n/{print substr($0,2)}' | tail -1)"; done; }
+server_pid()   { pgrep -x ds4-server | head -1; }
+
+# A pid that belongs to a DIFFERENT profile's job, if there is one. Echoes
+# "<job>=<pid>" and returns 0 when the box is taken by someone else.
+box_owner() {
+    local j pid out=""
+    for j in $ALL_JOBS; do
+        [ "$j" = "$JOB" ] && continue
+        pid=$(pid_of_job "$j")
+        [ -n "$pid" ] && out="$out$j=$pid "
+    done
+    [ -n "$out" ] && { printf '%s\n' "${out% }"; return 0; }
+    return 1
+}
+
+# Refuse to start onto a box another profile holds. The engine would refuse anyway
+# (ds4.c:63365) and the second process would never bind 8080, but the cheap refusal
+# here is the one that stops you SIGTERMing the server that serves your agent.
+guard_other_profile() {
+    local owner; owner=$(box_owner) || return 0
+    say "REFUSED — another profile holds the box: $owner"
+    say "  one ds4 process per machine: the engine locks (ds4.c:63365) and 8080 binds once."
+    say "  To move the box to JOB=$JOB, stop the other job first:"
+    say "      JOB=${owner%%=*} ./ds4srv stop     # graceful: it writes its shutdown checkpoint"
+    say "      JOB=$JOB ./ds4srv start"
+    return 1
+}
+
+do_status() {
+    say "  profile  JOB=$JOB — $MODEL"
+    if target_loaded; then
+        launchctl print "$TARGET" | awk '
+            /^\tstate = /        {print "  job      " $0}
+            /^\tpid = /          {print "  pid      " $0}
+            /^\truns = /         {print "  starts   " $0}
+            /^\tlast exit code = /{print "  " $0}
+        ' | sed 's/^\t*//'
+    else
+        say "  job      $LABEL is not loaded — ./ds4srv start brings it back"
+    fi
+    if [ -n "$LEGACY_LABEL" ] && launchctl list 2>/dev/null | grep -q "$LEGACY_LABEL"; then
+        say "  WARNING  the legacy submitted job $LEGACY_LABEL still exists; it respawns"
+        say "           the server behind your back. ./ds4srv install retires it."
+    fi
+    local jp; jp=$(job_pid)
+    if [ -n "$jp" ]; then
+        say "  server   pid $jp is this job's process, running from $(lsof -p "$jp" -a -d cwd -Fn 2>/dev/null | awk '/^n/{print substr($0,2)}' | tail -1)"
+    fi
+    local others; others=$(all_servers)
+    if [ -n "$others" ]; then
+        printf '%s\n' "$others" | while IFS=$'\t' read -r p cwd; do
+            [ "$p" = "$jp" ] && continue
+            say "  other    pid $p, cwd $cwd — NOT this job's process"
+        done
+    fi
+    local owner; owner=$(box_owner) && say "  conflict $owner — another profile's job is loaded (./ds4srv jobs)"
+    say "  on disk  $BIN $(digest "$BIN")"
+    [ -d "$STORE" ] && say "  store    $(du -sh "$STORE" 2>/dev/null | cut -f1) in $(ls "$STORE" 2>/dev/null | wc -l | tr -d ' ') files"
+    say "  log      $LOG"
+}
+
+do_jobs() {
+    local j pid owner
+    say "profile      job                         pid      store"
+    for j in $ALL_JOBS; do
+        pid=$(pid_of_job "$j")
+        [ -n "$pid" ] || pid="-"
+        printf '%-12s %-27s %-8s %s\n' "$j" "$(job_label "$j")" "$pid" "$(job_store "$j")"
+    done
+    say ""
+    say "every ds4-server process on this box:"
+    local all; all=$(all_servers)
+    if [ -n "$all" ]; then
+        printf '%s\n' "$all" | while IFS=$'\t' read -r p cwd; do
+            printf '  pid %-8s %s\n' "$p" "$cwd"
+        done
+    else
+        say "  none — the box is free"
+    fi
+    say ""
+    say "one profile at a time (REQ-6): the engine locks a second process (ds4.c:63365)."
+    say "select one with JOB=<profile> ./ds4srv <command>."
+}
+
+do_doctor() {
+    local bad=0
+    plutil -lint "$PLIST_SRC" >/dev/null 2>&1 && say "  plist ok        $PLIST_SRC" \
+        || { say "  plist BAD or missing  $PLIST_SRC"; bad=1; }
+    [ -f "$PLIST_DST" ] && say "  installed       $PLIST_DST" \
+        || say "  not installed   run ./ds4srv install"
+    [ -x "$REPO/$SERVE" ] && say "  serve script ok   $SERVE" \
+        || { say "  serve script MISSING or not executable: $SERVE"; bad=1; }
+    [ -x "$REPO/$LAUNCHER" ] && say "  launcher ok       $LAUNCHER" \
+        || { say "  launcher MISSING or not executable: $LAUNCHER"; bad=1; }
+    if codesign -v "$BIN" 2>/dev/null; then
+        say "  binary verifies $(digest "$BIN")"
+    else
+        say "  binary does NOT verify — the serve script will refuse to start it"; bad=1
+    fi
+    # The seam gate: the launcher's own argv against the real binary. It runs the
+    # parser and stops at the instance lock, so it is safe with a server up.
+    if [ -x "$REPO/$LAUNCHER" ]; then
+        if CHECK=1 "$REPO/$LAUNCHER" 2>&1 | grep -q 'SEAM OK'; then
+            say "  seam ok           $LAUNCHER accepts every flag on $(digest "$BIN")"
+        else
+            say "  seam FAIL         CHECK=1 ./$LAUNCHER — read its output; a flag this binary"
+            say "                    does not know is a failed start, not a warning"; bad=1
+        fi
+    fi
+    local owner; owner=$(box_owner) && { say "  WARNING  another profile's job holds the box: $owner"; bad=1; }
+    local pid; pid=$(server_pid)
+    if [ -n "$pid" ]; then
+        say "  port 8080       held by pid $pid (a second server cannot bind it)"
+    else
+        say "  port 8080       free"
+    fi
+    if [ "$pid" = "$(job_pid)" ] && [ -n "$pid" ]; then
+        say "  supervised      the running server is this job's process"
+    elif target_loaded; then
+        say "  WARNING  the running server was not started by this job; a start from"
+        say "           your terminal will fail to bind 8080 until it is stopped"
+    fi
+    [ "$bad" = 0 ] && say "  doctor: nothing blocks a start" || say "  doctor: fix the lines above first"
+    return "$bad"
+}
+
+# Bootstrap the plist, and say what launchd actually meant.
+#
+# "Bootstrap failed: 5: Input/output error" is what launchd prints when the job is
+# already loaded. It fired twice in the field during an install where the bootout above
+# had not settled, and both times it read like a broken box. The job is loaded either
+# way, so this is not a failure -- but an already-loaded job is NOT the new plist
+# taking effect, and that is the sentence an operator needs.
+bootstrap_plist() {
+    local out
+    if out=$(launchctl bootstrap "$DOMAIN" "$PLIST_DST" 2>&1); then
+        return 0
+    fi
+    if target_loaded; then
+        say "launchd says the job is already loaded (${out})"
+        say "  not a failure, and not the new plist either: ./ds4srv restart rolls onto the installed binary"
+        return 0
+    fi
+    fail "bootstrap failed: $out"
+}
+
+do_install() {
+    [ -f "$PLIST_SRC" ] || fail "no $PLIST_SRC"
+    plutil -lint "$PLIST_SRC" >/dev/null || fail "$PLIST_SRC does not parse"
+    guard_other_profile || return 1
+    mkdir -p "$HOME/Library/LaunchAgents"
+    if [ -n "$LEGACY_LABEL" ] && launchctl list 2>/dev/null | grep -q "$LEGACY_LABEL"; then
+        # TERM first, then retire the job: launchd terminates a removed job its own
+        # way, and a server that gets SIGTERM from us has the chance to write its
+        # shutdown checkpoint first.
+        local lpid; lpid=$(server_pid)
+        [ -n "$lpid" ] && { say "sending SIGTERM to pid $lpid so it can write its shutdown checkpoint"; kill "$lpid" 2>/dev/null || true; }
+        say "retiring the legacy submitted job $LEGACY_LABEL"
+        launchctl remove "$LEGACY_LABEL" || say "  could not remove $LEGACY_LABEL"
+        for _ in $(seq 1 60); do [ -z "$(server_pid)" ] && break; sleep 1; done
+    fi
+    if target_loaded; then
+        say "booting out the current $LABEL first, so the new plist takes effect"
+        launchctl bootout "$TARGET" || true
+    fi
+    cp "$PLIST_SRC" "$PLIST_DST" || fail "could not copy the plist to $PLIST_DST"
+    say "installed $PLIST_DST"
+    bootstrap_plist || return 1
+    say "loaded. ./ds4srv status shows the pid once the server is listening."
+}
+
+do_uninstall() {
+    if target_loaded; then launchctl bootout "$TARGET" && say "job stopped and removed"; fi
+    if [ -f "$PLIST_DST" ]; then rm -f "$PLIST_DST" && say "removed $PLIST_DST"; fi
+    if [ -n "$LEGACY_LABEL" ] && launchctl list 2>/dev/null | grep -q "$LEGACY_LABEL"; then
+        launchctl remove "$LEGACY_LABEL"; say "removed the legacy $LEGACY_LABEL too"
+    fi
+    say "nothing will restart the server now."
+}
+
+do_start() {
+    guard_other_profile || return 1
+    if target_loaded; then
+        say "$LABEL is already loaded; ./ds4srv restart to roll onto the installed binary"
+        return 0
+    fi
+    [ -f "$PLIST_DST" ] || { say "not installed yet — running ./ds4srv install"; do_install; return $?; }
+    bootstrap_plist || return 1
+    say "started. watch: tail -f $LOG"
+}
+
+do_stop() {
+    if ! target_loaded; then
+        say "$LABEL is not loaded"
+        if [ -n "$(server_pid)" ]; then
+            say "a server is running (pid $(server_pid)) but the job is not — it was started by"
+            say "hand, so it is left alone. Kill that pid yourself if you want it gone."
+        fi
+        return 0
+    fi
+    local jp; jp=$(job_pid)
+    launchctl bootout "$TARGET" || true
+    # Wait for the pid we knew about, not for "no ds4-server anywhere": with a second
+    # profile defined, an unrelated process must not make this report a failure.
+    for _ in $(seq 1 90); do
+        [ -z "$jp" ] && [ -z "$(job_pid)" ] && break
+        [ -n "$jp" ] && [ -z "$(ps -o pid= -p "$jp" 2>/dev/null)" ] && break
+        sleep 1
+    done
+    if [ -n "$jp" ] && [ -n "$(ps -o pid= -p "$jp" 2>/dev/null)" ]; then
+        say "pid $jp still running after 90s — the server did not exit on SIGTERM. Not force-killing;"
+        say "that would lose its shutdown checkpoint. Look at $LOG."
+        return 1
+    fi
+    say "stopped, and it stays stopped: the job is out of $DOMAIN."
+    say "./ds4srv start brings it back."
+}
+
+do_restart() {
+    target_loaded || { say "$LABEL is not loaded — starting it instead"; do_start; return $?; }
+    say "restarting onto $(digest "$BIN") (the server takes SIGTERM, writes its shutdown checkpoint, and launchd starts the next one)"
+    local out
+    if ! out=$(launchctl kickstart -k "$TARGET" 2>&1); then
+        say "kickstart failed: $out"
+        say "  the job's state is what matters now: ./ds4srv status, and the server's own tail: ./ds4srv logs 40"
+        return 1
+    fi
+    say "requested. Watch it come back with: ./ds4srv logs 40"
+}
+
+do_logs() {
+    local n="${1:-40}"
+    [ -f "$LOG" ] || fail "no $LOG — this profile has not written one yet"
+    tail -n "$n" "$LOG"
+}
+
+case "${1:-status}" in
+    status)    do_status ;;
+    doctor)    do_doctor ;;
+    install)   do_install ;;
+    uninstall) do_uninstall ;;
+    start)     do_start ;;
+    stop)      do_stop ;;
+    restart)   do_restart ;;
+    jobs)      do_jobs ;;
+    logs)      shift; do_logs "$@" ;;
+    help|-h|--help) sed -n '2,50p' "$0" ;;
+    *) fail "unknown command '$1'. ./ds4srv help" ;;
+esac

@@ -612,7 +612,7 @@ HTTPS fetches back to SSH. `build.sh` therefore fetches anonymously over HTTPS
 On a machine without those quirks the same command still works (public repo, no
 credential needed) — don't "clean it up" per-machine without re-reading this
 section. Pushing to the fork has the same SSH problem; the working form is
-`git -c credential.helper= push <push url carrying a token slot> <branch>`.
+push over HTTPS with the credential the CLI auth helper holds. The working one-liner is **not** written here, because it carries a token inside the URL — a tokenized URL belongs in the private runbook, never in a tracked file, not even as a template.
 
 ## Do-not list
 

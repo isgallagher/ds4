@@ -140,3 +140,5 @@ __pycache__/
 /tests/test_kvstore_near_tail
 /tests/test_qwen4_prompt_checkpoint
 /tests/test_qwen_tool_disk_key
+/ds4-router
+/tests/test_prompt_prefix

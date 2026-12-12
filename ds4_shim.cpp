@@ -132,10 +132,16 @@ void terminate_child(const char * why) {
 // child mode: run the launcher, answer the router, stay the parent until one of us ends
 int child_mode(int argc, char ** argv, const char * router_port) {
     std::vector<std::string> args(argv, argv + argc);
-    const std::string alias = flag_value(args, "--alias");
-    const std::string port  = flag_value(args, "--port");
-    const std::string host  = flag_value(args, "--host");
-    const std::string model = flag_value(args, "--model");
+    const std::string alias  = flag_value(args, "--alias");
+    const std::string port   = flag_value(args, "--port");
+    const std::string host   = flag_value(args, "--host");
+    const std::string model  = flag_value(args, "--model");
+    // the context the INI declares. Measured 2026-12-11: `update_args` renders every
+    // preset key the router does not own, so a section with `ctx-size` reaches the child
+    // as `--ctx-size <n>` (router log: `--ctx-size 524288`). It must become CTX= or the
+    // launcher's own default wins and the router advertises a context the engine does
+    // not run — the model card lies to every client, and the KV budget is sized wrong.
+    const std::string ctx    = flag_value(args, "--ctx-size");
 
     if (alias.empty() || port.empty()) {
         logmsg("the router gave us no --alias/--port (alias='%s' port='%s')", alias.c_str(), port.c_str());
@@ -148,8 +154,9 @@ int child_mode(int argc, char ** argv, const char * router_port) {
         logmsg("no ds4 row for model name='%s' — add it to the model table", alias.c_str());
         return 1;
     }
-    logmsg("child mode: router_port=%s name=%s port=%s host=%s launcher=%s",
-           router_port, alias.c_str(), port.c_str(), host.c_str(), row.launcher.c_str());
+    logmsg("child mode: router_port=%s name=%s port=%s host=%s ctx=%s launcher=%s",
+           router_port, alias.c_str(), port.c_str(), host.c_str(),
+           ctx.empty() ? "(launcher default)" : ctx.c_str(), row.launcher.c_str());
 
     // the env the launcher reads. PORT/HOST come from the router (it forces the child to
     // bind loopback and picks an ephemeral port), so the child is unreachable except
@@ -158,6 +165,7 @@ int child_mode(int argc, char ** argv, const char * router_port) {
     env.push_back("PORT=" + port);
     if (!host.empty()) env.push_back("HOST=" + host);
     if (!model.empty() && model != "unknown") env.push_back("MODEL=" + model);
+    if (!ctx.empty()) env.push_back("CTX=" + ctx);
     env.push_back("DS4_LOCK_FILE=" + std::string(DS4_SHIM_STATE_DIR) + "/" + alias + ".lock");
     env.push_back("DS4_MODEL_NAME=" + alias);
     for (const auto & kv : env) {
@@ -228,12 +236,40 @@ int child_mode(int argc, char ** argv, const char * router_port) {
                     std::fflush(stderr);
                     if (!ready && one.find(ready_needle) != std::string::npos) {
                         ready = true;
+                        // The key names here are the router's, not ours, and the first
+                        // version of this block got them wrong. It sent "modalities":
+                        // {input,output}, and the router only reads
+                        // loaded_info.architecture.{input_modalities,output_modalities}
+                        // (server-models.cpp:1673-1691), so the card it served named our
+                        // picture model text-only. Measured 2026-12-11 through a live
+                        // router: input_modalities ["text"] for qwen3.8-flash-next.
                         json info = {
                             {"model_path",  model},
                             {"model_alias", alias},
-                            {"modalities",  json{{"input",  json::array({"text", "image"})},
-                                                 {"output", json::array({"text"})}}},
+                            {"architecture", {
+                                {"input_modalities",  json::array({"text", "image"})},
+                                {"output_modalities", json::array({"text"})},
+                            }},
                         };
+                        // Their own GGUF reader cannot parse our files: on this box it logs
+                        // "tensor 'per_layer_token_embd.weight' has offset 74868770080,
+                        // expected 74868746752" and leaves n_ctx_train at 0, and the card
+                        // then carries no context_length at all (server-models.cpp:2534).
+                        // The INI declares the context and the router handed it to us as
+                        // --ctx-size, so we put the number back. It merges only keys the
+                        // card lacks (:2569), so this fills a hole and never overwrites.
+                        // A NUMBER, not the string --ctx-size gave us: their own field is
+                        // uint32_t n_ctx_train (:2533) and a client does arithmetic on it.
+                        // The first version of this line shipped a quoted "524288" and a
+                        // probe of the live card caught it (`type str`).
+                        if (!ctx.empty()) {
+                            try {
+                                info["context_length"] = std::stoul(ctx);
+                            } catch (const std::exception &) {
+                                logmsg("--ctx-size '%s' is not a number — the card keeps "
+                                       "no context_length", ctx.c_str());
+                            }
+                        }
                         // no "memory" field on purpose: a ds4 child's residency is invisible
                         // to --models-memory-margin (gap G5), so we do not pretend otherwise
                         tell_router(server_state_to_str(SERVER_STATE_READY), info);

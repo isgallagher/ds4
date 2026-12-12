@@ -121,7 +121,8 @@
 #       Responses replay: accept non-terminal item status, drop unknown
 #       item types (the "400 API" fix). No upstream PR.
 #   0002-responses-heal-forked-checkpoint.patch
-#       Responses fork-heal in the miss path (our PR antirez/ds4#1194):
+#       Responses fork-heal in the miss path (offered upstream as antirez/ds4#1194,
+#       CLOSED UNMERGED 2026-12-11 — the branch is retired and the concern stays ours):
 #       skip the forked evict-store, reject a forked disk load, heal-sync the
 #       canonical prompt. Kept as the safety net while #1169/#1175/#1170 aim
 #       to prevent the forks in the first place.

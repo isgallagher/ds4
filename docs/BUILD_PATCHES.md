@@ -91,7 +91,7 @@ we build on while they wait for merge; group B is our own fixes.
 | A7 | `patches/upstream/pr1216.patch` | pick the **longest** text-prefix disk checkpoint in one pass, and stop re-hashing the prompt per candidate | PR #1216 @ `402c80b`, open |
 | A8 | `patches/upstream/pr1197.patch` | accept WebP images on macOS through ImageIO (a pasted WebP used to answer a generic 400) | PR #1197 @ `cea545e`, open |
 | B1 | `patches/0001-responses-accept-nonterminal-status.patch` | accept non-terminal item status + drop unknown item types on Responses replay (the "400 API" fix) | ours, no PR |
-| B2 | `patches/0002-responses-heal-forked-checkpoint.patch` | fork-heal in the miss path | ours, **PR antirez/ds4#1194** (draft) |
+| B2 | `patches/0002-responses-heal-forked-checkpoint.patch` | fork-heal in the miss path | ours — **PR antirez/ds4#1194 CLOSED 2026-12-11, upstream did not take it.** The concern ships inside the generated contract patch, and its mechanism is now **keep + bounded search** (C11(c): `ds4_kvstore_lookup_bound` / `find_text_prefix_bound` / `try_load_text_bound`), not the discard-on-request the PR proposed — that shape was ruled out on 2026-11-28 |
 | B3 | `patches/0003-responses-cache-miss-probe.patch` | `DS4_CACHE_MISS_DEBUG=1` first-diff window on a miss (diagnostic only) | ours, diagnostic |
 | B4 | `patches/0004-responses-vision-block-continuation.patch` | copy the full vision block into the live KV continuation suffix | ours, no PR |
 | B5 | `patches/0006-vision-embedding-cache-fingerprint-key.patch` | key the vision embedding cache on the pixel fingerprint (SHA-256 of decoded width/height/RGB, the KV tier's identity) instead of exact client bytes, so a client re-encoding the same pixels turn to turn still hits | ours, no PR |
@@ -178,9 +178,9 @@ tracker order does not contain them both.
 | Our patches | `patches/` | `0001`…`0004`, `0006`…`0020` (0005 is archived), numbered; next free is `0021` — and the standing rule (owner, 2026-11-26) is to **extend the patch whose concern it belongs to rather than mint a new number for every discrete change** |
 | Archived patch | `patches/archive/` | kept for the record, never applied |
 | Upstream repo | `origin` = `git@github.com:antirez/ds4` (SSH — unusable on this box, see §Fetch) | upstream branch is **`main`**, not `master` |
-| Fix branch | `fix/responses-replay-status-tolerance` (**local only** — removed from the fork 2026-11-11: its commit metadata carried machine-default emails and the fork is public) | carries `build.sh` + `patches/` + docs; the local branch is the record/fallback; never push it again |
-| **Live contract branch** | `contract/b3f5018` (fork `isgallagher/ds4`) | the same artifacts re-landed fresh on `b3f5018` (a fresh branch, never a history replay); the running server builds from this branch |
-| PR branch (clean artifact) | `pr/responses-fork-heal` (fork `isgallagher/ds4`, PR #1194) | single code commit only. **Never** put `build.sh`/`patches/`/private docs on it |
+| Fix branch | `fix/responses-replay-status-tolerance` (**local only** — removed from the fork 2026-11-11: its commit metadata carried machine-default emails and the fork is public) | carries `build.sh` + `patches/` + docs; the local branch is the record/fallback; never push it again. **This class recurred 2026-12-11 on the PR branch below — the lesson is that the scan has to cover commit *metadata*, not only file content** |
+| **Live contract branch** | `contract/68112aa` (fork `isgallagher/ds4`) | the current pin; the running server builds from this branch. `contract/b3f5018` is the previous pin, kept for the record |
+| ~~PR branch (clean artifact)~~ | `pr/responses-fork-heal` — **RETIRED 2026-12-11**: PR #1194 closed, branch deleted from the fork | Its head commit carried `committer <user>@<machine-hostname>` (a git default, from before `user.email` was set in this repo). Sequence used, in order: rebuild the commit object with **only** the `committer` line replaced (tree, parents, author, message bytes verified identical), force-push so the PR's commit list went clean, then close and delete. **Residual, measured:** the old commit is still served by direct SHA (HTTP 200 on both repos) because GitHub keeps a closed PR's object snapshot, but the PR page renders no old SHA and no hostname, so it is reachable only by someone who already has the 40 characters. **The rule that follows: check `git log --format='%ae %ce'` for the machine hostname before any branch goes to the fork, and set `user.email` in a fresh clone on day one.** |
 | Running server | `pgrep -f "ds4-server --ctx"` | one server at a time on this box |
 | Debug launcher | `~/.ds4/fc-debug/start-probe-trace.sh` | probe env + `--trace`, capture home `~/.ds4/fc-debug/` |
 
@@ -686,8 +686,11 @@ runbook, never in a tracked file, not even as a template. Read it from there.
 
 ## Do-not list
 
-- Don't add `patches/` or `build.sh` to `pr/responses-fork-heal` (the PR artifact
-  stays a single code commit).
+- Don't push a branch to the public fork without scanning its commit **metadata** as well as its diff:
+  `git log --format='%ae %ce' <base>..<branch>` must contain no machine hostname and no non-noreply
+  address (this is what retired `pr/responses-fork-heal` on 2026-12-11, and `fix/responses-replay-status-tolerance`
+  on 2026-11-11).
+- Don't add `patches/` or `build.sh` to a PR artifact branch (the PR artifact stays a single code commit).
 - Don't hand a new serving binary to the owner for a restart without checking
   `~/.ds4/bin/ds4-server.previous` exists. If it does not, `build.sh` has not run
   since the last install and there is no rollback — snapshot the installed binary by

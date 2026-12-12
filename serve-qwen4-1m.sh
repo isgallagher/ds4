@@ -34,7 +34,24 @@
 set -u
 REPO="$HOME/repos/ds4"
 LAUNCHER=./start-qwen4-35b-1m.sh
-BIN="$REPO/ds4-server"
+# Which binary this job serves — see serve-qwen38-512k.sh and docs/CUTOVER.md.
+# The prod pointer is what ./ds4srv cutover flips; with no pointer the job serves
+# this repo's own build.
+PROD="$HOME/.ds4/serve/qwen4-1m/prod"
+if [ -n "${DS4_BIN:-}" ]; then
+    BIN="$DS4_BIN"
+elif [ -L "$PROD" ]; then
+    BIN=$(readlink "$PROD")
+    case "$BIN" in /*) ;; *) BIN="$(dirname "$PROD")/$BIN" ;; esac
+    if [ ! -x "$BIN" ]; then
+        echo "$(date '+%F %T') refusing to serve: the prod pointer $PROD dangles at $BIN" >&2
+        echo "$(date '+%F %T')   fix: ln -sfn <binary> $PROD   or   ./ds4srv revert" >&2
+        exit 1
+    fi
+else
+    BIN="$REPO/ds4-server"
+fi
+export DS4_BIN="$BIN"
 
 cd "$REPO" || exit 1
 

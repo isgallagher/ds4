@@ -26,7 +26,24 @@
 set -u
 REPO="$HOME/repos/ds4"
 LAUNCHER=./start-qwen38-512k.sh
-BIN="$REPO/ds4-server"
+# Which binary this job serves. The prod pointer is what `./ds4srv cutover` flips,
+# so the job definition never changes and a revert is one symlink write. With no
+# pointer (a fresh box, or a hand start) the job serves this repo's own build.
+PROD="$HOME/.ds4/serve/512k/prod"
+if [ -n "${DS4_BIN:-}" ]; then
+    BIN="$DS4_BIN"
+elif [ -L "$PROD" ]; then
+    BIN=$(readlink "$PROD")
+    case "$BIN" in /*) ;; *) BIN="$(dirname "$PROD")/$BIN" ;; esac
+    if [ ! -x "$BIN" ]; then
+        echo "$(date '+%F %T') refusing to serve: the prod pointer $PROD dangles at $BIN" >&2
+        echo "$(date '+%F %T')   fix: ln -sfn <binary> $PROD   or   ./ds4srv revert" >&2
+        exit 1
+    fi
+else
+    BIN="$REPO/ds4-server"
+fi
+export DS4_BIN="$BIN"
 
 cd "$REPO" || exit 1
 

@@ -314,7 +314,11 @@ fi
 # argument list and not that the argument list is legal. Argument parsing happens
 # before the single-instance lock (ds4.c:63365), so CHECK=1 is safe to run while the
 # server that serves this agent is up: it loads nothing and binds nothing.
-CMD=(./ds4-server
+# Which binary to run. The job exports DS4_BIN from ~/.ds4/serve/512k/prod (see
+# ds4srv cutover and docs/CUTOVER.md). A hand start with no DS4_BIN runs this
+# repo's build, exactly as before the pointer existed.
+BIN="${DS4_BIN:-./ds4-server}"
+CMD=("$BIN"
   --ctx "$CTX"
   ${BATCH[@]+"${BATCH[@]}"}
   --port "$PORT" --host "$HOST" --cors

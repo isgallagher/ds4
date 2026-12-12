@@ -1,0 +1,117 @@
+# Cutover — prod, candidate, and the deterministic revert
+
+One job per profile, one binary pointer, one decision rule. The agent that would
+otherwise be asked to decide is served by the server being swapped, so the decision
+lives in `ds4srv` and a human reads the receipt afterwards.
+
+## The layout
+
+| Path | What it is |
+|---|---|
+| `~/.ds4/serve/<job>/prod` | Symlink. The binary the job runs. This is prod. |
+| `~/.ds4/serve/<job>/previous` | Symlink. Whatever prod was before the last flip. The revert target. |
+| `~/.ds4/serve/<job>/prod.json` | What prod is: digest, git sha, promotion time, note. |
+| `~/.ds4/bin/ds4-server.<stamp>` | Every binary ever served or replaced. The manual restore path. |
+| `~/.ds4/cutover/LAST.json` | The last cutover or revert: state, from, to, reason. |
+| `~/ds4-<profile>.log` | The job's log. launchd appends both streams. |
+
+`serve-qwen38-512k.sh` resolves the pointer, verifies the binary it is about to run,
+snapshots it, and execs the launcher with `DS4_BIN` set. `start-qwen38-512k.sh` runs
+`${DS4_BIN:-./ds4-server}`, so a hand start with no pointer still runs the repo's own
+build. The launchd job never changes, which is the point: a cutover is one symlink
+write plus one graceful restart, and a revert is the same two things.
+
+## Day to day
+
+```sh
+cd ~/repos/ds4
+./build.sh                                   # installs ./ds4-server, snapshots the old one
+codesign -v ./ds4-server                     # must print nothing
+JOB=512k ./ds4srv cutover --dry-run          # pre-flight only. Kills nothing, writes nothing
+JOB=512k ./ds4srv cutover --note "what changed and why"
+```
+
+`cutover` runs in this order and stops at the first failure, before it touches the box:
+
+1. `codesign -v` on the candidate.
+2. The seam gate: `env -u DS4_LOCK_FILE DS4_BIN=<candidate> CHECK=1 ./start-<profile>.sh`.
+   This is the real binary parsing the real argv, and it stays model-free because the
+   lock the live server holds stops it before `model_open`.
+3. Prod seed. With no pointer yet, the binary the running process was started from
+   becomes prod, because that is the observed truth. Nothing is invented.
+4. Stop whoever holds the box. `SIGTERM` only. A process that will not exit inside 150 s
+   aborts the run: it is still draining its in-flight turn, and force-killing it loses
+   the shutdown checkpoint.
+5. Flip `prod` to the candidate, keeping the old target in `previous`.
+6. Start the job, or kick it if it is already loaded.
+7. Wait for the server's own `listening` line in the log, read from a byte marker taken
+   after the stop. Default ceiling 300 s.
+8. The pass checks below.
+
+## The pass checks
+
+`JOB=512k ./ds4srv probes` runs the same set against whatever is live, and changes
+nothing. Run it before you trust a cutover, and after.
+
+| Check | Fatal | Note |
+|---|---|---|
+| `/v1/models` answers and carries a model id | yes | |
+| `context_length` equals the profile (`524288`, `1048576`) | yes | catches a preset or flag that disagrees with the engine |
+| one completion of 8 tokens returns HTTP 200 with tokens and text | yes | text may sit in `reasoning_content` |
+| resident memory below `iogpu.wired_limit_mb` | yes | |
+| `listening` appears in the log inside the ceiling | yes | |
+| the server process exits before it listens | yes | reported with the last five log lines |
+| `kv cache sweep … removed=N kept=N` | no | reported. A cold store is not a failure |
+
+The reasoning-model detail is load-bearing. Measured on this box 2026-12-12: a
+`max_tokens: 8` probe returns `finish_reason: length` with `content: ""` and the text in
+`reasoning_content`. An assertion on `content` alone reverts a healthy server. The probe
+accepts either field and requires `usage.completion_tokens` above zero.
+
+Note also that ds4 has no `/health` endpoint: it answers `unknown endpoint`, so a
+status-code check on `/health` fails on a perfectly healthy server. `/v1/models` is the
+liveness probe.
+
+## On failure
+
+`cutover` flips `prod` back to `previous`, kicks the job, waits, and re-runs the checks.
+
+- `REVERTED` — prod serves again, and the candidate stays on disk unbroken.
+- `REVERT FAILED TOO` — the loud case. The message prints both pointer paths and the one
+  command that restores by hand.
+- `--hold` skips the auto-revert when a failing candidate must be inspected. The receipt
+  records `held`.
+
+Read the receipt before anything else:
+
+```sh
+cat ~/.ds4/cutover/LAST.json
+JOB=512k ./ds4srv status
+JOB=512k ./ds4srv logs 60
+```
+
+## After a pass
+
+- `prod.json` carries the new digest and the repo sha, so prod is a rebuildable state and
+  not a lucky file on disk.
+- Read the store next: `grep -E 'kv cache sweep|batched mode' ~/ds4-512k.log | tail -2`.
+  `removed=0` means the provenance frame matched and the store stayed warm.
+- Soak it, then `JOB=512k ./ds4srv promote` blesses the binary in place with no restart.
+
+## Measured cost
+
+From the last full start on the 512k profile: 69.73 GiB of weights warmed in 11.8 s,
+`listening` one second later, the first served turn 17 s after that, and a 2,319-file
+store swept in the same second as listening. **A cutover costs about 30 seconds with no
+service, and a revert costs the same again.** `LOAD_TIMEOUT` and `PROBE_TIMEOUT` are
+environment overrides for the two ceilings.
+
+## What this is not
+
+- **Not a build.** `build.sh` builds and installs. `ds4srv` decides which binary the
+  server runs and when.
+- **Not a second server.** One engine runs on this box at a time, so a candidate cannot
+  be proven while prod serves. That is why the checks run after the flip, and why the
+  revert has to be one command that a script can decide to run.
+- **Not the patch contract.** `docs/BUILD_PATCHES.md` owns that, and §Swapping the live
+  server points here.

@@ -593,10 +593,13 @@ conversation's prefill falls from ~20,000 tokens to the new turn's tokens.
 
 ## Swapping the live server onto a fresh build
 
-**Restarting ends the owner's live session's live KV. Never restart without the
-owner's go** (standing go exists for the capture/work server, not for a live
-owner session). Their session re-prefills from disk or from zero — warn them
-which.
+**Use `./ds4srv cutover`. It is the deterministic path, and `docs/CUTOVER.md` is the
+procedure.** Restarts on this box are pre-authorized by the owner (standing ruling,
+2026-12-02: restart the server and dump the checkpoint store rather than hold a fix),
+and a cold store is not a cost worth asking about — the store is a cache. What is still
+mechanical, not permission: the server being swapped may be the one serving the agent
+that issued the command, so the fire goes detached, and the decision to revert lives in
+the script rather than in a turn that can be killed.
 
 ```sh
 cd ~/repos/ds4 && ./build.sh          # installs + re-signs ./ds4-server

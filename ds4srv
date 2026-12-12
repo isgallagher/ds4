@@ -10,6 +10,13 @@
 #   JOB=512k ./ds4srv install            load the job from launchd/*.plist, retire the old one
 #   JOB=512k ./ds4srv uninstall          stop it and remove the installed plist
 #   JOB=512k ./ds4srv doctor             check everything that would break a start
+#
+# Cutover verbs — the prod/candidate path (docs/CUTOVER.md is the procedure):
+#   JOB=512k ./ds4srv probes             run the pass checks against what is live
+#   JOB=512k ./ds4srv cutover [--target B] [--dry-run] [--hold] [--note "why"]
+#                                        flip prod onto a candidate, prove it, revert on failure
+#   JOB=512k ./ds4srv revert             flip prod back to the previous binary and prove that
+#   JOB=512k ./ds4srv promote [--target B]  bless a binary as prod with no restart
 #   ./ds4srv jobs                        every profile, and which one owns the box
 #
 # JOB selects the profile. It defaults to `512k`, which is the one that serves this
@@ -62,6 +69,7 @@ case "$JOB" in
         SERVE="serve-qwen38-512k.sh"
         LAUNCHER="start-qwen38-512k.sh"
         MODEL="Qwen3.8-Flash-Next @ 524288"
+        CTX_EXPECT=524288
         LOG="$HOME/ds4-512k.log"
         STORE="$HOME/.ds4/kv-cache-512k"
         ;;
@@ -71,6 +79,7 @@ case "$JOB" in
         SERVE="serve-qwen4-1m.sh"
         LAUNCHER="start-qwen4-35b-1m.sh"
         MODEL="Qwen4-35B-A3B @ 1048576"
+        CTX_EXPECT=1048576
         LOG="$HOME/ds4-qwen4-1m.log"
         STORE="$HOME/.ds4/kv-cache-qwen4-35b-1m"
         ;;
@@ -384,9 +393,302 @@ do_logs() {
     tail -n "$n" "$LOG"
 }
 
+# ---------------------------------------------------------------------------
+# CUTOVER — move this profile onto a candidate binary, prove it, keep prod
+#
+# Why this lives in a script and not in a page: the server being swapped is the
+# one serving the agent that would otherwise be asked to decide. So the decision
+# lives here — flip, prove, and flip back on a named failure — and the human
+# reads the receipt afterwards.
+#
+# Layout, per profile, all under ~/.ds4 (never /tmp):
+#   ~/.ds4/serve/<job>/prod        symlink to the binary the job runs
+#   ~/.ds4/serve/<job>/previous    symlink to whatever prod was before the last flip
+#   ~/.ds4/serve/<job>/prod.json   what prod is: digest, git sha, when, why
+#   ~/.ds4/cutover/LAST.json       the last cutover or revert, for the next session
+#
+# The job never changes: launchd runs serve-<profile>.sh, which resolves this
+# pointer and execs the launcher with DS4_BIN set. A cutover is one symlink write
+# plus one graceful restart, and a revert is the same two things.
+# ---------------------------------------------------------------------------
+POINTER_DIR="$HOME/.ds4/serve/$JOB"
+LINK_PROD="$POINTER_DIR/prod"
+LINK_PREV="$POINTER_DIR/previous"
+PROD_JSON="$POINTER_DIR/prod.json"
+CUTOVER_DIR="$HOME/.ds4/cutover"
+RECEIPT="$CUTOVER_DIR/LAST.json"
+PORT="${PORT:-8080}"
+LOAD_TIMEOUT="${LOAD_TIMEOUT:-300}"     # seconds to wait for the server's own listening line
+PROBE_TIMEOUT="${PROBE_TIMEOUT:-180}"   # seconds for the one completion request
+
+link_target() { # absolute path a symlink points at; empty when it is missing or dangling
+    local t
+    [ -L "$1" ] || return 0
+    t=$(readlink "$1" 2>/dev/null) || return 0
+    [ -n "$t" ] || return 0
+    case "$t" in
+        /*) printf '%s\n' "$t" ;;
+        *)  printf '%s\n' "$(cd "$(dirname "$1")" && pwd)/$t" ;;
+    esac
+}
+
+set_link() { # set_link <link> <absolute-target>
+    mkdir -p "$(dirname "$1")"
+    ln -sfn "$2" "$1.new" && mv -f "$1.new" "$1"
+}
+
+running_bin() { # the executable of whichever ds4-server holds the box
+    local p; p=$(server_pid)
+    [ -n "$p" ] || return 0
+    lsof -p "$p" -a -d txt -Fn 2>/dev/null | awk '/^n/{print substr($0,2)}' | grep '/ds4-server$' | head -1
+}
+
+repo_sha() { git -C "$REPO" rev-parse --short HEAD 2>/dev/null || echo unknown; }
+
+# Every binary in a cutover message is named by digest AND full path: on this box
+# the prod binary, the candidate and the fallback are all called `ds4-server`, so
+# a basename tells you nothing about which one you are looking at.
+name() { printf '%s  %s' "$([ -e "$1" ] && digest "$1" || echo missing)" "$1"; }
+
+seam_gate() { # the real binary must parse the real argv. Model-free: DS4_LOCK_FILE is
+              # dropped so the lock the live server holds stops it before model_open
+    local bin="$1" out
+    out=$(cd "$REPO" && env -u DS4_LOCK_FILE DS4_BIN="$bin" CHECK=1 "./$LAUNCHER" 2>&1)
+    printf '%s\n' "$out" | grep -q 'SEAM OK' || { printf '%s\n' "$out" | tail -3; return 1; }
+}
+
+FAIL_WHY=""
+probe_live() { # the pass checks, against whatever is listening. Read-only.
+    FAIL_WHY=""
+    local pid; pid=$(server_pid)
+    [ -n "$pid" ] || { FAIL_WHY="no ds4-server process on the box"; return 1; }
+    local models id ctx
+    models=$(curl -s -m 10 "http://127.0.0.1:$PORT/v1/models")
+    id=$(printf '%s' "$models" | jq -r '.data[0].id // empty' 2>/dev/null)
+    ctx=$(printf '%s' "$models" | jq -r '.data[0].context_length // empty' 2>/dev/null)
+    [ -n "$id" ] || { FAIL_WHY="/v1/models answered no model id"; return 1; }
+    if [ "$ctx" != "$CTX_EXPECT" ]; then
+        FAIL_WHY="/v1/models context_length is '$ctx', expected $CTX_EXPECT"; return 1
+    fi
+    say "  ok    /v1/models — $id at $ctx"
+    local out http txt ctok cached
+    out=$(mktemp)
+    http=$(curl -s -m "$PROBE_TIMEOUT" -o "$out" -w '%{http_code}' \
+        "http://127.0.0.1:$PORT/v1/chat/completions" -H 'Content-Type: application/json' \
+        -d "{\"model\":\"$id\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with exactly one word: ready\"}],\"max_tokens\":8,\"temperature\":0}")
+    if [ "$http" != 200 ]; then
+        FAIL_WHY="the probe completion returned HTTP $http"
+        head -c 200 "$out" >&2; rm -f "$out"; return 1
+    fi
+    txt=$(jq -r '[(.choices[0].message.content // ""), (.choices[0].message.reasoning_content // "")] | map(select(. != "")) | join(" | ")' "$out" 2>/dev/null)
+    ctok=$(jq -r '.usage.completion_tokens // 0' "$out" 2>/dev/null)
+    cached=$(jq -r '.usage.prompt_tokens_details.cached_tokens // 0' "$out" 2>/dev/null)
+    rm -f "$out"
+    # A reasoning model can spend a tiny budget entirely on reasoning, which leaves
+    # `content` empty and is NOT a failure. Measured 2026-12-12 on this box: 8 tokens
+    # of max_tokens came back as reasoning_content with content "" and finish=length.
+    # What proves the engine works is that tokens were produced and text exists.
+    if [ -z "$txt" ] || [ "$ctok" = 0 ]; then
+        FAIL_WHY="the probe completion returned 200 with no tokens and no text"; return 1
+    fi
+    say "  ok    one completion — $ctok tokens, ${cached} prompt tokens from cache"
+    local rss limit; rss=$(ps -o rss= -p "$pid" | awk '{print $1}'); limit=$(sysctl -n iogpu.wired_limit_mb)
+    if [ $((rss / 1024)) -ge "$limit" ]; then
+        FAIL_WHY="resident $(printf '%.0f' $((rss / 1024))) MiB is at or over the wired limit $limit MiB"; return 1
+    fi
+    say "  ok    resident $((rss / 1024)) MiB of $limit MiB wired"
+    return 0
+}
+
+wait_listening() { # tail the job's log from a byte marker for the server's own line
+    local mark="$1" waited=0 line
+    while [ "$waited" -lt "$LOAD_TIMEOUT" ]; do
+        if tail -c +"$((mark + 1))" "$LOG" 2>/dev/null | grep -q 'ds4-server: listening on http'; then
+            say "  ok    listening after ${waited}s"
+            return 0
+        fi
+        if [ "$waited" -gt 15 ] && [ -z "$(server_pid)" ]; then
+            say "  the process went away. Last lines after the marker:"
+            while IFS= read -r line; do say "    $line"; done < <(tail -c +"$((mark + 1))" "$LOG" 2>/dev/null | tail -5)
+            FAIL_WHY="the server exited before it listened"; return 1
+        fi
+        sleep 3; waited=$((waited + 3))
+    done
+    FAIL_WHY="no 'listening' line within ${LOAD_TIMEOUT}s"; return 1
+}
+
+stop_box_holder() { # graceful only. Never SIGKILL: that loses the shutdown checkpoint.
+    local jp; jp=$(job_pid)
+    if [ -n "$jp" ]; then
+        say "  stopping the job's server pid $jp"
+        do_stop; return $?
+    fi
+    local p cwd others; others=$(all_servers)
+    [ -z "$others" ] && return 0
+    while IFS=$'\t' read -r p cwd; do
+        [ -n "$p" ] || continue
+        say "  stopping pid $p (cwd $cwd) — a server no job owns"
+        kill "$p" 2>/dev/null || true
+    done <<EOF
+$others
+EOF
+    local waited=0
+    while [ -n "$(server_pid)" ] && [ "$waited" -lt 150 ]; do sleep 3; waited=$((waited + 3)); done
+    if [ -n "$(server_pid)" ]; then
+        say "  REFUSING to force-kill: pid $(server_pid) is still up after ${waited}s."
+        say "  It is draining its in-flight turn. Look at $LOG, then re-run."
+        return 1
+    fi
+    say "  box free after ${waited}s"
+}
+
+flip_to() { # candidate becomes prod; whatever prod was becomes previous
+    local cand="$1" old; old=$(link_target "$LINK_PROD")
+    [ -n "$old" ] && set_link "$LINK_PREV" "$old"
+    set_link "$LINK_PROD" "$cand"
+    say "  prod  ${old:-<none>}  ->  $cand"
+}
+
+write_prod_json() {
+    local bin="$1" why="${2:-}"
+    printf '{\n  "job": "%s",\n  "binary": "%s",\n  "digest": "%s",\n  "git_sha": "%s",\n  "promoted_at": "%s",\n  "note": "%s"\n}\n' \
+        "$JOB" "$bin" "$(digest "$bin")" "$(repo_sha)" "$(date '+%Y-%m-%dT%H:%M:%S%z')" "$why" > "$PROD_JSON"
+}
+
+write_receipt() { # state, action, from, to, why
+    mkdir -p "$CUTOVER_DIR"
+    printf '{\n  "at": "%s",\n  "job": "%s",\n  "action": "%s",\n  "state": "%s",\n  "from": "%s",\n  "to": "%s",\n  "to_digest": "%s",\n  "reason": "%s"\n}\n' \
+        "$(date '+%Y-%m-%dT%H:%M:%S%z')" "$JOB" "$2" "$1" "$3" "$4" "$([ -n "$4" ] && digest "$4")" "$5" > "$RECEIPT"
+    say "receipt: $RECEIPT"
+}
+
+do_probes() {
+    if probe_live; then
+        say "probes: PASS on $(server_pid) running $(basename "$(running_bin)")"
+        return 0
+    fi
+    say "probes: FAIL — $FAIL_WHY" >&2
+    return 1
+}
+
+do_cutover() {
+    local target="$BIN" hold=0 dry=0 note="" prod_now cand_abs
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --target)  target="${2:-}"; shift 2 ;;
+            --note)    note="${2:-}";   shift 2 ;;
+            --hold)    hold=1; shift ;;
+            --dry-run) dry=1;  shift ;;
+            *) fail "cutover: unknown flag '$1' (see ./ds4srv help)" ;;
+        esac
+    done
+    case "$target" in /*) ;; *) target="$PWD/$target" ;; esac
+    cand_abs=$(cd "$(dirname "$target")" 2>/dev/null && printf '%s/%s' "$(pwd)" "$(basename "$target")") || fail "no candidate at $target"
+    [ -x "$cand_abs" ] || fail "candidate is not executable: $cand_abs"
+
+    say "cutover JOB=$JOB — candidate $(name "$cand_abs")"
+    codesign -v "$cand_abs" || fail "the candidate does not verify. Nothing touched."
+    say "  ok    codesign"
+    seam_gate "$cand_abs" || fail "the candidate failed the seam gate. Nothing touched."
+    say "  ok    seam — every flag in this profile's argv is accepted"
+
+    prod_now=$(link_target "$LINK_PROD")
+    if [ -z "$prod_now" ]; then
+        prod_now=$(running_bin)
+        [ -n "$prod_now" ] || prod_now="$BIN"
+        say "  seed  no prod pointer — this is what serves the box, so it is prod: $(name "$prod_now")"
+        [ "$dry" = 1 ] || set_link "$LINK_PROD" "$prod_now"
+        [ "$dry" = 1 ] || write_prod_json "$prod_now" "seeded from the live server"
+    fi
+    say "  prod  $(name "$prod_now") is the fallback"
+    if [ "$cand_abs" = "$prod_now" ]; then
+        say "the candidate IS prod. Nothing to do."; return 0
+    fi
+    if [ "$dry" = 1 ]; then
+        say "dry run — nothing was killed and nothing was flipped."
+        say "  the real run: stop the box holder, flip prod to $(basename "$cand_abs"), start the job,"
+        say "  wait for 'listening' (up to ${LOAD_TIMEOUT}s), run the pass checks, revert on any failure."
+        return 0
+    fi
+
+    local mark; mark=$(( $(wc -c < "$LOG" 2>/dev/null || echo 0) + 1 ))
+    stop_box_holder || { write_receipt "aborted" "cutover" "$prod_now" "$cand_abs" "the box holder would not exit"; return 1; }
+    flip_to "$cand_abs"
+    if ! target_loaded; then
+        if [ -f "$PLIST_DST" ]; then do_start || fail "the job would not start after the flip — prod pointer is $(basename "$cand_abs"), run ./ds4srv revert"; else do_install; fi
+    else
+        do_restart || fail "kickstart failed after the flip — run ./ds4srv revert"
+    fi
+    if wait_listening "$mark" && probe_live; then
+        write_prod_json "$cand_abs" "cutover ${note:-no note}"
+        write_receipt "cut" "cutover" "$prod_now" "$cand_abs" "${note:-pass checks green}"
+        say "CUTOVER OK — prod is $(name "$cand_abs")"
+        say "  the fallback is $(name "$(link_target "$LINK_PREV")")   (./ds4srv revert uses it)"
+        say "  read the store line: grep -E 'kv cache sweep|batched mode' $LOG | tail -2"
+        return 0
+    fi
+    say "CUTOVER FAILED — $FAIL_WHY" >&2
+    if [ "$hold" = 1 ]; then
+        write_receipt "held" "cutover" "$prod_now" "$cand_abs" "$FAIL_WHY"
+        say "  --hold: left on the candidate for inspection. ./ds4srv revert takes prod back."
+        return 1
+    fi
+    local prev; prev=$(link_target "$LINK_PREV")
+    [ -n "$prev" ] || { write_receipt "stuck" "cutover" "$prod_now" "$cand_abs" "$FAIL_WHY — no previous pointer"; fail "no previous pointer — restore by hand: ln -sfn $prod_now $LINK_PROD then ./ds4srv restart"; }
+    say "reverting to $(name "$prev")"
+    flip_to "$prev"
+    do_restart || true
+    if wait_listening "$mark" && probe_live; then
+        write_receipt "reverted" "cutover" "$cand_abs" "$prev" "$FAIL_WHY"
+        say "REVERTED — $(name "$prev") is serving again. The candidate stays on disk, unbroken."
+    else
+        write_receipt "stuck" "cutover" "$cand_abs" "$prev" "$FAIL_WHY"
+        say "REVERT FAILED TOO — $FAIL_WHY. This is the loud case." >&2
+        say "  prod pointer: $(link_target "$LINK_PROD")   previous: $prev" >&2
+        say "  manual restore: ln -sfn '$prod_now' '$LINK_PROD' && ./ds4srv restart   (tail $LOG)" >&2
+    fi
+    return 1
+}
+
+do_revert() {
+    local prev; prev=$(link_target "$LINK_PREV")
+    [ -n "$prev" ] || fail "no previous pointer at $LINK_PREV — nothing to revert to"
+    local now; now=$(link_target "$LINK_PROD")
+    say "revert JOB=$JOB — $(name "${now:-/nonexistent}") -> $(name "$prev")"
+    local mark; mark=$(( $(wc -c < "$LOG" 2>/dev/null || echo 0) + 1 ))
+    flip_to "$prev"
+    if target_loaded; then do_restart || true; else do_start || fail "the job would not start"; fi
+    if wait_listening "$mark" && probe_live; then
+        write_prod_json "$prev" "reverted from ${now:-unknown}"
+        write_receipt "reverted" "revert" "$now" "$prev" "operator revert"
+        say "REVERT OK — prod is $(name "$prev")"
+        return 0
+    fi
+    write_receipt "stuck" "revert" "$now" "$prev" "$FAIL_WHY"
+    say "REVERT NOT PROVEN — $FAIL_WHY" >&2
+    say "  tail $LOG, and the snapshot in ~/.ds4/bin is the manual path" >&2
+    return 1
+}
+
+do_promote() {
+    local target="$BIN"
+    [ "${1:-}" = "--target" ] && target="${2:-$BIN}"
+    case "$target" in /*) ;; *) target="$PWD/$target" ;; esac
+    [ -x "$target" ] || fail "not executable: $target"
+    codesign -v "$target" || fail "refusing to bless a binary that does not verify"
+    set_link "$LINK_PROD" "$target"
+    write_prod_json "$target" "promoted by hand"
+    say "prod is $(name "$target") — no restart, nothing stopped"
+    say "  the running server is unchanged; this only says the binary on disk is accepted"
+}
+
 case "${1:-status}" in
     status)    do_status ;;
     doctor)    do_doctor ;;
+    probes)    do_probes ;;
+    cutover)   shift; do_cutover "$@" ;;
+    revert)    do_revert ;;
+    promote)   shift; do_promote "$@" ;;
     install)   do_install ;;
     uninstall) do_uninstall ;;
     start)     do_start ;;
@@ -394,6 +696,6 @@ case "${1:-status}" in
     restart)   do_restart ;;
     jobs)      do_jobs ;;
     logs)      shift; do_logs "$@" ;;
-    help|-h|--help) sed -n '2,50p' "$0" ;;
+    help|-h|--help) sed -n '2,/^set -u/p' "$0" | sed '$d' ;;
     *) fail "unknown command '$1'. ./ds4srv help" ;;
 esac

@@ -148,7 +148,9 @@ WIRED_MIN_MB="${WIRED_MIN_MB:-118784}"
 LOG_LEVEL="${LOG_LEVEL:-debug}"
 EVICT="${EVICT:-read}"
 
-BIN=./ds4-server
+# Which binary to run. The job exports DS4_BIN from ~/.ds4/serve/qwen4-1m/prod
+# (see ds4srv cutover and docs/CUTOVER.md). A hand start runs this repo's build.
+BIN="${DS4_BIN:-./ds4-server}"
 [ -x "$BIN" ] || { echo "refusing: $BIN missing — run: make -j\$(sysctl -n hw.ncpu) CC=/usr/bin/clang" >&2; exit 1; }
 if ! command -v codesign >/dev/null 2>&1 || ! codesign -v "$BIN" 2>/dev/null; then
   echo "refusing: $BIN does not verify (codesign -v is not silent)" >&2
@@ -219,7 +221,7 @@ ARGS+=(--kv-cache-evict-order="$EVICT")
 banner() {
   echo "Qwen4-35B-A3B $PROFILE — ctx $CTX, sessions $SESSIONS, MTP $([ "$MTP" = 1 ] && echo on || echo off), vision embedded"
   echo "  model     $MODEL ($(awk -v s="$SIZE" 'BEGIN { printf "%.2f GiB", s/1073741824 }'))"
-  echo "  binary    $(pwd)/ds4-server  $(shasum -a 256 "$BIN" | cut -c1-16)"
+  echo "  binary    $BIN  $(shasum -a 256 "$BIN" | cut -c1-16)"
   echo "  kv store  $KV_DIR  budget ${KV_GB} GiB (min $KV_MIN_TOKENS, cold max $KV_COLD_MAX, ladder $CONTINUED)"
   echo "  experts   $([ "$STREAMING" = 1 ] && echo "streamed from SSD, automatic budget${CACHE_EXPERTS:+ ($CACHE_EXPERTS)}" || echo "fully resident — the gamble")"
   echo "  wired     ${WIRED} MB   free disk ${FREE_GB} GiB   http://127.0.0.1:${PORT}/v1/models"

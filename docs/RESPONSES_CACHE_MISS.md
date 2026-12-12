@@ -50,7 +50,7 @@ Fallback then loads the **stale disk snapshot** and re-prefills the gap: `304396
 
 **The anomaly that localizes it.** The prompt grew only **+21 tokens** over `live`, yet the common *token* prefix ends **5,634 tokens before** the live end (`304375 − 298741`). So the re-sent history — which should match the live prefix token-for-token — **diverges from the live KV mid-history.** That is the whole bug, in one line.
 
-**Victim + verified math** (session `01a1059a`, an agent session, `qwen3.8-flash-next-393k`, ctx 393216; transcript `<private-session-transcript>`):
+**Victim + verified math** (an agent session on the private box, model `qwen3.8-flash-next-393k`, ctx 393216; the transcript is a private file outside this repo):
 
 | turn | role shape | cr | note |
 |---|---|---|---|
@@ -90,7 +90,7 @@ So the miss is the **first *text* turn after a run of *tool-call* turns**, and `
 
 **PR:** `antirez/ds4#1194` — https://github.com/antirez/ds4/pull/1194 (draft, 1 commit).
 
-- **Fork/branch:** `isgallagher/ds4` branch `pr/responses-fork-heal`, single commit `ce9fd0b` (author: the fork's own GitHub identity) — a cherry-pick of the fix onto clean `origin/main` (`0aaea5a`). The PR branch carries **only the code change** (`ds4_server.c`, +56/−5); no probe, no Bug-1 parser change, no private docs, no client-specific test harness.
+- **Fork/branch:** `isgallagher/ds4` branch `pr/responses-fork-heal`, single commit `ce9fd0b` (the fork's own GitHub identity) — a cherry-pick of the fix onto clean `origin/main` (`0aaea5a`). The PR branch carries **only the code change** (`ds4_server.c`, +56/−5); no probe, no Bug-1 parser change, no private docs, no client-specific test harness.
 - **PR shape (why one commit, code-only):** the fork-heal is self-contained — it references only pre-existing symbols (`ds4_session_common_prefix`, `kv_cache_try_load`, `kv_cache_discard_failed_disk_entry`), cherry-picks clean onto `origin/main`, and builds warning-free there. The internal commit history (Bug-1, probe, private intake docs, `pi`-driven harness) is project work, not an upstream change.
 - **PR code = commit `ce9fd0b` on the fork, not `b93dd54` on the fix branch.** Difference: (1) comments reworded — no "Bug 2" / "victim" framing; (2) one added KVCACHE log line at the heal decision (`responses live checkpoint forks from client re-render`) so an operator can see the heal engage even when no disk payload is involved; (3) upstream-style commit message (imperative subject, mechanism body, machine/backend/commands per `CONTRIBUTING.md`). The local fix branch was synced to this exact code (`c8217e2` on `fix/responses-replay-status-tolerance`) so one canonical variant exists.
 - **Verification of the PR binary itself** (not just the fix-branch build) — Apple M5 Max, Metal, Qwen3.8-Flash-Next Q4 gguf, ctx 393216:
@@ -100,7 +100,7 @@ So the miss is the **first *text* turn after a run of *tool-call* turns**, and `
   - `make clean; make; ./ds4_test --server` → passes (this suite `#include`s `ds4_server.c`, so it compiles the change).
   - `make cpu` → builds (portability check).
 - **To make it ready:** `gh pr ready 1194 --repo antirez/ds4` (or via the web UI). Owner has not asked to notify upstream; it stays a draft until then.
-- **Push mechanics (this box):** SSH to github.com times out (port 443); the global `url.git@github.com:.insteadOf` rewrite forces SSH even for HTTPS remotes. Push with `git -c credential.helper= push <push url carrying a token slot> <branch>`. The `fork` remote is set to the HTTPS URL but the rewrite still bites — use the one-liner above.
+- **Push mechanics (this box):** SSH to github.com times out (port 443); the global `url.git@github.com:.insteadOf` rewrite forces SSH even for HTTPS remotes. Push over HTTPS with the credential the CLI auth helper holds; the exact one-liner lives in the private runbook and is deliberately not copied here, because it carries a token in the URL. The `fork` remote is set to the HTTPS URL but the rewrite still bites — use that one-liner.
 - **If the PR needs changes** (reviewer feedback): work on `pr/responses-fork-heal` (it is the fork's branch; `git push` it with the one-liner) — `gh pr edit 1194` for the body; the body is saved at `/tmp/fc-debug/pr-body.md` (volatile — copy it if needed).
 
 ---
@@ -125,7 +125,7 @@ So the miss is the **first *text* turn after a run of *tool-call* turns**, and `
 | `/tmp/fc-debug/FINDINGS2.md` | Bug 2 verified-state notes (this session) |
 | `/tmp/fc-debug/proxy2.py` | Logging TCP proxy 8081→8080, dumps each body to `req-<n>.json` |
 | `~/repos/ds4` branch `fix/responses-replay-status-tolerance` | Bug 1 fix (commit `10e2a71`), 1 ahead of `main`, **unpushed** |
-| Victim transcript | `<private-session-transcript>` |
+| Victim transcript | a private agent-session file on the box, outside this repo |
 
 ---
 

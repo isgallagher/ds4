@@ -46,7 +46,7 @@
 #
 # Related: serve-qwen38-512k.sh / serve-qwen4-1m.sh (a job's program),
 # launchd/*.plist (the jobs), ~/.ds4/ds4-rollback.sh (go back to the previous
-# binary), the private restart runbook (the runbook,
+# binary), the private restart runbook, outside this repo (the runbook,
 # including what to read in the log after a start).
 set -u
 
@@ -156,7 +156,7 @@ EOF
     say "  One process per machine: the engine locks (ds4.c:63365) and 8080 binds once."
     say "  A job started now would bootstrap, fail to bind, and KeepAlive would retry it."
     say "  If that server was started by hand (a terminal, a clone), stop it deliberately:"
-    say "      the private restart runbook — and note that a manual"
+    say "      the private restart runbook, outside this repo — and note that a manual"
     say "      server writes no launchd log, so ./ds4srv logs cannot show you its start."
     return 1
 }

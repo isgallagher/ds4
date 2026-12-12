@@ -679,8 +679,10 @@ HTTPS fetches back to SSH. `build.sh` therefore fetches anonymously over HTTPS
 `GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null git -c credential.helper= fetch https://github.com/antirez/ds4.git main`.
 On a machine without those quirks the same command still works (public repo, no
 credential needed) — don't "clean it up" per-machine without re-reading this
-section. Pushing to the fork has the same SSH problem; the working form is
-`git -c credential.helper= push <push url carrying a token slot> <branch>`.
+section. Pushing to the fork has the same SSH problem: push over HTTPS with the
+credential the CLI auth helper holds. The working one-liner is **not** written here,
+because it carries a token inside the URL — a tokenized URL belongs in the private
+runbook, never in a tracked file, not even as a template. Read it from there.
 
 ## Do-not list
 

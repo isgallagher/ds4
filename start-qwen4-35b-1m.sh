@@ -105,7 +105,7 @@
 #   ds4.c:63365 refuses to start while another ds4 process holds the lock, naming
 #   its pid. That is what protects the 512k server that serves the agent. To move
 #   the agent onto this model, stop that job first and fire the start detached:
-#   the private restart runbook, or
+#   the private restart runbook, outside this repo, or
 #   JOB=512k ./ds4srv stop && JOB=qwen4-1m ./ds4srv start.
 #
 # AFTER STARTUP, READ THESE

@@ -41,7 +41,7 @@ Decisive probe: reproduce with `--trace` and `trace_event()` around the cancel p
 
 ## Unknown: degeneration vs missed terminator
 
-The 62k tokens were never persisted (`<private-session-transcript>`: largest record 492 KB is the system record; abort records are 1.3 KB). So the payload cannot be inspected. Either the model degenerated inside the payload, or it emitted a closing marker the tracker did not recognize. `--trace` on a reproduction settles it.
+The 62k tokens were never persisted (the private session transcript behind it: largest record 492 KB is the system record; abort records are 1.3 KB). So the payload cannot be inspected. Either the model degenerated inside the payload, or it emitted a closing marker the tracker did not recognize. `--trace` on a reproduction settles it.
 
 ## Fix, minimal
 
@@ -58,4 +58,4 @@ A tool-enabled request whose payload never closes: a long `write`-style tool cal
 
 - Server log 17 Oct 2026 18:29:34–18:55:57 (terminal, not persisted).
 - Recovery chain after the abort: `live kv cache miss … live=322317 prompt=260290 common=182859 reason=token-mismatch` → heal → `prefill-failed` → disk cache discarded → second re-prefill 92,380 tokens in 114.6 s → 8,340 MiB KV store. One abort cost ~3 minutes.
-- Victim session: `<private-session-transcript>`.
+- Victim session: a private agent-session file on the box, outside this repo.

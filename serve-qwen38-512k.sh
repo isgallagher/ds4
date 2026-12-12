@@ -21,7 +21,7 @@
 #
 #   ./ds4srv status | start | stop | restart | logs | install | doctor
 #
-# Procedure: the private restart runbook.
+# Procedure: the private restart runbook, outside this repo.
 # Job definition: launchd/com.ds4.serve-512k.plist.
 set -u
 REPO="$HOME/repos/ds4"

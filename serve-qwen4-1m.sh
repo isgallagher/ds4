@@ -21,7 +21,7 @@
 #   policy; ./ds4srv enforces it when you ask it to start a job while the other one
 #   owns the box. Moving the agent onto this model is therefore a deliberate two-step:
 #   JOB=512k ./ds4srv stop, then JOB=qwen4-1m ./ds4srv install.
-#   Procedure: the private restart runbook.
+#   Procedure: the private restart runbook, outside this repo.
 #
 # THE MEMORY PLAN IS THE OTHER THING TO READ BEFORE YOU START THIS ONE
 #   Qwen4-35B-A3B at ctx 1048576 measures 109.16 GiB planned against a 116 GiB wired

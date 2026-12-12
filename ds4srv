@@ -158,7 +158,14 @@ do_install() {
         say "booting out the current $LABEL first, so the new plist takes effect"
         launchctl bootout "$TARGET" || true
     fi
-    cp "$PLIST_SRC" "$PLIST_DST" || fail "could not copy the plist to $PLIST_DST"
+    # The tracked plist is a template: @HOME@ is rendered here, because launchd
+    # expands nothing in ProgramArguments and the repo is public.
+    sed "s|@HOME@|$HOME|g" "$PLIST_SRC" > "$PLIST_DST" \
+        || { rm -f "$PLIST_DST"; fail "could not render the plist to $PLIST_DST"; }
+    plutil -lint "$PLIST_DST" >/dev/null \
+        || { rm -f "$PLIST_DST"; fail "the rendered plist does not parse"; }
+    grep -q "@HOME@" "$PLIST_DST" \
+        && { rm -f "$PLIST_DST"; fail "a @HOME@ placeholder survived the render"; }
     say "installed $PLIST_DST"
     bootstrap_plist || return 1
     say "loaded. ./ds4srv status shows the pid once the server is listening."

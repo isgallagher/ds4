@@ -638,3 +638,73 @@ push over HTTPS with the credential the CLI auth helper holds. The working one-l
   `0aaea5a` and is a carrier for `build.sh`/`patches/`/docs; the binary is
   upstream-tip + patches. The §Verification step 2 comparison is against the
   tested tree, not against the branch file.
+
+
+## History rewrite 2026-12-11 — old commit hash → new
+
+The fork-only history of both contract branches was rewritten on 2026-12-11.
+Personal information left the archive. Home paths, the private notes repo's name
+and its file paths, two private agent-session transcript names, one tokenized
+push URL, and machine-default commit addresses are gone from every blob, every
+commit message, and every author and committer field.
+
+Upstream is untouched. `b3f5018` is still an ancestor of this branch, and every
+upstream commit keeps its hash and its `gpgsig` header.
+
+**Mechanism.** `git filter-branch` over `68112aa..contract/68112aa` (10 commits)
+and `b3f5018..contract/b3f5018` (73 commits). One literal map runs over file
+content and over commit messages, and the identity is normalized to the fork's
+own noreply address. The map replaces: the home directory path → `@HOME@`, the
+per-user profile directory → `/etc/profiles/per-user/@USER@`, the private notes
+repo's name → `private-notes`, an agent-session transcript name →
+`<private-session-transcript>`, a private notes path or a private runbook name →
+a plain phrase that names the artifact class, a tokenized push URL →
+`<push url carrying a token slot>`.
+
+**`git-filter-repo` was tried first and rejected.** It re-serializes every commit
+it parses and drops the `gpgsig` header. That rewrote 1,201 upstream commits,
+moved the pin from `68112aa` to a hash that does not exist upstream, and broke
+the merge base. Rule for any future rewrite here: **rewrite a range, never the
+graph.**
+
+**Proof, measured on the rewritten objects before the push.**
+
+- Each new tree equals the old tree with the map applied and nothing else. Path
+  sets match, and every changed blob equals `scrub(old blob)`.
+- Zero hits for the mapped literals across the closure: file content, commit
+  messages, author fields, committer fields.
+- 83 fork-only commits, all `Ian Gallagher
+  <25665920+isgallagher@users.noreply.github.com>`.
+- The build path holds here: all 27 patches in `patches/` apply clean to
+  `b3f5018` (0 failures), and the applied tree differs from the branch tip by
+  the same file set before the rewrite and after it.
+- The public endpoint serves zero hits at the new tips, read from
+  `raw.githubusercontent.com`, not from a local tree.
+
+**Old heads.** `contract/68112aa` was `3420f77`, `contract/b3f5018` was
+`af21f05`, the tag object was `db4ff30`. GitHub still served all three by direct
+SHA when this section was written, and no ref reaches them. Its own garbage
+collection removes them; earlier removal is a GitHub Support request.
+
+**Citations.** Prose in `docs/`, the patch text under `patches/`, and five commit
+messages on this branch still carry the old hashes, and the tag message names
+`a607fe3`. They record what was true when they were written. This table closes
+them:
+
+| old | new | the commit |
+| --- | --- | --- |
+| `05de09a` | `fdb3c7b` | collapse the vision patch chain into one (0016) and land the real fix (0017) 2026-11-14 |
+| `089cdbb` | `dcab1b9` | Fix: the 512k and 1M launchers never exported DS4_QWEN4_YARN_FACTOR 2026-11-26 |
+| `3420f77` | `ac90c7d` | config: template the home paths — @HOME@ in the repo, $HOME rendered at install/build 2026-12-11 |
+| `430c450` | `1fcc9f3` | patches 0020: a row segment's frontier end may stay unaligned, plus the rollback path 2026-11-29 |
+| `45ea92a` | `9096673` | ds4srv: one control for the launchd job, and a job whose process is the server 2026-11-30 |
+| `51aa199` | `4de6a69` | contract on 68112aa: the merged code — 27 patches plus the two port fixes 2026-12-11 |
+| `825e9df` | `e1a12a8` | docs: retire the near-tail pool as behaviour, close the vision finding, fix I-3 2026-12-02 |
+| `9f1b602` | `031aede` | patches 0020: split the Qwen4 payload into a state part and row ranges 2026-11-29 |
+| `a607fe3` | `522c075` | 0020: frontier write per turn instead of prefill-chunk cadence (M25 step 4) 2026-11-30 |
+| `b30c55a` | `d8b5627` | shim: build fixes proven on the box — tell_router takes std::string, build-router makes the build dir 2026-12-11 |
+| `c81ba84` | `518b302` | docs: take the private-vault pointers and the tokenized URL out of tracked files 2026-12-11 |
+| `d3a26e0` | `d1f06a5` | patches 0014: a request never deletes a checkpoint 2026-11-28 |
+
+A hash outside this table is either upstream (unchanged) or outside this
+repository. The full 83-pair map lives in the private project notes.

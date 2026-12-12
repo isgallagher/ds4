@@ -106,6 +106,22 @@ store swept in the same second as listening. **A cutover costs about 30 seconds 
 service, and a revert costs the same again.** `LOAD_TIMEOUT` and `PROBE_TIMEOUT` are
 environment overrides for the two ceilings.
 
+## What the first run taught, 2026-12-12
+
+**The cutover itself took 27 seconds** (11:52:52 → 11:53:19): the old hand-started server exited
+inside 12 s of `SIGTERM`, the job reached `listening` 12 s later, the sweep kept 3,050 files
+(`removed=0`), and the checks passed. Two later restarts came back in 9 s and 6 s with
+`last exit code = 0`, so each one wrote its shutdown checkpoint.
+
+**A verb that ignores a flag it does not parse will act when you meant to ask.** `revert` took
+no arguments, so `./ds4srv revert --help | head -2` ran a real revert: it flipped the prod
+pointer, and then `head` closed the pipe and SIGPIPE killed the script before the restart. The
+box was left with the pointer naming one binary and memory running another — a restart would
+have silently served the old build. Every verb now refuses an argument it does not know, and
+`status` prints `MISMATCH` with both paths and the two repair commands whenever the pointer and
+the running binary disagree. **The general rule: a piped control script is a half-run control
+script, so never pipe these verbs into `head` — read the whole output or redirect it.**
+
 ## What this is not
 
 - **Not a build.** `build.sh` builds and installs. `ds4srv` decides which binary the

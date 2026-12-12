@@ -16,7 +16,10 @@
 #   JOB=512k ./ds4srv cutover [--target B] [--dry-run] [--hold] [--note "why"]
 #                                        flip prod onto a candidate, prove it, revert on failure
 #   JOB=512k ./ds4srv revert             flip prod back to the previous binary and prove that
-#   JOB=512k ./ds4srv promote [--target B]  bless a binary as prod with no restart
+#   JOB=512k ./ds4srv promote [--target B] [--fallback P] [--note "why"]
+#                                        bless a binary as prod with no restart
+# Every verb refuses a flag it does not parse, and `status` names it out loud when
+# the prod pointer and the running binary disagree.
 #   ./ds4srv jobs                        every profile, and which one owns the box
 #
 # JOB selects the profile. It defaults to `512k`, which is the one that serves this
@@ -198,6 +201,24 @@ do_status() {
         done
     fi
     local owner; owner=$(box_owner) && say "  conflict $owner — another profile's job is loaded (./ds4srv jobs)"
+    # The pointer and the running binary are two facts. When they disagree, the next
+    # restart silently serves something other than what `status` just showed you. That
+    # happened on 2026-12-12 when a `revert` was piped to `head` and SIGPIPE killed it
+    # between the flip and the restart — see docs/CUTOVER.md.
+    local ptarget; ptarget=$(link_target "$LINK_PROD")
+    local live; live=$(running_bin)
+    if [ -n "$ptarget" ] && [ -n "$live" ] && [ "$ptarget" != "$live" ]; then
+        say "  MISMATCH  prod pointer is $(name "$ptarget")"
+        say "            the running binary is $(name "$live")"
+        say "            a restart now serves the POINTER. Make them agree:"
+        say "              ./ds4srv promote --target '$live'   # accept what is running"
+        say "              ./ds4srv restart                    # or roll onto the pointer"
+    fi
+    if [ -n "$ptarget" ]; then
+        say "  prod   $(name "$ptarget")"
+    else
+        say "  prod   no pointer yet — the job would serve $BIN"
+    fi
     say "  on disk  $BIN $(digest "$BIN")"
     [ -d "$STORE" ] && say "  store    $(du -sh "$STORE" 2>/dev/null | cut -f1) in $(ls "$STORE" 2>/dev/null | wc -l | tr -d ' ') files"
     say "  log      $LOG"
@@ -563,6 +584,11 @@ write_receipt() { # state, action, from, to, why
 }
 
 do_probes() {
+    case "${1:-}" in
+        "") ;;
+        -h|--help) say "probes — the pass checks against whatever is live. Changes nothing."; return 0 ;;
+        *) fail "probes takes no arguments (got '$1'). ./ds4srv help" ;;
+    esac
     if probe_live; then
         say "probes: PASS on $(server_pid) running $(basename "$(running_bin)")"
         return 0
@@ -651,6 +677,13 @@ do_cutover() {
 }
 
 do_revert() {
+    # A verb must not act on a flag it does not parse. `revert --help | head -2` once
+    # flipped the prod pointer and then died of SIGPIPE before the restart.
+    case "${1:-}" in
+        "") ;;
+        -h|--help) say "revert — flip prod back to previous, restart the job, and prove it"; return 0 ;;
+        *) fail "revert takes no arguments (got '$1'). ./ds4srv help" ;;
+    esac
     local prev; prev=$(link_target "$LINK_PREV")
     [ -n "$prev" ] || fail "no previous pointer at $LINK_PREV — nothing to revert to"
     local now; now=$(link_target "$LINK_PROD")
@@ -671,23 +704,38 @@ do_revert() {
 }
 
 do_promote() {
-    local target="$BIN"
-    [ "${1:-}" = "--target" ] && target="${2:-$BIN}"
+    local target="$BIN" fallback="" note="promoted by hand"
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --target)   target="${2:-$BIN}"; shift 2 ;;
+            --fallback) fallback="${2:-}";   shift 2 ;;
+            --note)     note="${2:-}";       shift 2 ;;
+            -h|--help)  say "promote — bless a binary as prod with no restart, and name the fallback"; return 0 ;;
+            *) fail "promote: unknown flag '$1' (see ./ds4srv help)" ;;
+        esac
+    done
     case "$target" in /*) ;; *) target="$PWD/$target" ;; esac
     [ -x "$target" ] || fail "not executable: $target"
     codesign -v "$target" || fail "refusing to bless a binary that does not verify"
     set_link "$LINK_PROD" "$target"
-    write_prod_json "$target" "promoted by hand"
+    if [ -n "$fallback" ]; then
+        case "$fallback" in /*) ;; *) fallback="$PWD/$fallback" ;; esac
+        [ -x "$fallback" ] || fail "the fallback is not executable: $fallback"
+        codesign -v "$fallback" || fail "the fallback does not verify"
+        set_link "$LINK_PREV" "$fallback"
+    fi
+    write_prod_json "$target" "$note"
     say "prod is $(name "$target") — no restart, nothing stopped"
+    [ -n "$fallback" ] && say "  fallback is $(name "$fallback")  (./ds4srv revert uses it)"
     say "  the running server is unchanged; this only says the binary on disk is accepted"
 }
 
 case "${1:-status}" in
     status)    do_status ;;
     doctor)    do_doctor ;;
-    probes)    do_probes ;;
+    probes)    shift; do_probes "$@" ;;
     cutover)   shift; do_cutover "$@" ;;
-    revert)    do_revert ;;
+    revert)    shift; do_revert "$@" ;;
     promote)   shift; do_promote "$@" ;;
     install)   do_install ;;
     uninstall) do_uninstall ;;

@@ -1,6 +1,9 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!--
+  @HOME@ is rendered by ./ds4srv install into ~/Library/LaunchAgents/. The
+  repo is public, so a real home path here would publish the username and the
+  box's layout; launchd expands nothing, which is why the template stays.
   The launchd job that serves the 512k profile.
 
   This file is the template. ./ds4srv install copies it to

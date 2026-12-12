@@ -26,8 +26,9 @@ BUILD_DIR="${BUILD_DIR:-/tmp/llama-ds4-build}"
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 OUT="$REPO/ds4-router"
 JOBS="${JOBS:-6}"
-TABLE="${TABLE:-$REPO/router/models.table}"
+TABLE="${TABLE:-$HOME/.ds4/router/models.table}"   # rendered from the tracked template
 STATE_DIR="${STATE_DIR:-$HOME/.ds4/router}"
+PRESET="${PRESET:-$HOME/.ds4/router/models.ini}"   # rendered from router/models.ini.in
 
 say() { printf '%s\n' "$*"; }
 die() { printf 'REFUSING: %s\n' "$*" >&2; exit 1; }
@@ -57,6 +58,19 @@ say "their library : ok (llama-server-impl)"
 
 mkdir -p "$STATE_DIR"
 
+# Render the two config templates. The repo is public, so the tracked files carry
+# @HOME@ rather than a real home directory: an absolute path there would publish the
+# username and the box's layout. Neither llama.cpp's preset parser nor our shim
+# expands ~ or $HOME (checked at this pin: no expansion in common/arg.cpp or
+# common/preset.cpp), so the substitution has to happen before either reads them.
+for tpl in models.ini models.table; do
+  [ -f "$REPO/router/$tpl.in" ] || die "missing router/$tpl.in — the template is the tracked artifact"
+  sed "s|@HOME@|$HOME|g" "$REPO/router/$tpl.in" > "$STATE_DIR/$tpl" \
+    || die "could not render router/$tpl.in into $STATE_DIR"
+  grep -q '@HOME@' "$STATE_DIR/$tpl" && die "a @HOME@ placeholder survived in $STATE_DIR/$tpl"
+done
+say "config rendered  : $STATE_DIR/models.ini + models.table (@HOME@ -> $HOME)"
+
 /usr/bin/clang++ -std=c++17 -O2 \
   -DDS4_SHIM_DEFAULT_TABLE="\"$TABLE\"" \
   -DDS4_SHIM_STATE_DIR="\"$STATE_DIR\"" \
@@ -75,5 +89,7 @@ say "their tree    : still clean (ADR-004 holds)"
 say ""
 say "run it (router mode, loopback only, INI as the only model source):"
 say "  LLAMA_CACHE=\$HOME/.ds4/router/empty-cache \\"
-say "  ./ds4-router --host 127.0.0.1 --port 8080 --models-preset router/models.ini \\"
+say "  ./ds4-router --host 127.0.0.1 --port 8080 --models-preset \$HOME/.ds4/router/models.ini \\"
 say "    --models-max 1 --offline --no-models-autoload"
+say "  (the shim reads its ds4 table from $STATE_DIR/models.table by default;"
+say "   override with DS4_ROUTER_TABLE)"

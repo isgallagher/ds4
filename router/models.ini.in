@@ -15,6 +15,10 @@
 # advertises on /v1/models (REQ-12: the router cannot invent support, and R2's refusal
 # must not reject the router's own requests).
 
+# @HOME@ is rendered to the real home directory by ./build-router.sh into
+# ~/.ds4/router/models.ini. Keep it that way: this repo is public, and an absolute
+# path here would publish the username and the box's layout. Neither llama.cpp's
+# preset parser nor the shim expands ~ or $HOME, so never hand-edit the rendered copy.
 [*]
 # one model resident at a time — his ruling, and the arithmetic: Flash-Next at 512k
 # plans ~100 GiB and streamed Qwen4 at 1M plans 109.16 GiB against a 116 GiB wired limit

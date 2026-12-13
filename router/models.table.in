@@ -28,10 +28,26 @@
 #               the file is the shared maximum gap G10 is about: one store's inventory
 #               sees only its own directory, so the sum is the only number that knows the
 #               volume. build-router.sh refuses a set whose sum cannot fit.
+#   R6 — the weights (design §9.10). The shim checks these before it spawns anything:
+#   WEIGHTS_MIN_GB  the smallest the model file may be. Absent or short is a REFUSAL with
+#               the path and the numbers in the log, not an engine error on a bad mmap.
+#               Set these from `ls -l`, with room: the files on this box are
+#               Qwen3.8-Flash-Next-Q4.gguf = 165.1 GiB (floor 60) and
+#               Qwen4-35B-A3B-BF16.gguf   = 105.9 GiB (floor 100). A floor above the real
+#               size would refuse a good model and stop the box cold.
+#   FETCH       1 arms the fetch when the weights are missing; anything else refuses.
+#               Off by default on purpose: the biggest target here is 105.91 GiB and it
+#               took 21 minutes to pull (measured 2026-12-10) onto the volume that holds
+#               the checkpoint stores, while the box serves an agent.
+#   FETCH_TARGET  the target name given to ds4's own ./download_model.sh. Required when
+#               FETCH=1 — the shim never guesses which file to pull, and llama.cpp's
+#               downloader is not used at all (REQ-12, ADR-007: the target list, the
+#               expected size and the checksum are ds4's truth).
+#   DS4_DOWNLOAD_SCRIPT  optional override of $HOME/repos/ds4/download_model.sh.
 #
 # A new model = one INI section + one row here. That is the whole upgrade path
 # REQ-12 asked for: the pin move brings the model support, these two lines wire it up.
 
 # name                 launcher                    ds4 knobs (env the launcher already reads)
-qwen3.8-flash-next     @HOME@/repos/ds4/start-qwen38-512k.sh   KV_GB=240 SESSIONS=1 YARN=2.0 IDLE_UNLOAD_MIN=15
-qwen4-35b-a3b          @HOME@/repos/ds4/start-qwen4-35b-1m.sh  KV_GB=96 SESSIONS=1 IDLE_UNLOAD_MIN=15
+qwen3.8-flash-next     @HOME@/repos/ds4/start-qwen38-512k.sh   KV_GB=240 SESSIONS=1 YARN=2.0 IDLE_UNLOAD_MIN=15 WEIGHTS_MIN_GB=60
+qwen4-35b-a3b          @HOME@/repos/ds4/start-qwen4-35b-1m.sh  KV_GB=96 SESSIONS=1 IDLE_UNLOAD_MIN=15 WEIGHTS_MIN_GB=100

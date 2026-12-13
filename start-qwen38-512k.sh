@@ -402,10 +402,15 @@ fi
 # argument list and not that the argument list is legal. Argument parsing happens
 # before the single-instance lock (ds4.c:63365), so CHECK=1 is safe to run while the
 # server that serves this agent is up: it loads nothing and binds nothing.
-# Which binary to run. The job exports DS4_BIN from ~/.ds4/serve/512k/prod (see
-# ds4srv cutover and docs/CUTOVER.md). A hand start with no DS4_BIN runs this
-# repo's build, exactly as before the pointer existed.
-BIN="${DS4_BIN:-./ds4-server}"
+# Which binary to run, in this order: an explicit DS4_BIN (the direct job exports it from
+# ~/.ds4/serve/512k/prod — see ds4srv cutover and docs/CUTOVER.md), then that prod pointer
+# itself, then this repo's build. The middle step is what the router needed: its children
+# are started by the shim through this launcher with no job wrapper to resolve the pointer,
+# and measured 2026-12-12 a router child silently ran ./ds4-server — the repo build — while
+# prod pointed at a different binary. The pointer is the governance for the profile, so a
+# child behind the router has to read the same pointer the direct job reads.
+BIN="${DS4_BIN:-$HOME/.ds4/serve/512k/prod}"
+[ -x "$BIN" ] || BIN="./ds4-server"
 CMD=("$BIN"
   --ctx "$CTX"
   ${BATCH[@]+"${BATCH[@]}"}

@@ -145,12 +145,23 @@ $A_ALIAS_LINE
 model = $WORK/beta.gguf
 ctx-size = 8192
 $B_ALIAS_LINE
+
+# R6: declared, but its weights file is deliberately never created. The shim must refuse to
+# spawn a child on a missing model rather than let the engine die on an mmap error.
+[stub-gamma]
+model = $WORK/gamma.gguf
+ctx-size = 4096
 EOF
-: > "$WORK/alpha.gguf"; : > "$WORK/beta.gguf"
+# The stub weight files are 4 bytes of text, not empty: the R6 guard refuses a zero-byte
+# model file on purpose (a truncated download is exactly that), so a stub that models
+# "weights present" has to put something in the file. The stub launcher never reads it.
+printf 'stub' > "$WORK/alpha.gguf"; printf 'stub' > "$WORK/beta.gguf"
+# gamma.gguf is deliberately NOT created — that is the R6 test
 
 cat > "$WORK/models.table" <<EOF
 stub-alpha  $WORK/stub/serve.sh  KV_DIR=$WORK/kv-alpha $A_ALIAS_ENV $A_IDLE_ENV STUB_STATUS_FILE=$WORK/status-alpha.json
 stub-beta   $WORK/stub/serve.sh  KV_DIR=$WORK/kv-beta $B_ALIAS_ENV $B_IDLE_ENV
+stub-gamma  $WORK/stub/serve.sh  KV_DIR=$WORK/kv-gamma WEIGHTS_MIN_GB=1
 EOF
 # R4: the idle signal the shim polls. This file is the only variable between the two arms
 # of IDLETEST: requests_in_flight=0 must unload the model, =1 must not. `connections` is
@@ -301,9 +312,9 @@ if [ "${SELFTEST:-0}" = 1 ]; then
 
     echo "=== 1. the router's own view of the names ==="
     models=$(curl -s -m 10 "http://127.0.0.1:$PORT/v1/models" | jq -r '[.data[].id] | join(",")')
-    [ "$models" = "stub-alpha,stub-beta" ] \
-        && ok "GET /v1/models lists one entry per instance: $models" \
-        || bad "GET /v1/models -> '$models', expected 'stub-alpha,stub-beta'"
+    [ "$models" = "stub-alpha,stub-beta,stub-gamma" ] \
+        && ok "GET /v1/models lists one entry per declared instance: $models" \
+        || bad "GET /v1/models -> '$models', expected 'stub-alpha,stub-beta,stub-gamma'"
     # The card question is DISCOVERABILITY, not entry count. Measured 2026-12-12 against a
     # live router on the real INI: each entry carries an `aliases` array (server-models.cpp
     # :2520 {"aliases", meta.aliases}), so a client that reads the card DOES see the
@@ -371,6 +382,18 @@ if [ "${SELFTEST:-0}" = 1 ]; then
     [ "$code" = 400 ] && printf '%s' "$body" | grep -q "no-such-model" \
         && ok "model=no-such-model -> HTTP 400, refused at the front door: $body" \
         || bad "model=no-such-model -> HTTP ${code:-none} body=${body} (expected 400 naming it)"
+
+    echo "=== 5. R6: declared, weights absent, fetch not armed -> refused, and it says why ==="
+    ask "stub-gamma"
+    [ "$code" != 200 ] \
+        && ok "model=stub-gamma -> HTTP $code (not served): $(printf '%s' "$body" | head -c 90)" \
+        || bad "model=stub-gamma was SERVED without weights — the guard did not fire"
+    grep -q 'the fetch is not armed' "$WORK/router.log" \
+        && ok "the shim named the reason: $(grep -a -m1 'fetch is not armed' "$WORK/router.log" | sed 's/.*\[shim\] //' | cut -c1-88)..." \
+        || bad "no 'fetch is not armed' line — the refusal came from somewhere else, or not at all"
+    grep -q 'weights missing or short' "$WORK/router.log" \
+        && ok "and it named the file and the gate it failed" \
+        || bad "no 'weights missing or short' line in the log"
 
     echo ""
     kill -TERM "$ROUTER_PID" 2>/dev/null

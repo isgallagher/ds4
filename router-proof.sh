@@ -260,7 +260,7 @@ say "  the switch, as the router narrated it:"
 tail -c +"$((MARK_B + 1))" "$HOME/ds4-router.log" 2>/dev/null \
     | grep -aE "queued at position|evicting idle LRU|exited with status|slot available|spawning server instance with name" \
     | tail -8 | sed 's/^/     /' | tee -a "$LOG"
-say "  resident now: $(curl -s -m 10 "http://127.0.0.1:$PORT/v1/models" | jq -r '[.data[].id] | join(",")')"
+say "  resident now: $(curl -s -m 10 "http://127.0.0.1:$PORT/v1/models" | jq -r '[.data[]? | select(.status.value=="loaded") | .id] | join(",")') (loaded, not declared)"
 say ""
 
 # ---- C. switch back, and the store question ----

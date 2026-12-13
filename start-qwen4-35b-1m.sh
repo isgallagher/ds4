@@ -173,9 +173,15 @@ WIRED_MIN_MB="${WIRED_MIN_MB:-118784}"
 LOG_LEVEL="${LOG_LEVEL:-debug}"
 EVICT="${EVICT:-read}"
 
-# Which binary to run. The job exports DS4_BIN from ~/.ds4/serve/qwen4-1m/prod
-# (see ds4srv cutover and docs/CUTOVER.md). A hand start runs this repo's build.
-BIN="${DS4_BIN:-./ds4-server}"
+# Which binary to run, in this order: an explicit DS4_BIN (the direct job exports it from
+# ~/.ds4/serve/qwen4-1m/prod — see ds4srv cutover and docs/CUTOVER.md), then that prod
+# pointer itself, then this repo's build. The middle step is what the router needed: its
+# children are started by the shim through this launcher with no job wrapper to resolve the
+# pointer, and measured 2026-12-12 a router child silently ran ./ds4-server while prod
+# pointed at a different binary. Nothing refuses here, because this profile has no pointer
+# yet and the repo build is the honest answer until it is cut over.
+BIN="${DS4_BIN:-$HOME/.ds4/serve/qwen4-1m/prod}"
+[ -x "$BIN" ] || BIN="./ds4-server"
 [ -x "$BIN" ] || { echo "refusing: $BIN missing — run: make -j\$(sysctl -n hw.ncpu) CC=/usr/bin/clang" >&2; exit 1; }
 if ! command -v codesign >/dev/null 2>&1 || ! codesign -v "$BIN" 2>/dev/null; then
   echo "refusing: $BIN does not verify (codesign -v is not silent)" >&2

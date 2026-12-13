@@ -745,7 +745,11 @@ do_probes() {
         local p names
         p=$(box_pid)
         if [ "$JOB" = router ]; then
-            names=$(curl -s -m 10 "http://127.0.0.1:$PORT/v1/models" | jq -r '[.data[].id] | join(",")' 2>/dev/null)
+            # LOADED models, not declared ones. The router's list carries every section in
+            # the INI with a status.value, so `[.data[].id]` reports two resident models on
+            # a router that has one — the same class of error as reading .data[].id and
+            # concluding the aliases were unadvertised. Ask the field that holds the state.
+            names=$(curl -s -m 10 "http://127.0.0.1:$PORT/v1/models" | jq -r '[.data[]? | select(.status.value=="loaded") | .id] | join(",")' 2>/dev/null)
             say "probes: PASS on pid $p ($(basename "$(running_bin)")), resident: ${names:-none — idle, nothing loaded}"
         else
             say "probes: PASS on pid $p running $(basename "$(running_bin)")"

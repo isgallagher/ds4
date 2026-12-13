@@ -39,6 +39,7 @@
 #include <poll.h>
 #include <sys/wait.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <netdb.h>
 #include <unistd.h>
 
@@ -74,6 +75,11 @@ void tell_router(const std::string & state, const json & payload) {
 
 // an integer knob from the environment — the ds4 table's KEY=VALUE columns are setenv'd
 // before the launcher runs, so the shim reads the same row it hands to the launcher.
+std::string env_value(const char * name) {
+    const char * v = std::getenv(name);
+    return v == nullptr ? std::string() : std::string(v);
+}
+
 int env_int(const char * name, int def) {
     const char * v = std::getenv(name);
     if (v == nullptr || v[0] == '\0') return def;
@@ -237,6 +243,72 @@ int child_mode(int argc, char ** argv, const char * router_port) {
     logmsg("child mode: router_port=%s name=%s port=%s host=%s ctx=%s launcher=%s",
            router_port, alias.c_str(), port.c_str(), host.c_str(),
            ctx.empty() ? "(launcher default)" : ctx.c_str(), row.launcher.c_str());
+
+    // R6 (design §9.10): weights are the one thing a load cannot work around. The router
+    // resolved the name, so the model is DECLARED — that does not mean this box has the
+    // file. Absent or short weights are refused here, before the launcher hands a
+    // nonexistent path to the engine, because the alternative is a child that dies on an
+    // mmap error and a model the router marks failed for the wrong reason.
+    //
+    // The fetch is NOT armed by default, and that is a decision rather than an omission:
+    // the largest target on this box is 105.91 GiB and it took 21 minutes to pull
+    // (measured 2026-12-10), onto the same volume that holds the checkpoint stores, while
+    // the box serves an agent. FETCH=1 in the ds4 table arms it, and the fetch runs ds4's
+    // own download_model.sh — never llama.cpp's downloader — because the target list, the
+    // expected size and the checksum are ds4's truth (REQ-12, ADR-007).
+    if (!model.empty() && model != "unknown") {
+        struct stat st;
+        const long long min_bytes = (long long)env_int("WEIGHTS_MIN_GB", 0) * 1073741824LL;
+        bool present = stat(model.c_str(), &st) == 0 && S_ISREG(st.st_mode)
+                    && (long long)st.st_size > 0 && (long long)st.st_size >= min_bytes;
+        if (!present) {
+            long long have = (stat(model.c_str(), &st) == 0) ? (long long)st.st_size : 0;
+            logmsg("weights missing or short for name=%s path=%s (have %lld bytes, want >= %lld) — WEIGHTS_MIN_GB=%d",
+                   alias.c_str(), model.c_str(), have, min_bytes, env_int("WEIGHTS_MIN_GB", 0));
+            if (env_int("FETCH", 0) == 0) {
+                logmsg("refusing to load: the fetch is not armed for this model. Add FETCH=1 and FETCH_TARGET=<target> to its row in router/models.table, or fetch it by hand with ./download_model.sh <target> (design §9.10).");
+                return 1;
+            }
+            const std::string target = env_value("FETCH_TARGET");
+            if (target.empty()) {
+                logmsg("FETCH=1 but no FETCH_TARGET on the row — refusing to guess which file to pull");
+                return 1;
+            }
+            // Their state vocabulary, not ours: `downloading` is one of the five names the
+            // router accepts on the stdout channel (server-common.h, gap G3), so the router
+            // reports the model as downloading and waiters stay queued instead of failing.
+            tell_router(server_state_to_str(SERVER_STATE_DOWNLOADING), json{{"progress", 0}, {"target", target}});
+            // ds4's own downloader, resolved from HOME rather than a relative walk out of
+            // the state directory — the repo location is this box's layout, and the table
+            // can override it for any other.
+            std::string script = env_value("DS4_DOWNLOAD_SCRIPT");
+            if (script.empty()) {
+                const char * home = std::getenv("HOME");
+                if (home == nullptr) {
+                    logmsg("no HOME and no DS4_DOWNLOAD_SCRIPT — cannot locate download_model.sh");
+                    return 1;
+                }
+                script = std::string(home) + "/repos/ds4/download_model.sh";
+            }
+            logmsg("fetching target=%s through %s (the checksum and the size gate are its truth, not ours)",
+                   target.c_str(), script.c_str());
+            pid_t dpid = fork();
+            if (dpid == 0) {
+                execl("/bin/sh", "sh", script.c_str(), target.c_str(), (char *)nullptr);
+                _exit(127);
+            }
+            int dst = 0;
+            if (dpid < 0 || waitpid(dpid, &dst, 0) < 0 || !WIFEXITED(dst) || WEXITSTATUS(dst) != 0) {
+                logmsg("download failed for target=%s — the model stays unloaded rather than starting on a partial file", target.c_str());
+                return 1;
+            }
+            if (stat(model.c_str(), &st) != 0 || (long long)st.st_size < min_bytes) {
+                logmsg("download reported success but the weights still do not match the gate — refusing to load");
+                return 1;
+            }
+            logmsg("weights present after the fetch (%lld bytes) — continuing to load", (long long)st.st_size);
+        }
+    }
 
     // the env the launcher reads. PORT/HOST come from the router (it forces the child to
     // bind loopback and picks an ephemeral port), so the child is unreachable except

@@ -83,16 +83,18 @@ int env_int(const char * name, int def) {
     return (int)n;
 }
 
-// R4 (design §9.5): the child's own idle signal. The engine answers GET /status with the
-// number of connections it is serving (ds4_server.c, build_status_json); the router says
-// only whether a model is LOADED, and this shim is not a proxy — the router talks to the
-// child directly (§9.6) — so the engine is the one place that knows a request is in
-// flight. Returns the count, or -1 when the child did not answer.
+// R4 (design §9.5): the child's own activity signal. The engine answers GET /status with
+// requests_in_flight — jobs queued or running, which is the only honest idle test, since
+// measured 2026-12-12 the CONNECTION gauge behind the router sits at 2 forever (llama.cpp
+// keeps its socket to the child parked, and a parked socket is not work). The router
+// reports only whether a model is LOADED, and this shim is not a proxy — the router talks
+// to the child directly (§9.6) — so the engine is the one place that knows.
+// Returns the count, or -1 when the child did not answer.
 //
 // A failed read MUST be read as busy by the caller: a supervision bug is not allowed to
 // unload a model that is serving a turn. Every probe is bounded by a poll timeout, so
 // this can never stall the loop that reads the child's stdout.
-int child_connections(const std::string & host, const std::string & port) {
+int child_requests_in_flight(const std::string & host, const std::string & port) {
     struct addrinfo hints, * res = nullptr;
     std::memset(&hints, 0, sizeof(hints));
     hints.ai_family   = AF_INET;
@@ -139,8 +141,8 @@ int child_connections(const std::string & host, const std::string & port) {
     if (brace == std::string::npos) return -1;
     try {
         json j = json::parse(body.substr(brace));
-        if (j.contains("connections") && j["connections"].is_number_integer()) {
-            return j["connections"].get<int>();
+        if (j.contains("requests_in_flight") && j["requests_in_flight"].is_number_integer()) {
+            return j["requests_in_flight"].get<int>();
         }
     } catch (const std::exception &) {
         // a truncated or non-JSON answer is a failed read, which the caller reads as busy
@@ -304,7 +306,7 @@ int child_mode(int argc, char ** argv, const char * router_port) {
     // idle unload would read as a crash.
     const long idle_seconds = (long)env_int("IDLE_UNLOAD_MIN", 0) * 60;
     const std::string probe_host = host.empty() ? "127.0.0.1" : host;
-    long idle_quiet = 0;   // seconds the child has reported zero connections
+    long idle_quiet = 0;   // seconds the child has reported zero requests in flight
     long tick_ms    = 0;   // the poll loop wakes every 200 ms; probe every 15 s
     if (idle_seconds > 0) {
         logmsg("idle unload armed: name=%s unloads after %lds with no request in flight",
@@ -403,11 +405,11 @@ int child_mode(int argc, char ** argv, const char * router_port) {
             tick_ms += 200;
             if (tick_ms >= 15000) {
                 tick_ms = 0;
-                int conns = child_connections(probe_host, port);
-                if (conns > 0) {
-                    if (idle_quiet > 0) logmsg("request in flight again (connections=%d) — idle clock reset", conns);
+                int inflight = child_requests_in_flight(probe_host, port);
+                if (inflight > 0) {
+                    if (idle_quiet > 0) logmsg("request in flight again (requests_in_flight=%d) — idle clock reset", inflight);
                     idle_quiet = 0;
-                } else if (conns == 0) {
+                } else if (inflight == 0) {
                     idle_quiet += 15;
                     if (idle_quiet >= idle_seconds) {
                         logmsg("idle %lds with no request in flight — unloading name=%s: SIGTERM so the engine writes its shutdown checkpoint, then exit 0 so the router reads this as intended (R4)",

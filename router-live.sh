@@ -9,7 +9,7 @@
 #   2. hand the door to JOB=router (prod stops; nothing is force-killed);
 #   3. prove four things on the real engine, in the order that keeps the session alive:
 #        P1 the agent's own model id answers with text      — if this fails, we are dead;
-#        P2 the child's /status says connections=0 at rest  — R4's idle signal is real;
+#        P2 the child's /status says requests_in_flight=0 at rest — R4's idle signal is real;
 #        P3 the variant suffixes still select thinking      — -reasoner vs -chat;
 #        P4 a name the INI does not carry is refused 400    — the front door still works;
 #   4. on ANY failure: restore prod, prove prod, write the receipt, exit non-zero.
@@ -182,14 +182,15 @@ fi
 sleep 2
 STATUS=$(curl -s -m 10 "http://127.0.0.1:$CHILD_PORT/status")
 say "  child port $CHILD_PORT answers: $STATUS"
+FLIGHT=$(printf '%s' "$STATUS" | jq -r '.requests_in_flight')
 CONNS=$(printf '%s' "$STATUS" | jq -r '.connections')
-if [ "$CONNS" = "0" ]; then
+if [ "$FLIGHT" = "0" ]; then
     P2="pass"
-    say "  -> connections=0 at rest. The idle timer can trust this."
+    say "  -> requests_in_flight=0 at rest (connections=$CONNS). The idle timer reads work, not sockets."
     say "  model_busy=$(printf '%s' "$STATUS" | jq -r '.model_busy'), ctx_size=$(printf '%s' "$STATUS" | jq -r '.ctx_size')"
 else
     P2="fail"
-    say "  -> a finished request left connections=$CONNS; the model would never unload. Restoring prod."
+    say "  -> a finished request left requests_in_flight=$FLIGHT; the model would never unload. Restoring prod."
     exit 1
 fi
 say ""

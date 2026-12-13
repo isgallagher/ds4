@@ -17092,43 +17092,53 @@ static bool send_model(server *s, int fd, const char *id) {
     return ok;
 }
 
+/* Is the engine doing work, or holding work it has already accepted? A request lives in
+ * three places between "received" and "answered": queued on s->head with no slot yet, a
+ * slot that is assigned or busy, and the executor itself (model_busy, the claim on the
+ * model during a batch). The first two are counted here; the third is reported beside.
+ *
+ * `clients` is NOT the measure. Measured 2026-12-12 behind the router: with the model
+ * idle and nothing in flight, the connection gauge read 2 and stayed there, because
+ * llama.cpp's proxy keeps its socket to the child open — so a timer keyed on connections
+ * never fires and R4 would silently never unload. A connection is a client still talking
+ * to us; it is not work. */
+static int server_requests_in_flight_locked(const server *s) {
+    int n = 0;
+    for (const job *j = s->head; j != NULL; j = j->next) n++;
+    for (int i = 0; i < s->slot_count; i++)
+        if (s->slots[i].busy || s->slots[i].assigned) n++;
+    return n;
+}
+
 /* R4 (REQ-11 §9.5): the child's own idle signal, read by the shim that supervises it.
  * The router knows a model is LOADED and never says whether a request is in flight, and
  * the shim is not a proxy (the router talks to the child directly, §9.6) — so neither
- * side can see activity except the engine. `clients` is the count of connections being
- * served (the accept loop increments it, client_done() drops it), and every ds4 response
- * closes its connection (http_response writes `Connection: close`), so one request holds
- * exactly one entry for its whole life and none stays open between requests. That makes
- * connections == 0 a true idle test, and it matters: unload a model mid-generation and
- * the client loses its turn plus the frontier checkpoint the near-tail tier exists to
- * keep. Read-only and tiny on purpose — this is supervision, not an API. */
-static void build_status_json(buf *b, const char *model, int connections, bool model_busy,
-                              int ctx_size) {
+ * side can see activity except the engine. Read-only and tiny on purpose: supervision,
+ * not an API. It matters because unloading a model mid-generation costs a client its
+ * turn and the frontier checkpoint the near-tail tier exists to keep. */
+static void build_status_json(buf *b, const char *model, int connections, int requests,
+                              bool model_busy, int ctx_size) {
     buf_puts(b, "{\"model\":");
     json_escape(b, model ? model : "");
-    buf_printf(b, ",\"connections\":%d,\"model_busy\":%s,\"ctx_size\":%d",
-               connections, model_busy ? "true" : "false", ctx_size);
+    buf_printf(b, ",\"requests_in_flight\":%d,\"connections\":%d,\"model_busy\":%s,\"ctx_size\":%d",
+               requests, connections, model_busy ? "true" : "false", ctx_size);
     buf_puts(b, "}\n");
 }
 
 static bool send_status(server *s, int fd) {
     buf b = {0};
-    int connections;
+    int connections, requests;
     bool model_busy;
     pthread_mutex_lock(&s->mu);
-    /* Exclude the connection making the request. `clients` is the gauge of connections
-     * being served (the accept loop raises it under this same mutex, client_done() drops
-     * it), and a status probe is itself one of them — so the raw gauge can never read 0
-     * and the shim's idle timer would never fire. Measured on the live box 2026-12-12:
-     * every probe at rest answered connections=1, model_busy=false. What the shim needs
-     * is "is anyone else doing work", and one concurrent probe more than that is the
-     * safe direction to err: it reads busy and resets the clock, never unloads a model
-     * that is serving. */
+    /* The connection reading excludes the connection making the request — a status probe
+     * is itself one of them, so the raw gauge can never read 0. It is not the idle test;
+     * requests_in_flight is, and that one does not care how many sockets are parked. */
     connections = s->clients > 0 ? s->clients - 1 : 0;
+    requests    = server_requests_in_flight_locked(s);
     model_busy  = s->model_busy;
     pthread_mutex_unlock(&s->mu);
-    build_status_json(&b, server_model_id_from_engine(s->engine), connections, model_busy,
-                      s->ctx_size);
+    build_status_json(&b, server_model_id_from_engine(s->engine), connections, requests,
+                      model_busy, s->ctx_size);
     bool ok = http_response(fd, s->enable_cors, 200, "application/json", b.ptr);
     buf_free(&b);
     return ok;
@@ -21192,16 +21202,19 @@ static void test_server_model_name_servable(void) {
  * it gets a test for that reason, not for coverage. */
 static void test_status_json_shape(void) {
     buf a = {0};
-    build_status_json(&a, "qwen3.8-flash-next", 0, false, 524288);
+    build_status_json(&a, "qwen3.8-flash-next", 0, 0, false, 524288);
     TEST_ASSERT(strstr(a.ptr, "\"model\":\"qwen3.8-flash-next\"") != NULL);
+    TEST_ASSERT(strstr(a.ptr, "\"requests_in_flight\":0") != NULL);
     TEST_ASSERT(strstr(a.ptr, "\"connections\":0") != NULL);
     TEST_ASSERT(strstr(a.ptr, "\"model_busy\":false") != NULL);
     TEST_ASSERT(strstr(a.ptr, "\"ctx_size\":524288") != NULL);
     buf_free(&a);
-    /* a busy server must not read as idle, and a quoted name must not break the JSON */
+    /* the field the idle timer reads is requests_in_flight, and a queued job with no
+     * connection yet still has to read as work — the case a connection gauge misses
+     * entirely, and a quoted model name must not break the JSON the shim parses */
     buf q = {0};
-    build_status_json(&q, "we\"ird", 2, true, 1024);
-    TEST_ASSERT(strstr(q.ptr, "\"connections\":2") != NULL);
+    build_status_json(&q, "we\"ird", 2, 1, true, 1024);
+    TEST_ASSERT(strstr(q.ptr, "\"requests_in_flight\":1") != NULL);
     TEST_ASSERT(strstr(q.ptr, "\"model_busy\":true") != NULL);
     TEST_ASSERT(strstr(q.ptr, "we\\\"ird") != NULL);
     buf_free(&q);

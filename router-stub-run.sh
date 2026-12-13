@@ -74,7 +74,7 @@ class H(BaseHTTPRequestHandler):
         # and one closed that string — the stub then died of IndentationError at spawn and
         # the router reported "failed to load" for a syntax problem in a comment.)
         if self.path.startswith("/status"):
-            body = "{\"model\":\"%s\",\"connections\":0,\"model_busy\":false,\"ctx_size\":0}" % name
+            body = "{\"model\":\"%s\",\"requests_in_flight\":0,\"connections\":0,\"model_busy\":false,\"ctx_size\":0}" % name
             if status_file and os.path.exists(status_file):
                 with open(status_file) as fh: body = fh.read().strip() or body
             b = body.encode()
@@ -152,9 +152,11 @@ cat > "$WORK/models.table" <<EOF
 stub-alpha  $WORK/stub/serve.sh  KV_DIR=$WORK/kv-alpha $A_ALIAS_ENV $A_IDLE_ENV STUB_STATUS_FILE=$WORK/status-alpha.json
 stub-beta   $WORK/stub/serve.sh  KV_DIR=$WORK/kv-beta $B_ALIAS_ENV $B_IDLE_ENV
 EOF
-# R4: the idle signal the shim polls. "idle" is the file the idle test writes; a test that
-# wants the busy arm rewrites it with connections=1 and the unload must NOT happen.
-printf '%s' '{"model":"stub-alpha","connections":0,"model_busy":false,"ctx_size":4096}' > "$WORK/status-alpha.json"
+# R4: the idle signal the shim polls. This file is the only variable between the two arms
+# of IDLETEST: requests_in_flight=0 must unload the model, =1 must not. `connections` is
+# in the payload too because the real engine reports both — the shim reads
+# requests_in_flight, since a parked proxy socket keeps connections above 0 forever.
+printf '%s' '{"model":"stub-alpha","requests_in_flight":0,"connections":0,"model_busy":false,"ctx_size":4096}' > "$WORK/status-alpha.json"
 
 printf '#!/bin/bash\nexport DS4_MODEL_NAME="%s"\nexec "%s" "%s"\n' \
   "stub-alpha" "$WORK/stub/serve.sh" "stub-alpha" > /dev/null # (documented no-op; the shim sets the env itself)
@@ -206,7 +208,7 @@ if [ "${IDLETEST:-0}" = 1 ]; then
     [ "$(ask_alpha)" = 200 ] || bad "arm A: could not load stub-alpha to start with"
     [ "$(status_of stub-alpha)" = loaded ] && ok "stub-alpha loaded and ready (window starts)" \
         || bad "arm A: expected status loaded, got '$(status_of stub-alpha)'"
-    printf '%s' '{"model":"stub-alpha","connections":0,"model_busy":false,"ctx_size":4096}' > "$WORK/status-alpha.json"
+    printf '%s' '{"model":"stub-alpha","requests_in_flight":0,"connections":0,"model_busy":false,"ctx_size":4096}' > "$WORK/status-alpha.json"
     unloaded=0
     for _ in $(seq 1 20); do
         sleep 6
@@ -231,12 +233,12 @@ if [ "${IDLETEST:-0}" = 1 ]; then
         && ok "the next request re-loaded it and was served (the loop closes)" \
         || bad "arm A: the model did not come back on the next request"
 
-    echo "=== arm B: the SAME window with connections=1 must NOT unload ==="
-    printf '%s' '{"model":"stub-alpha","connections":1,"model_busy":true,"ctx_size":4096}' > "$WORK/status-alpha.json"
+    echo "=== arm B: the SAME window with requests_in_flight=1 must NOT unload ==="
+    printf '%s' '{"model":"stub-alpha","requests_in_flight":1,"connections":2,"model_busy":true,"ctx_size":4096}' > "$WORK/status-alpha.json"
     sleep 90
     [ "$(status_of stub-alpha)" = loaded ] && ok "a busy child survived the window — the unload follows the engine's signal, not the clock" \
         || bad "arm B: a BUSY model was unloaded ('$(status_of stub-alpha)') — that loses a client's turn"
-    printf '%s' '{"model":"stub-alpha","connections":0,"model_busy":false,"ctx_size":4096}' > "$WORK/status-alpha.json"
+    printf '%s' '{"model":"stub-alpha","requests_in_flight":0,"connections":0,"model_busy":false,"ctx_size":4096}' > "$WORK/status-alpha.json"
 
     echo "=== arm C: IDLE_UNLOAD_MIN=0 means never ==="
     grep -q 'idle unload armed: name=stub-beta' "$WORK/router.log" \

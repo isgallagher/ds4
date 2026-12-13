@@ -17092,6 +17092,40 @@ static bool send_model(server *s, int fd, const char *id) {
     return ok;
 }
 
+/* R4 (REQ-11 §9.5): the child's own idle signal, read by the shim that supervises it.
+ * The router knows a model is LOADED and never says whether a request is in flight, and
+ * the shim is not a proxy (the router talks to the child directly, §9.6) — so neither
+ * side can see activity except the engine. `clients` is the count of connections being
+ * served (the accept loop increments it, client_done() drops it), and every ds4 response
+ * closes its connection (http_response writes `Connection: close`), so one request holds
+ * exactly one entry for its whole life and none stays open between requests. That makes
+ * connections == 0 a true idle test, and it matters: unload a model mid-generation and
+ * the client loses its turn plus the frontier checkpoint the near-tail tier exists to
+ * keep. Read-only and tiny on purpose — this is supervision, not an API. */
+static void build_status_json(buf *b, const char *model, int connections, bool model_busy,
+                              int ctx_size) {
+    buf_puts(b, "{\"model\":");
+    json_escape(b, model ? model : "");
+    buf_printf(b, ",\"connections\":%d,\"model_busy\":%s,\"ctx_size\":%d",
+               connections, model_busy ? "true" : "false", ctx_size);
+    buf_puts(b, "}\n");
+}
+
+static bool send_status(server *s, int fd) {
+    buf b = {0};
+    int connections;
+    bool model_busy;
+    pthread_mutex_lock(&s->mu);
+    connections = s->clients;
+    model_busy  = s->model_busy;
+    pthread_mutex_unlock(&s->mu);
+    build_status_json(&b, server_model_id_from_engine(s->engine), connections, model_busy,
+                      s->ctx_size);
+    bool ok = http_response(fd, s->enable_cors, 200, "application/json", b.ptr);
+    buf_free(&b);
+    return ok;
+}
+
 static bool send_models(server *s, int fd) {
     buf b = {0};
     buf_puts(&b, "{\"object\":\"list\",\"data\":[");
@@ -17241,6 +17275,13 @@ static void *client_main(void *arg) {
 
     if (!strcmp(hr.method, "GET") && !strcmp(hr.path, "/v1/models")) {
         send_models(s, fd);
+        http_request_free(&hr);
+        goto done;
+    }
+    if (!strcmp(hr.method, "GET") && !strcmp(hr.path, "/status")) {
+        /* the shim's idle probe (R4). It answers before the request parse, so it costs a
+         * route match, and it never touches the queue or the model. */
+        send_status(s, fd);
         http_request_free(&hr);
         goto done;
     }
@@ -21137,6 +21178,25 @@ static void test_server_model_name_servable(void) {
      * refused: the refusal set is exactly the union of what is advertised and what the
      * parser accepts, and this pair is where those two sets are not equal */
     TEST_ASSERT(!server_model_name_servable("qwen3.8-flash-next", "qwen/", "qwen/qwen3.8-flash-next-no-think"));
+}
+
+/* R4: the shim parses this string, so its shape is a contract with another process and
+ * it gets a test for that reason, not for coverage. */
+static void test_status_json_shape(void) {
+    buf a = {0};
+    build_status_json(&a, "qwen3.8-flash-next", 0, false, 524288);
+    TEST_ASSERT(strstr(a.ptr, "\"model\":\"qwen3.8-flash-next\"") != NULL);
+    TEST_ASSERT(strstr(a.ptr, "\"connections\":0") != NULL);
+    TEST_ASSERT(strstr(a.ptr, "\"model_busy\":false") != NULL);
+    TEST_ASSERT(strstr(a.ptr, "\"ctx_size\":524288") != NULL);
+    buf_free(&a);
+    /* a busy server must not read as idle, and a quoted name must not break the JSON */
+    buf q = {0};
+    build_status_json(&q, "we\"ird", 2, true, 1024);
+    TEST_ASSERT(strstr(q.ptr, "\"connections\":2") != NULL);
+    TEST_ASSERT(strstr(q.ptr, "\"model_busy\":true") != NULL);
+    TEST_ASSERT(strstr(q.ptr, "we\\\"ird") != NULL);
+    buf_free(&q);
 }
 
 static void test_api_thinking_controls_parse(void) {
@@ -27214,6 +27274,7 @@ static void ds4_server_unit_tests_run(void) {
     test_reasoning_effort_mapping();
     test_model_alias_thinking_controls();
     test_server_model_name_servable();
+    test_status_json_shape();
     test_api_thinking_controls_parse();
     test_render_think_max_prompt_prefix();
     test_render_non_thinking_prompt_closes_think();

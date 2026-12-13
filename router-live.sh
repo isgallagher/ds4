@@ -188,6 +188,16 @@ if [ "$FLIGHT" = "0" ]; then
     P2="pass"
     say "  -> requests_in_flight=0 at rest (connections=$CONNS). The idle timer reads work, not sockets."
     say "  model_busy=$(printf '%s' "$STATUS" | jq -r '.model_busy'), ctx_size=$(printf '%s' "$STATUS" | jq -r '.ctx_size')"
+elif [ "$FLIGHT" = "null" ] || [ -z "$FLIGHT" ]; then
+    # This is the shape of the 2026-12-12 failure: the field is absent because the CHILD is
+    # an older binary than the one prod points at. A router child is started by the shim
+    # through the profile launcher, so unless that launcher resolves the prod pointer the
+    # box serves a build nobody cut over. Read the field, and the run tells you the truth.
+    P2="fail"
+    say "  -> the child has no requests_in_flight field: it is NOT the prod binary."
+    say "     the launcher must resolve ~/.ds4/serve/<profile>/prod (fixed 2026-12-12); check"
+    say "     that the pointer exists: ls -l ~/.ds4/serve/512k/prod"
+    exit 1
 else
     P2="fail"
     say "  -> a finished request left requests_in_flight=$FLIGHT; the model would never unload. Restoring prod."

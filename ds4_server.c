@@ -1312,6 +1312,48 @@ static bool server_model_alias_known(const char *id) {
             !strcmp(id, "zai/glm-5.3-flash-reasoner"));
 }
 
+/* R2 (REQ-11 §9.3): which names may THIS engine answer?
+ *
+ * server_model_alias_known() is the compiled-in list for EVERY model this binary knows,
+ * so a refusal on it alone would still answer for `deepseek-v4-pro` on a Qwen box. The
+ * set that matters is narrower: the loaded engine's own id, that id's thinking-mode
+ * variants, and either form with the vendor prefix that family's parser tolerates.
+ *
+ * The gate on server_model_alias_known stays inside the decision on purpose: R2 refuses
+ * only names outside the union of what the child advertises (send_models) and what its
+ * parser accepts, so no name that is legal today breaks. The four suffixes are the ones
+ * model_alias_disables_thinking / model_alias_enables_thinking read — a name we accept is
+ * exactly a name that changes something. */
+static bool server_model_name_servable(const char *base, const char *vendor_prefix,
+                                      const char *model) {
+    if (!base || !model || !model[0]) return false;
+    if (!server_model_alias_known(model)) return false;
+    const char *name = model;
+    if (vendor_prefix) {
+        size_t plen = strlen(vendor_prefix);
+        if (!strncmp(name, vendor_prefix, plen)) name += plen;
+    }
+    size_t blen = strlen(base);
+    if (strncmp(name, base, blen)) return false;
+    const char *suffix = name + blen;
+    return !*suffix || !strcmp(suffix, "-chat") || !strcmp(suffix, "-reasoner") ||
+           !strcmp(suffix, "-no-think") || !strcmp(suffix, "-nothink");
+}
+
+/* The vendor prefix each family's own parser strips (server_model_alias_known lists both
+ * forms for those families). It is read from the ENGINE, not guessed from the string, so
+ * a name cannot borrow another family's prefix to reach a different engine. */
+static const char *server_model_vendor_prefix(ds4_engine *engine) {
+    if (ds4_engine_is_qwen4(engine)) return "qwen/";
+    if (ds4_engine_is_glm_dsa(engine) || ds4_engine_is_glm53(engine)) return "zai/";
+    return NULL;
+}
+
+static bool server_model_request_servable(ds4_engine *engine, const char *model) {
+    return server_model_name_servable(server_model_id_from_engine(engine),
+                                      server_model_vendor_prefix(engine), model);
+}
+
 static void stop_list_clear(stop_list *stops) {
     for (int i = 0; i < stops->len; i++) free(stops->v[i]);
     stops->len = 0;
@@ -7289,6 +7331,48 @@ static bool http_error_context_length_exceeded(int fd, bool enable_cors,
         buf_puts(&b, "}}\n");
     }
     bool ok = http_response(fd, enable_cors, 400, "application/json", b.ptr);
+    buf_free(&b);
+    return ok;
+}
+
+/* R2: a request naming a model this service cannot serve. The wording follows the two
+ * vendor standards this server already speaks — the api split above is the precedent.
+ *   OpenAI    404 {"error":{"message":…, "type":"invalid_request_error", "param":"model",
+ *                         "code":"model_not_found"}}
+ *             Status and code are the vendor's own: "404 - Not found … If error.code is
+ *             model_not_found, follow the model availability checks"
+ *             (developers.openai.com/api/docs/guides/error-codes, read 2026-12-12).
+ *             The sentence names the model, because that is how the vendor's answer reads
+ *             and a client shows this string to a human.
+ *   Anthropic 404 {"type":"error","error":{"type":"not_found_error","message":…}}
+ *             Verbatim from the vendor's example of that exact type
+ *             (platform.claude.com/docs/en/api/errors, read 2026-12-12). The name goes to
+ *             the log instead of the message: that page publishes no model-specific
+ *             sentence for not_found_error, and inventing one is not "follow the
+ *             standard" (the owner's ruling of 2026-12-11).
+ * llama.cpp's router answers the same mistake with 400 and a NUMERIC code
+ * (server-models.cpp:2301-2310). We do not copy it, and we cannot translate it either:
+ * the router refuses in its own process, in front of this server. So a client behind the
+ * router sees 400 for a name the INI never declared and 404 for a name this engine cannot
+ * serve — design §9.3 records that as the contract. */
+static bool http_error_model_not_found(int fd, bool enable_cors, api_style api,
+                                       const char *model) {
+    buf b = {0};
+    char msg[320];
+    if (api == API_ANTHROPIC) {
+        buf_puts(&b, "{\"type\":\"error\",\"error\":{\"type\":\"not_found_error\",\"message\":");
+        json_escape(&b, "The requested resource could not be found.");
+        buf_puts(&b, "}}\n");
+    } else {
+        snprintf(msg, sizeof(msg),
+                 "The model `%.128s` does not exist or you do not have access to it.",
+                 model ? model : "");
+        buf_puts(&b, "{\"error\":{\"message\":");
+        json_escape(&b, msg);
+        buf_puts(&b, ",\"type\":\"invalid_request_error\",\"param\":\"model\","
+                     "\"code\":\"model_not_found\"}}\n");
+    }
+    bool ok = http_response(fd, enable_cors, 404, "application/json", b.ptr);
     buf_free(&b);
     return ok;
 }
@@ -17198,9 +17282,22 @@ static void *client_main(void *arg) {
         http_error(fd, s->enable_cors, 400, err);
         goto done;
     }
-    if (!req.model_from_request) {
+    if (!req.model_from_request || !req.model || !req.model[0]) {
+        /* No name, or an empty one: the loaded engine's id fills it, as it always did.
+         * An empty string is not a name, so R2's refusal does not fire on it. */
         free(req.model);
         req.model = xstrdup(server_model_id_from_engine(s->engine));
+    } else if (!server_model_request_servable(s->engine, req.model)) {
+        /* R2: the client named a model this engine cannot serve. Before this, whatever
+         * happened to be loaded answered it and the client could not learn that its model
+         * string was ignored. Refused BEFORE the context check and the queue, so a doomed
+         * request costs its JSON parse and nothing else. */
+        server_log(DS4_LOG_WARNING, DS4_LOG_LVL_WARN,
+                   "ds4-server: model refused requested='%s' served='%s' reason=not-servable status=404",
+                   req.model, server_model_id_from_engine(s->engine));
+        http_error_model_not_found(fd, s->enable_cors, req.api, req.model);
+        request_free(&req);
+        goto done;
     }
     if (request_exceeds_context(&req, ctx_size)) {
         http_error_context_length_exceeded(fd, s->enable_cors, &req, req.prompt.len, ctx_size);
@@ -21006,6 +21103,40 @@ static void test_model_alias_thinking_controls(void) {
     TEST_ASSERT(server_model_alias_known("glm-5.3-flash"));
     TEST_ASSERT(server_model_alias_known("glm-5.3-flash-chat"));
     TEST_ASSERT(server_model_alias_known("glm-5.3-flash-reasoner"));
+}
+
+/* R2: the refusal set is the LOADED engine's id and its variants, not the whole
+ * compiled-in list. The decision is asserted on the pure helper so the result does not
+ * depend on which family this binary was built for. */
+static void test_server_model_name_servable(void) {
+    /* this engine's own names, in every form its parser accepts */
+    TEST_ASSERT(server_model_name_servable("qwen3.8-flash-next", "qwen/", "qwen3.8-flash-next"));
+    TEST_ASSERT(server_model_name_servable("qwen3.8-flash-next", "qwen/", "qwen3.8-flash-next-reasoner"));
+    TEST_ASSERT(server_model_name_servable("qwen3.8-flash-next", "qwen/", "qwen3.8-flash-next-chat"));
+    TEST_ASSERT(server_model_name_servable("qwen3.8-flash-next", "qwen/", "qwen3.8-flash-next-no-think"));
+    TEST_ASSERT(server_model_name_servable("qwen3.8-flash-next", "qwen/", "qwen3.8-flash-next-nothink"));
+    TEST_ASSERT(server_model_name_servable("qwen3.8-flash-next", "qwen/", "qwen/qwen3.8-flash-next-reasoner"));
+    TEST_ASSERT(server_model_name_servable("qwen4-35b-a3b", "qwen/", "qwen4-35b-a3b-reasoner"));
+    TEST_ASSERT(server_model_name_servable("glm-5.2", "zai/", "zai/glm-5.2-chat"));
+    TEST_ASSERT(server_model_name_servable("glm-5.3-flash", "zai/", "glm-5.3-flash-nothink"));
+    /* the bug this patch fixes: another family's name, answered today by whoever is
+     * loaded, is refused with the name in it */
+    TEST_ASSERT(!server_model_name_servable("qwen3.8-flash-next", "qwen/", "deepseek-v4-pro"));
+    TEST_ASSERT(!server_model_name_servable("qwen3.8-flash-next", "qwen/", "glm-5.2-reasoner"));
+    TEST_ASSERT(!server_model_name_servable("glm-5.2", "zai/", "qwen3.8-flash-next"));
+    /* a prefix cannot be borrowed to reach a different engine */
+    TEST_ASSERT(!server_model_name_servable("qwen3.8-flash-next", "qwen/", "zai/glm-5.2"));
+    /* names no card ever offered, and the shapes that are not names at all */
+    TEST_ASSERT(!server_model_name_servable("qwen3.8-flash-next", "qwen/", "no-such-model"));
+    TEST_ASSERT(!server_model_name_servable("qwen3.8-flash-next", "qwen/", "qwen3.8-flash-next-bogus"));
+    TEST_ASSERT(!server_model_name_servable("qwen3.8-flash-next", "qwen/", "qwen3.8-flash-nextx"));
+    TEST_ASSERT(!server_model_name_servable("qwen3.8-flash-next", "qwen/", ""));
+    TEST_ASSERT(!server_model_name_servable("qwen3.8-flash-next", "qwen/", NULL));
+    TEST_ASSERT(!server_model_name_servable(NULL, "qwen/", "qwen3.8-flash-next"));
+    /* the vendor-prefixed no-think forms are outside the compiled-in list, so they stay
+     * refused: the refusal set is exactly the union of what is advertised and what the
+     * parser accepts, and this pair is where those two sets are not equal */
+    TEST_ASSERT(!server_model_name_servable("qwen3.8-flash-next", "qwen/", "qwen/qwen3.8-flash-next-no-think"));
 }
 
 static void test_api_thinking_controls_parse(void) {
@@ -27082,6 +27213,7 @@ static void ds4_server_unit_tests_run(void) {
     test_chat_ignore_eos_contract();
     test_reasoning_effort_mapping();
     test_model_alias_thinking_controls();
+    test_server_model_name_servable();
     test_api_thinking_controls_parse();
     test_render_think_max_prompt_prefix();
     test_render_non_thinking_prompt_closes_think();

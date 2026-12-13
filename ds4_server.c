@@ -17116,7 +17116,15 @@ static bool send_status(server *s, int fd) {
     int connections;
     bool model_busy;
     pthread_mutex_lock(&s->mu);
-    connections = s->clients;
+    /* Exclude the connection making the request. `clients` is the gauge of connections
+     * being served (the accept loop raises it under this same mutex, client_done() drops
+     * it), and a status probe is itself one of them — so the raw gauge can never read 0
+     * and the shim's idle timer would never fire. Measured on the live box 2026-12-12:
+     * every probe at rest answered connections=1, model_busy=false. What the shim needs
+     * is "is anyone else doing work", and one concurrent probe more than that is the
+     * safe direction to err: it reads busy and resets the clock, never unloads a model
+     * that is serving. */
+    connections = s->clients > 0 ? s->clients - 1 : 0;
     model_busy  = s->model_busy;
     pthread_mutex_unlock(&s->mu);
     build_status_json(&b, server_model_id_from_engine(s->engine), connections, model_busy,

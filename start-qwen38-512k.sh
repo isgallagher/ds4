@@ -400,8 +400,11 @@ fi
 # --kv-cache-evict-order=read as two words and the server refused its own flag at
 # startup: every gate short of the real binary passed, because a stub echo proves the
 # argument list and not that the argument list is legal. Argument parsing happens
-# before the single-instance lock (ds4.c:63365), so CHECK=1 is safe to run while the
-# server that serves this agent is up: it loads nothing and binds nothing.
+# before the single-instance lock (ds4.c:63365), so the gate runs the real argv against
+# the real binary and stops at the lock — it loads nothing and binds nothing **because
+# it holds the lock itself** (see the CHECK block below). Since 2026-12-12 the serving
+# child holds its own per-alias lock, not the default one, so "the server that serves
+# this agent" no longer protects this gate; the holder does.
 # Which binary to run, in this order: an explicit DS4_BIN (the direct job exports it from
 # ~/.ds4/serve/512k/prod — see ds4srv cutover and docs/CUTOVER.md), then that prod pointer
 # itself, then this repo's build. The middle step is what the router needed: its children
@@ -431,7 +434,35 @@ CMD=("$BIN"
 
 if [ "${CHECK:-0}" = 1 ]; then
   OUT=$(mktemp)
-  "${CMD[@]}" >"$OUT" 2>&1 || true
+  # THE GATE HOLDS ITS OWN LOCK. It used to rely on whoever served the box holding the
+  # default lock file, and that precondition disappeared when the router became the
+  # serving path: the shim gives every child its own DS4_LOCK_FILE, so nothing holds the
+  # default lock and this gate mapped 69.73 GiB of tensor pages beside the running server
+  # (measured 2026-12-13 — it printed `warming mapped tensor pages: 69.73 GiB` and then
+  # `SEAM INCONCLUSIVE`). On a 128 GiB box with a child already at ~77 GiB that is the
+  # memory-pressure failure class of 2026-12-11, invited by the gate itself.
+  # Now a holder takes the lock first, so the candidate stops at ds4.c:63452 by
+  # construction, whatever else is or is not running.
+  GATE_LOCK="${TMPDIR:-/tmp}/ds4-seam-$(basename "$0").lock"
+  GATE_HELD="${TMPDIR:-/tmp}/ds4-seam-$(basename "$0").held"
+  : > "$GATE_LOCK"; rm -f "$GATE_HELD"
+  # The holder writes its sentinel only AFTER flock() returns, and the gate waits for that
+  # file: without the handshake the candidate wins the race, takes the lock itself, and
+  # maps the weights — measured on the first run of this version (2026-12-13).
+  python3 -c 'import fcntl,sys,time
+f = open(sys.argv[1], "a+"); fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+open(sys.argv[3], "w").write("held\n")
+time.sleep(float(sys.argv[2]))' "$GATE_LOCK" 20 "$GATE_HELD" &
+  HOLDER=$!
+  trap 'kill "$HOLDER" 2>/dev/null' EXIT
+  for _ in $(seq 1 100); do [ -s "$GATE_HELD" ] && break; sleep 0.1; done
+  [ -s "$GATE_HELD" ] || { echo "SEAM INCONCLUSIVE — the lock holder never reported; refusing to run the candidate" >&2; kill "$HOLDER" 2>/dev/null || true; rm -f "$OUT"; exit 1; }
+  DS4_LOCK_FILE="$GATE_LOCK" "${CMD[@]}" >"$OUT" 2>&1 || true
+  # `|| true` on both: this launcher runs under `set -euo pipefail`, and killing a holder
+  # that already exited returns non-zero — which ended the script before the verdict.
+  kill "$HOLDER" 2>/dev/null || true
+  wait "$HOLDER" 2>/dev/null || true
+  trap - EXIT
   if grep -qi "unknown option\|invalid.*value\|requires.*argument" "$OUT"; then
     echo "SEAM FAIL — the binary rejected the argv:" >&2
     grep -i "unknown option\|invalid.*value\|requires.*argument" "$OUT" | head -5 >&2

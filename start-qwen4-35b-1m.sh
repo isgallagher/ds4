@@ -274,13 +274,38 @@ banner() {
 # SEAM GATE. The rule this implements: a stub proves the argument list, not that
 # the argument list is legal, so this runs the real binary on the exact argv and
 # asserts the refusal it gets is the single-instance lock and not a parser error.
-# Argument parsing happens before ds4.c:63365 takes the lock, so the check is safe
-# to run while the 512k server that serves this agent is up: nothing loads, nothing
-# binds. A bad flag prints "unknown option" first and this fails.
+# Argument parsing happens before ds4.c:63365 takes the lock, so the check stops there.
+# **The gate holds the lock itself.** It used to depend on the server that serves the box
+# holding the default lock file, and that precondition vanished when the router became
+# the serving path — the shim gives each child its own DS4_LOCK_FILE, so nothing holds
+# the default lock and this gate began mapping weights beside the running server
+# (measured 2026-12-13: `Qwen BF16 n-grams: 38.15 GiB` from the gate, with a child at
+# ~77 GiB resident on a 128 GiB box). A holder takes the lock first, so the candidate
+# refuses at ds4.c:63452 by construction. A bad flag prints "unknown option" first and
+# this fails.
 if [ "${CHECK:-0}" = 1 ]; then
   banner
   OUT=$(mktemp)
-  "$BIN" "${ARGS[@]}" >"$OUT" 2>&1 || true
+  GATE_LOCK="${TMPDIR:-/tmp}/ds4-seam-$(basename "$0").lock"
+  GATE_HELD="${TMPDIR:-/tmp}/ds4-seam-$(basename "$0").held"
+  : > "$GATE_LOCK"; rm -f "$GATE_HELD"
+  # The holder writes its sentinel only AFTER flock() returns, and the gate waits for that
+  # file: without the handshake the candidate wins the race, takes the lock itself, and
+  # maps the weights — measured on the first run of this version (2026-12-13).
+  python3 -c 'import fcntl,sys,time
+f = open(sys.argv[1], "a+"); fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+open(sys.argv[3], "w").write("held\n")
+time.sleep(float(sys.argv[2]))' "$GATE_LOCK" 20 "$GATE_HELD" &
+  HOLDER=$!
+  trap 'kill "$HOLDER" 2>/dev/null' EXIT
+  for _ in $(seq 1 100); do [ -s "$GATE_HELD" ] && break; sleep 0.1; done
+  [ -s "$GATE_HELD" ] || { echo "SEAM INCONCLUSIVE — the lock holder never reported; refusing to run the candidate" >&2; kill "$HOLDER" 2>/dev/null || true; rm -f "$OUT"; exit 1; }
+  DS4_LOCK_FILE="$GATE_LOCK" "$BIN" "${ARGS[@]}" >"$OUT" 2>&1 || true
+  # `|| true` on both: this launcher runs under `set -euo pipefail`, and killing a holder
+  # that already exited returns non-zero — which ended the script before the verdict.
+  kill "$HOLDER" 2>/dev/null || true
+  wait "$HOLDER" 2>/dev/null || true
+  trap - EXIT
   if grep -qi "unknown option\|invalid.*value\|requires.*argument" "$OUT"; then
     echo "SEAM FAIL — the binary rejected the argv:" >&2
     grep -i "unknown option\|invalid.*value\|requires.*argument" "$OUT" | head -5 >&2

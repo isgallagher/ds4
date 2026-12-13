@@ -13,6 +13,10 @@
 #
 # Cutover verbs — the prod/candidate path (docs/CUTOVER.md is the procedure):
 #   JOB=512k ./ds4srv probes             run the pass checks against what is live
+#   JOB=512k ./ds4srv wait-and-probe N   wait for THIS job's own listening line from
+#                                        byte offset N of its log, then run the probes.
+#                                        A model job and the router print different
+#                                        lines; this is the one place that knows which.
 #   JOB=512k ./ds4srv cutover [--target B] [--dry-run] [--hold] [--note "why"]
 #                                        flip prod onto a candidate, prove it, revert on failure
 #   JOB=512k ./ds4srv revert             flip prod back to the previous binary and prove that
@@ -851,10 +855,27 @@ do_promote() {
     say "  the running server is unchanged; this only says the binary on disk is accepted"
 }
 
+do_wait_and_probe() {
+    # Wait for THIS job's own listening line from a byte marker, then run the pass
+    # checks. Split out of cutover because a test sequence needs the same two steps
+    # without the pointer flip, and a test that reimplements the wait is a test that
+    # can time out on a service that came up fine (the two jobs print different lines).
+    local mark="${1:-0}"
+    case "$mark" in ''|*[!0-9]*) fail "wait-and-probe takes a byte offset, got '$1' (see ./ds4srv help)";; esac
+    case "${2:-}" in
+        -h|--help) say "wait-and-probe <byte-offset> — wait for the job's listening line, then probe"; return 0 ;;
+        "") ;;
+        *) fail "wait-and-probe takes one argument (got '$2'). ./ds4srv help" ;;
+    esac
+    wait_listening "$mark" || { say "wait: $FAIL_WHY"; return 1; }
+    do_probes
+}
+
 case "${1:-status}" in
     status)    do_status ;;
     doctor)    do_doctor ;;
     probes)    shift; do_probes "$@" ;;
+    wait-and-probe) shift; do_wait_and_probe "$@" ;;
     cutover)   shift; do_cutover "$@" ;;
     revert)    shift; do_revert "$@" ;;
     promote)   shift; do_promote "$@" ;;

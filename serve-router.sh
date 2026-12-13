@@ -25,10 +25,22 @@
 #   --offline
 #       Same reason, other half: the router must not fetch a model nobody declared.
 #
-#   --no-models-autoload  +  load-on-startup = false in the INI
-#       One model at a time is the ruling, and the arithmetic behind it is about
-#       100 GiB per model against a 116 GiB wired limit. Autoloading both is a
-#       guaranteed failure. Requests arrive, the queue holds them, the model loads.
+#   --models-max 1
+#       One model resident at a time is the ruling, and the arithmetic behind it: about
+#       100 GiB per model against a 116 GiB wired limit. This is also what makes the
+#       switch safe — make_room() unloads the LRU and WAITS for status UNLOADED before
+#       the next spawn (server-models-sched.cpp:276-313), so two models are never
+#       resident together and a swap cannot overrun the wired limit.
+#
+#   autoload stays ON — do not add --no-models-autoload back
+#       That flag is the difference between the product and a refusal. Measured on this
+#       box 2026-12-12 against a stub router: with autoload OFF, a request for a declared
+#       model that is not loaded is refused at the front door in 1 ms with
+#       HTTP 400 "model is not loaded" (router_validate_model, server-models.cpp:2313).
+#       With it ON, the same request queued (`queued at position 1`), loaded the model,
+#       and served it — which is the requirement. Startup loading is a different knob and
+#       is the one that threatened the wired limit: `load-on-startup = false` in the INI's
+#       [*] keeps both models from loading at boot, and that is still set.
 #
 # What the router is NOT: it never opens a KV directory. Every checkpoint path is the
 # child's, built by that child's launcher (design §9.1).
@@ -100,5 +112,4 @@ exec "$BIN" \
   --models-preset "$STATE_DIR/models.ini" \
   --models-max "$MODELS_MAX" \
   --offline \
-  --no-models-autoload \
   "$@"

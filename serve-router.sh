@@ -1,0 +1,104 @@
+#!/bin/bash
+# serve-router.sh — the program the launchd job runs for JOB=router (REQ-11).
+#
+# It is the router, not a model: one process that owns the port, holds the request
+# queue, and starts one ds4-server child per model on demand. The model lives in a
+# child that this process's child (the shim) runs through the repo's own launcher, so
+# every guard the launchers carry still applies per model — see ds4_shim.cpp.
+#
+# Same shape as serve-qwen38-512k.sh: verify what it is about to run, keep a copy of
+# it, then exec, so the job's process IS the router and `launchctl kickstart -k` is a
+# graceful restart. It never stops anything; lifecycle is ./ds4srv's.
+#
+# THE THREE FLAGS THAT ARE NOT OPTIONAL
+#
+#   LLAMA_CACHE=<an empty directory you own>
+#       The router's model list is not just the INI. load_models() merges three
+#       sources and the FIRST is the Hugging Face download cache (server-models.cpp:757,
+#       path from common/hf-cache.cpp). Measured on this box 2026-12-11: a one-section
+#       INI produced SIX listed models, five of them undeclared cache entries, one of
+#       them a Qwen3.8 quant. A request for any of those spawns a real llama.cpp child
+#       that streams a ggml model into RAM on the box that serves the agent — the exact
+#       memory failure this box has already had. Pointing LLAMA_CACHE at a dedicated
+#       empty directory makes that source list nothing. (gap G15)
+#
+#   --offline
+#       Same reason, other half: the router must not fetch a model nobody declared.
+#
+#   --no-models-autoload  +  load-on-startup = false in the INI
+#       One model at a time is the ruling, and the arithmetic behind it is about
+#       100 GiB per model against a 116 GiB wired limit. Autoloading both is a
+#       guaranteed failure. Requests arrive, the queue holds them, the model loads.
+#
+# What the router is NOT: it never opens a KV directory. Every checkpoint path is the
+# child's, built by that child's launcher (design §9.1).
+set -u
+REPO="$HOME/repos/ds4"
+cd "$REPO" || exit 1
+
+# Which router binary this job serves. Same pointer mechanism as the model jobs, so a
+# revert is one symlink write and the job definition never changes.
+PROD="$HOME/.ds4/serve/router/prod"
+if [ -n "${DS4_ROUTER_BIN:-}" ]; then
+    BIN="$DS4_ROUTER_BIN"
+elif [ -L "$PROD" ]; then
+    BIN=$(readlink "$PROD")
+    case "$BIN" in /*) ;; *) BIN="$(dirname "$PROD")/$BIN" ;; esac
+    if [ ! -x "$BIN" ]; then
+        echo "$(date '+%F %T') refusing to serve: the prod pointer $PROD dangles at $BIN" >&2
+        echo "$(date '+%F %T')   fix: ln -sfn <binary> $PROD   or   ./ds4srv JOB=router promote" >&2
+        exit 1
+    fi
+else
+    BIN="$REPO/ds4-router"
+fi
+export DS4_ROUTER_BIN="$BIN"
+
+[ -x "$BIN" ] || { echo "$(date '+%F %T') refusing to serve: $BIN does not exist (run ./build-router.sh)" >&2; exit 1; }
+codesign -v "$BIN" || { echo "$(date '+%F %T') refusing to serve: $BIN does not verify" >&2; exit 1; }
+
+# The two rendered config files. They are built artifacts of tracked templates
+# (router/models.ini.in, router/models.table.in) — the repo carries @HOME@ because it
+# is public, and neither llama.cpp's preset parser nor the shim expands ~ or $HOME, so
+# the render has to happen before either reads them. Refuse rather than start a router
+# with no model set: it would listen, answer an empty list, and refuse every request.
+STATE_DIR="${DS4_ROUTER_STATE:-$HOME/.ds4/router}"
+for f in models.ini models.table; do
+    [ -f "$STATE_DIR/$f" ] || {
+        echo "$(date '+%F %T') refusing to serve: $STATE_DIR/$f is not rendered." >&2
+        echo "$(date '+%F %T')   fix: ./build-router.sh   (it renders from router/$f.in)" >&2
+        exit 1
+    }
+done
+if grep -q '@HOME@' "$STATE_DIR/models.ini" || grep -q '@HOME@' "$STATE_DIR/models.table"; then
+    echo "$(date '+%F %T') refusing to serve: an @HOME@ placeholder survived in $STATE_DIR" >&2
+    exit 1
+fi
+
+# The empty cache that makes the HF download cache list nothing (G15). Created here so
+# a rebuild of the box from the repo cannot come up with the old failure.
+LLAMA_CACHE="${LLAMA_CACHE:-$STATE_DIR/empty-cache}"
+mkdir -p "$LLAMA_CACHE" || { echo "$(date '+%F %T') cannot create $LLAMA_CACHE" >&2; exit 1; }
+export LLAMA_CACHE
+
+HOST="${HOST:-0.0.0.0}"
+PORT="${PORT:-8080}"
+MODELS_MAX="${MODELS_MAX:-1}"
+
+mkdir -p "$HOME/.ds4/bin"
+cp "$BIN" "$HOME/.ds4/bin/ds4-router.pre-serve-$(date '+%Y-%m-%d-%H%M')" 2>/dev/null || true
+echo "$(date '+%F %T') serving router $(shasum -a 256 "$BIN" | cut -c1-16)"
+echo "  preset    $STATE_DIR/models.ini  ($(grep -cE '^\[[^*]' "$STATE_DIR/models.ini") declared models)"
+echo "  ds4 table $STATE_DIR/models.table"
+echo "  door      $HOST:$PORT   models-max=$MODELS_MAX   LLAMA_CACHE=$LLAMA_CACHE (empty)"
+echo "  children  one ds4-server per model, loopback on an ephemeral port, their own"
+echo "            instance locks in $STATE_DIR/*.lock and their own KV stores under ~/.ds4/kv/"
+echo
+
+exec "$BIN" \
+  --host "$HOST" --port "$PORT" \
+  --models-preset "$STATE_DIR/models.ini" \
+  --models-max "$MODELS_MAX" \
+  --offline \
+  --no-models-autoload \
+  "$@"

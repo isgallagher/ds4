@@ -63,13 +63,26 @@ set -u
 JOB="${JOB:-512k}"
 REPO="$HOME/repos/ds4"
 DOMAIN="gui/$(id -u)"
+
+# What the ROUTER profile needs that the model profiles do not have, computed before the
+# case below. Both are read-only counts of rendered config; if the config is not there
+# yet the strings say so rather than the job description lying about the box.
+MODELS_MAX_DEFAULT=1
+router_state() { echo "${DS4_ROUTER_STATE:-$HOME/.ds4/router}"; }
+router_model_count() { local f; f="$(router_state)/models.ini"; [ -f "$f" ] && grep -cE '^\[[^*]' "$f" || echo 0; }
+# The binary this profile cuts over. For a model profile that is ds4-server; for the
+# router it is ds4-router (the two-mode binary: llama.cpp's router in parent mode, our
+# shim in child mode). Everything downstream — digest, prod pointer, codesign, the seam
+# gate — reads BIN, so one line here is what keeps `cutover` honest about which artifact
+# it is flipping. POINTER_DIR is already per-$JOB, so the two pointers cannot collide.
 BIN="$REPO/ds4-server"
+[ "$JOB" = router ] && BIN="$REPO/ds4-router"
 
 # Profile helpers, defined before the JOB case because that case asks them for the
 # store path. job_label/job_log are plain tables; job_store is NOT — see its comment.
-job_label()   { case "$1" in 512k) echo com.ds4.serve-512k;; qwen4-1m) echo com.ds4.serve-qwen4-1m;; esac; }
-job_log()     { case "$1" in 512k) echo "$HOME/ds4-512k.log";; qwen4-1m) echo "$HOME/ds4-qwen4-1m.log";; esac; }
-job_launcher() { case "$1" in 512k) echo start-qwen38-512k.sh;; qwen4-1m) echo start-qwen4-35b-1m.sh;; esac; }
+job_label()   { case "$1" in 512k) echo com.ds4.serve-512k;; qwen4-1m) echo com.ds4.serve-qwen4-1m;; router) echo com.ds4.serve-router;; esac; }
+job_log()     { case "$1" in 512k) echo "$HOME/ds4-512k.log";; qwen4-1m) echo "$HOME/ds4-qwen4-1m.log";; router) echo "$HOME/ds4-router.log";; esac; }
+job_launcher() { case "$1" in 512k) echo start-qwen38-512k.sh;; qwen4-1m) echo start-qwen4-35b-1m.sh;; router) echo "";; esac; }
 # The store path is the LAUNCHER's fact, not this script's. Since R1 it is derived from
 # the model file, the context and the rope frame, and a second copy of that rule here is
 # how a `status` line ends up naming a directory nobody writes to. So ask the launcher
@@ -77,6 +90,10 @@ job_launcher() { case "$1" in 512k) echo start-qwen38-512k.sh;; qwen4-1m) echo s
 # legacy path only if the launcher cannot answer.
 job_store() {
     local j="$1" out=""
+    # The router owns no store at all (design §9.1 — it must never open a KV directory);
+    # its children each own the one their launcher builds. Printing a path here would
+    # invite someone to sweep a directory nobody writes to.
+    [ "$j" = router ] && { echo "$HOME/.ds4/kv (per model, one directory each)"; return 0; }
     if [ -f "$REPO/$(job_launcher "$j")" ]; then
         out=$(KV_PATH=1 /bin/bash "$REPO/$(job_launcher "$j")" 2>/dev/null | tail -1)
     fi
@@ -105,10 +122,25 @@ case "$JOB" in
         LOG="$HOME/ds4-qwen4-1m.log"
         STORE="$(job_store qwen4-1m)"
         ;;
+    router)
+        LABEL="com.ds4.serve-router"
+        LEGACY_LABEL=""
+        SERVE="serve-router.sh"
+        # No single launcher: the shim picks one per model from ~/.ds4/router/models.table,
+        # and the model set itself is ~/.ds4/router/models.ini. Naming a launcher here would
+        # be a second, wrong answer to "which launcher runs this request".
+        LAUNCHER=""
+        MODEL="router: $(router_model_count) declared, max $MODELS_MAX_DEFAULT resident"
+        CTX_EXPECT=0            # per model, from the INI — there is no one context to check
+        LOG="$HOME/ds4-router.log"
+        STORE="$HOME/.ds4/kv"  # the root; each model owns a subdirectory of it
+        ;;
     *)
-        printf '%s\n' "unknown JOB '$JOB'. This box knows two profiles:" >&2
+        printf '%s\n' "unknown JOB '$JOB'. This box knows three profiles:" >&2
         printf '%s\n' "  512k        com.ds4.serve-512k      Qwen3.8-Flash-Next @ 524288" >&2
         printf '%s\n' "  qwen4-1m    com.ds4.serve-qwen4-1m  Qwen4-35B-A3B     @ 1048576" >&2
+        printf '%s\n' "  router      com.ds4.serve-router    the REQ-11 service: one door, one" >&2
+        printf '%s\n' "                                      child per model, requests queued" >&2
         printf '%s\n' "  ./ds4srv jobs lists them with their live state." >&2
         exit 2
         ;;
@@ -121,7 +153,7 @@ PLIST_DST="$HOME/Library/LaunchAgents/$LABEL.plist"
 # Every profile this script knows, for `jobs` and for the "another profile owns the
 # box" guard. Kept as one line per profile so a new job is one line here and one case
 # arm above.
-ALL_JOBS="512k qwen4-1m"
+ALL_JOBS="512k qwen4-1m router"
 
 job_loaded()    { launchctl print "gui/$UID/$1" >/dev/null 2>&1; }
 target_loaded() { launchctl print "$TARGET" >/dev/null 2>&1; }
@@ -139,6 +171,39 @@ pid_of_job()   { launchctl print "gui/$UID/$(job_label "$1")" 2>/dev/null | awk 
 # profile when the job is not loaded: the binary is the same name in every tree.
 all_servers()  { local p; for p in $(pgrep -x ds4-server); do printf '%s\t%s\n' "$p" "$(lsof -p "$p" -a -d cwd -Fn 2>/dev/null | awk '/^n/{print substr($0,2)}' | tail -1)"; done; }
 server_pid()   { pgrep -x ds4-server | head -1; }
+
+# --- the router profile sees the box differently, and it is not a detail ----------
+# JOB=router: the process that HOLDS the port is `ds4-router`, and the `ds4-server`
+# processes under it are its children — expected, and the whole point. So:
+#   * box holder  = the router, not the first ds4-server pgrep finds;
+#   * "is the box free" must not be answered by looking for ds4-server, because a
+#     router with one model loaded legitimately has one;
+#   * a ds4-server with NO router above it is the conflict case: a hand start, or the
+#     old direct job, holding 8080 while the router tries to bind it.
+router_pid()   { pgrep -x ds4-router | head -1; }
+box_pid()      { if [ "$JOB" = router ]; then router_pid; else server_pid; fi; }
+
+# Every ds4-server whose ancestry does NOT lead to a running router. For JOB=router this
+# is the "something else holds the box" list; for a model profile it is all_servers.
+foreign_servers() {
+    if [ "$JOB" != router ]; then all_servers; return 0; fi
+    local p ppid seen hopper
+    for p in $(pgrep -x ds4-server); do
+        ppid=$p; seen=""; hopper=0
+        while [ "$hopper" -lt 12 ]; do
+            ppid=$(ps -o ppid= -p "$ppid" 2>/dev/null | tr -d ' ')
+            [ -n "$ppid" ] && [ "$ppid" != "0" ] || break
+            case " $seen " in *" $ppid "*) break;; esac
+            seen="$seen $ppid"
+            if ps -o comm= -p "$ppid" 2>/dev/null | grep -q 'ds4-router$'; then
+                hopper=99; break   # this child belongs to the router — legitimate
+            fi
+            hopper=$((hopper + 1))
+        done
+        [ "$hopper" = 99 ] && continue
+        printf '%s\t%s\n' "$p" "$(lsof -p "$p" -a -d cwd -Fn 2>/dev/null | awk '/^n/{print substr($0,2)}' | tail -1)"
+    done
+}
 
 # A pid that belongs to a DIFFERENT profile's job, if there is one. Echoes
 # "<job>=<pid>" and returns 0 when the box is taken by someone else.
@@ -168,7 +233,7 @@ guard_box_free() {
         return 1
     }
     local jp; jp=$(job_pid)
-    local all; all=$(all_servers)
+    local all; all=$(foreign_servers)   # router: ds4-server with no router above it
     [ -z "$all" ] && return 0
     local p cwd holders=""
     while IFS=$'\t' read -r p cwd; do
@@ -270,8 +335,19 @@ do_doctor() {
         || say "  not installed   run ./ds4srv install"
     [ -x "$REPO/$SERVE" ] && say "  serve script ok   $SERVE" \
         || { say "  serve script MISSING or not executable: $SERVE"; bad=1; }
-    [ -x "$REPO/$LAUNCHER" ] && say "  launcher ok       $LAUNCHER" \
-        || { say "  launcher MISSING or not executable: $LAUNCHER"; bad=1; }
+    if [ "$JOB" = router ]; then
+        # No launcher for the router: the shim chooses one per model. What has to exist
+        # instead is the rendered config, and a router started without it would listen,
+        # list nothing, and refuse every request — so doctor checks the real gate.
+        local rs; rs=$(router_state)
+        [ -f "$rs/models.ini" ] && say "  model set ok     $rs/models.ini ($(router_model_count) declared)" \
+            || { say "  model set MISSING: $rs/models.ini — run ./build-router.sh"; bad=1; }
+        [ -f "$rs/models.table" ] && say "  ds4 table ok     $rs/models.table" \
+            || { say "  ds4 table MISSING: $rs/models.table — run ./build-router.sh"; bad=1; }
+    else
+        [ -x "$REPO/$LAUNCHER" ] && say "  launcher ok       $LAUNCHER" \
+            || { say "  launcher MISSING or not executable: $LAUNCHER"; bad=1; }
+    fi
     if codesign -v "$BIN" 2>/dev/null; then
         say "  binary verifies $(digest "$BIN")"
     else
@@ -279,7 +355,14 @@ do_doctor() {
     fi
     # The seam gate: the launcher's own argv against the real binary. It runs the
     # parser and stops at the instance lock, so it is safe with a server up.
-    if [ -x "$REPO/$LAUNCHER" ]; then
+    # Skipped for the router, which has no launcher — and it must be SKIPPED LOUDLY,
+    # not passed: with LAUNCHER empty this would test `CHECK=1 $REPO/` (a directory is
+    # executable, so the guard below let it run) and report a gate that proved nothing.
+    if [ "$JOB" = router ]; then
+        say "  seam n/a          the router has no launcher; the shim chooses one per model."
+        say "                    Proven instead by the pass checks on a live router: bind,"
+        say "                    /v1/models, and one completion through the queue."
+    elif [ -x "$REPO/$LAUNCHER" ]; then
         if CHECK=1 "$REPO/$LAUNCHER" 2>&1 | grep -q 'SEAM OK'; then
             say "  seam ok           $LAUNCHER accepts every flag on $(digest "$BIN")"
         else
@@ -290,8 +373,10 @@ do_doctor() {
     # Who owns the box. The job's own pid is the only one that is not a conflict;
     # everything else — a terminal start, a clone's build, another profile — is named
     # with its cwd, because pgrep cannot tell a repo server from a clone's.
+    # For JOB=router the holder is the router and a ds4-server under it is expected, so
+    # the conflict list is foreign_servers (a ds4-server with no router above it).
     local jp; jp=$(job_pid)
-    local all; all=$(all_servers)
+    local all; all=$(foreign_servers)
     if [ -n "$jp" ]; then
         say "  running       this job's pid $jp, cwd $(lsof -p "$jp" -a -d cwd -Fn 2>/dev/null | awk '/^n/{print substr($0,2)}' | tail -1)"
     elif [ -n "$all" ]; then
@@ -473,10 +558,12 @@ set_link() { # set_link <link> <absolute-target>
     ln -sfn "$2" "$1.new" && mv -f "$1.new" "$1"
 }
 
-running_bin() { # the executable of whichever ds4-server holds the box
-    local p; p=$(server_pid)
+running_bin() { # the executable of whichever process holds the box for THIS profile
+    local p want=ds4-server
+    [ "$JOB" = router ] && want=ds4-router
+    p=$(box_pid)
     [ -n "$p" ] || return 0
-    lsof -p "$p" -a -d txt -Fn 2>/dev/null | awk '/^n/{print substr($0,2)}' | grep '/ds4-server$' | head -1
+    lsof -p "$p" -a -d txt -Fn 2>/dev/null | awk '/^n/{print substr($0,2)}' | grep "/${want}\$" | head -1
 }
 
 repo_sha() { git -C "$REPO" rev-parse --short HEAD 2>/dev/null || echo unknown; }
@@ -496,12 +583,24 @@ seam_gate() { # the real binary must parse the real argv. Model-free: DS4_LOCK_F
 FAIL_WHY=""
 probe_live() { # the pass checks, against whatever is listening. Read-only.
     FAIL_WHY=""
-    local pid; pid=$(server_pid)
-    [ -n "$pid" ] || { FAIL_WHY="no ds4-server process on the box"; return 1; }
+    local pid; pid=$(box_pid)
+    [ -n "$pid" ] || { FAIL_WHY="no $( [ "$JOB" = router ] && echo ds4-router || echo ds4-server ) process on the box"; return 1; }
     local models id ctx
     models=$(curl -s -m 10 "http://127.0.0.1:$PORT/v1/models")
     id=$(printf '%s' "$models" | jq -r '.data[0].id // empty' 2>/dev/null)
     ctx=$(printf '%s' "$models" | jq -r '.data[0].context_length // empty' 2>/dev/null)
+
+    # The router with nothing loaded answers an EMPTY model list, and that is healthy:
+    # --no-models-autoload plus load-on-startup=false is the ruling (one resident model
+    # against a 116 GiB wired limit). So an empty list is not a failure here — it is the
+    # steady state the proof starts from. What must hold is that the router ANSWERED.
+    if [ "$JOB" = router ]; then
+        printf '%s' "$models" | jq -e '.data | type == "array"' >/dev/null 2>&1 || {
+            FAIL_WHY="/v1/models did not answer a JSON data array (router down or not the router on this port)"; return 1; }
+        say "  ok    /v1/models answers — $(printf '%s' "$models" | jq -r '.data | length') model(s) resident"
+        return 0
+    fi
+
     [ -n "$id" ] || { FAIL_WHY="/v1/models answered no model id"; return 1; }
     if [ "$ctx" != "$CTX_EXPECT" ]; then
         FAIL_WHY="/v1/models context_length is '$ctx', expected $CTX_EXPECT"; return 1
@@ -537,9 +636,16 @@ probe_live() { # the pass checks, against whatever is listening. Read-only.
 }
 
 wait_listening() { # tail the job's log from a byte marker for the server's own line
+    # Two different processes print two different lines, and the marker has to match the
+    # one this job actually runs: the engine prints `ds4-server: listening on http://…`,
+    # llama.cpp's router prints `server_on_li: listening on http://…` (SRV_INF at
+    # tools/server/server.cpp:417, measured in the S0 transcript). Grepping the wrong one
+    # for the router is a 300 s timeout on a server that came up in 1 s.
+    local want="ds4-server: listening on http"
+    [ "$JOB" = router ] && want="server_on_li: listening on http"
     local mark="$1" waited=0 line
     while [ "$waited" -lt "$LOAD_TIMEOUT" ]; do
-        if tail -c +"$((mark + 1))" "$LOG" 2>/dev/null | grep -q 'ds4-server: listening on http'; then
+        if tail -c +"$((mark + 1))" "$LOG" 2>/dev/null | grep -q "$want"; then
             say "  ok    listening after ${waited}s"
             return 0
         fi

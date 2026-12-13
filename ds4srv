@@ -171,10 +171,29 @@ digest()          { [ -f "$1" ] && shasum -a 256 "$1" | cut -c1-16 || echo "miss
 job_pid()      { launchctl print "$TARGET" 2>/dev/null | awk '/^\tpid = /{print $3}'; }
 pid_of_job()   { launchctl print "gui/$UID/$(job_label "$1")" 2>/dev/null | awk '/^\tpid = /{print $3}'; }
 
-# Every ds4-server process on the box, as "pid<TAB>cwd". The cwd is what identifies a
+# Every engine process on the box, keyed on the executable path rather than on a name.
+# Two shapes exist and both are the engine: a repo or clone build (argv[0] ends in
+# `/ds4-server`), and a pointer-served server, which the launcher execs through the
+# symlink (`argv[0] = /Users/<you>/.ds4/serve/<job>/prod`), so its process name is `prod`
+# and `pgrep -x ds4-server` cannot see it at all. Measured 2026-12-13 on the box that
+# serves this agent: pid 14311 resident at ~87 GiB, `pgrep -x ds4-server` empty, and
+# `JOB=router ./ds4srv status` printing `children ds4-server pids: none`.
+# That is not a reporting wart. `stop_box_holder` and `guard_box_free` decide whether to
+# kill a process and whether to refuse a start from these helpers, so a blind helper is a
+# safety gate that says "nothing is running" about the process holding the wired memory --
+# the exact shape of the 2026-12-12 cutover that reverted a healthy server, and of the
+# 2026-12-11 outage this project has not finished learning from.
+# The patterns are anchored at argv[0] on purpose: an unanchored `pgrep -f ds4-server`
+# matches any command line that merely mentions the word, including the grep.
+engine_pids() {
+    { pgrep -f '^[^ ]*/ds4-server( |$)'
+      pgrep -f '^[^ ]*/\.ds4/serve/[^/]*/(prod|previous)( |$)'; } 2>/dev/null | sort -n -u
+}
+
+# Every engine process on the box, as "pid<TAB>cwd". The cwd is what identifies a
 # profile when the job is not loaded: the binary is the same name in every tree.
-all_servers()  { local p; for p in $(pgrep -x ds4-server); do printf '%s\t%s\n' "$p" "$(lsof -p "$p" -a -d cwd -Fn 2>/dev/null | awk '/^n/{print substr($0,2)}' | tail -1)"; done; }
-server_pid()   { pgrep -x ds4-server | head -1; }
+all_servers()  { local p; for p in $(engine_pids); do printf '%s\t%s\n' "$p" "$(lsof -p "$p" -a -d cwd -Fn 2>/dev/null | awk '/^n/{print substr($0,2)}' | tail -1)"; done; }
+server_pid()   { engine_pids | head -1; }
 
 # --- the router profile sees the box differently, and it is not a detail ----------
 # JOB=router: the process that HOLDS the port is `ds4-router`, and the `ds4-server`
@@ -197,7 +216,7 @@ box_pid()      { if [ "$JOB" = router ]; then router_pid; else server_pid; fi; }
 foreign_servers() {
     if [ "$JOB" != router ]; then all_servers; return 0; fi
     local p ppid seen hopper
-    for p in $(pgrep -x ds4-server); do
+    for p in $(engine_pids); do
         ppid=$p; seen=""; hopper=0
         while [ "$hopper" -lt 12 ]; do
             ppid=$(ps -o ppid= -p "$ppid" 2>/dev/null | tr -d ' ')
@@ -282,7 +301,11 @@ do_status() {
     if [ -n "$jp" ]; then
         say "  server   pid $jp is this job's process, running from $(lsof -p "$jp" -a -d cwd -Fn 2>/dev/null | awk '/^n/{print substr($0,2)}' | tail -1)"
     fi
-    local others; others=$(all_servers)
+    # For JOB=router the engine child is expected, not an interloper: it is the router's
+    # own process and the `children engine pids:` line names it. `foreign_servers` is the
+    # helper that already means "an engine with no router above it", and for a model
+    # profile it returns everything, which is what that view wants.
+    local others; others=$(foreign_servers)
     if [ -n "$others" ]; then
         printf '%s\n' "$others" | while IFS=$'\t' read -r p cwd; do
             [ "$p" = "$jp" ] && continue
@@ -322,7 +345,7 @@ do_status() {
              | .id as $id | (.status.args | index("--port")) as $p
              | "\($id) on port \(if $p == null then "?" else .status.args[$p+1] end)"] | join(", ")' 2>/dev/null)
         say "  resident ${loaded:-none — the router is idle, and that is the steady state}"
-        say "  children ds4-server pids: $(pgrep -x ds4-server | tr '\n' ' ')$([ -z "$(pgrep -x ds4-server)" ] && echo none)"
+        say "  children engine pids: $(engine_pids | tr '\n' ' ')$([ -z "$(engine_pids)" ] && echo none)"
     fi
     say "  on disk  $BIN $(digest "$BIN")"
     [ -d "$STORE" ] && say "  store    $(du -sh "$STORE" 2>/dev/null | cut -f1) in $(ls "$STORE" 2>/dev/null | wc -l | tr -d ' ') files"
@@ -779,13 +802,14 @@ do_cutover() {
     case "$target" in /*) ;; *) target="$PWD/$target" ;; esac
     cand_abs=$(cd "$(dirname "$target")" 2>/dev/null && printf '%s/%s' "$(pwd)" "$(basename "$target")") || fail "no candidate at $target"
     [ -x "$cand_abs" ] || fail "candidate is not executable: $cand_abs"
-    # Every process check in this file is `pgrep -x ds4-server` (server_pid, box_pid,
-    # foreign_servers, running_bin), and launchd names the child after the FILE the prod
-    # pointer targets. So a candidate staged as `ds4-server.r2-2026-12-12-1940` runs
-    # perfectly and is invisible to every pass check: measured 2026-12-12, the cutover
-    # printed "no ds4-server process on the box" and reverted a server that had listened
-    # 9 s earlier — and the auto-revert then reported the same false failure. Stage the
-    # candidate as <dir>/ds4-server. Refused here, before anything is touched.
+    # Every process check in this file is keyed on the executable path (`engine_pids`),
+    # and the pattern that finds a pointer-served server ends in `/ds4-server` or the
+    # serve pointer's `prod`. launchd names the child after the FILE the prod pointer
+    # targets, so a candidate staged as `ds4-server.r2-2026-12-12-1940` still runs
+    # perfectly and is still invisible to every pass check: measured 2026-12-12, the
+    # cutover printed "no ds4-server process on the box" and reverted a server that had
+    # listened 9 s earlier — and the auto-revert then reported the same false failure.
+    # Stage the candidate as <dir>/ds4-server. Refused here, before anything is touched.
     [ "$(basename "$cand_abs")" = ds4-server ] || fail "the candidate must be named exactly ds4-server (got $(basename "$cand_abs") at $cand_abs). The live-box checks are pgrep -x ds4-server, so any other file name serves the port and reads as no process. Stage it in a directory instead: mkdir -p ~/.ds4/candidate/<stamp> && cp ./ds4-server ~/.ds4/candidate/<stamp>/ds4-server"
 
     say "cutover JOB=$JOB — candidate $(name "$cand_abs")"

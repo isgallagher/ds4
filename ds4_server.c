@@ -15527,12 +15527,18 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
                  * and the turn rebuilt from token zero: measured 2026-11-30 22:19:54,
                  * 321,745 tokens against the 3,965 a shallower head would have cost.
                  * A depth of zero means nothing below is resumable, so the walk stops.
-                 * The same attempt cap bounds this path as it bounds the fork path. */
+                 * The same attempt cap bounds this path as it bounds the fork path.
+                 * G20 (2026-12-13) widened what can arrive here: the store now names a
+                 * candidate it could not read at all -- a state segment the retire rule
+                 * unlinked, a header that will not parse, a vision tail it could not
+                 * splice -- beside the identity refusal, so this branch is the whole
+                 * "kept, and unusable for me" verdict, not identity alone. That is why
+                 * the line below says "by the store" and not "on identity". */
                 const bool can_retry =
                     disk_reject_depth > 0 &&
                     disk_attempt + 1 < disk_fork_attempts;
                 server_log(DS4_LOG_KVCACHE, DS4_LOG_LVL_DEBUG,
-                           "ds4-server: responses disk checkpoint refused on identity RESPPROTO file=%s resume_below=%u; %s",
+                           "ds4-server: responses disk checkpoint refused by the store RESPPROTO file=%s resume_below=%u; %s",
                            disk_cache_path, disk_reject_depth,
                            can_retry ? "searching below it"
                                      : "rebuilding from the prompt");

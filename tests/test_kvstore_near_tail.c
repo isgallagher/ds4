@@ -1399,6 +1399,111 @@ static void fork_walk_case(ds4_engine *e){
     free(short_p);free(mid_p);free(deep_p);
 }
 
+/* A candidate the store cannot read must be named back to the caller, the way an
+ * identity refusal is. The field shape this reproduces: the retire rule unlinks a
+ * superseded head's state segment and leaves the manifest, so the file stays in the
+ * inventory and can still win the longest-prefix search -- and on the live box 2,810
+ * of 2,922 manifests were in exactly that state (read-only header audit,
+ * ~/.ds4/scratch/store-inventory.py, 2026-12-13). When such a head is the deepest
+ * match, `kv_payload_load` fails, the old code logged `kv cache load failed` and
+ * returned 0 with result->path NULL, so the server's walk could not exclude it and
+ * `if (!retry_shorter) break;` ended the whole disk search. Measured cost, same day
+ * 11:11:24 on the 512k profile: a fork at token 196,642 of a 317,958-token prompt,
+ * the search below the fork landing on manifest dad5a02e whose state segment was
+ * gone, and the turn rebuilding 318,956 tokens in 382.6 s from token zero. Twenty
+ * such events in ~/ds4-router.log, every one of them followed by `ctx=0..`. */
+static void unreadable_candidate_names_itself_case(ds4_engine *e){
+    mock_row_rate=8;
+    mock_pred_row=3;
+    ds4_session shallow={0},mid={0},deep={0};
+    for(int i=0;i<512;i++)ds4_tokens_push(&shallow.tokens,i%26);
+    for(int i=0;i<640;i++)ds4_tokens_push(&mid.tokens,i%26);
+    for(int i=0;i<768;i++)ds4_tokens_push(&deep.tokens,i%26);
+    uint32_t state[4]={0x80000000,0x3f800001,0x7f7fffff,0x00000001};
+    memcpy(shallow.state,state,sizeof(state));
+    memcpy(mid.state,state,sizeof(state));
+    memcpy(deep.state,state,sizeof(state));
+    char dir[256];
+    strcpy(dir,"/tmp/ds4-kvstore-unreadable-XXXXXX");
+    assert(mkdtemp(dir));
+    ds4_kvstore k={0};
+    ds4_kvstore_options o=ds4_kvstore_default_options();
+    assert(ds4_kvstore_open(&k,dir,1024,false,o,"kvstore-unreadable",cap_log_add,NULL));
+    assert(store_seg(&k,e,&shallow,"foo",128));
+    assert(store_seg(&k,e,&mid,"foo-bar",128));
+    assert(store_seg(&k,e,&deep,"foo-bar-baz-qux",128));
+    char *short_p=key_path(&k,"foo"),*mid_p=key_path(&k,"foo-bar"),
+         *deep_p=key_path(&k,"foo-bar-baz-qux");
+    /* Retire the deepest head the way the store does: its state segment leaves, its
+     * manifest and shared rows stay. It is still the longest text prefix. */
+    kv_cache_refresh(&k);
+    const int di=entry_index(&k,deep_p);
+    char sp[320];
+    assert(k.entry[di].state_sha[0]);
+    snprintf(sp,sizeof(sp),"%s/%s.kv",dir,k.entry[di].state_sha);
+    assert(!unlink(sp));
+    kv_cache_refresh(&k);
+    const char *prompt="foo-bar-baz-qux and the turn that follows it";
+    ds4_session sink={0};
+    ds4_tokens effective={0};
+    ds4_kvstore_load_result lr={0};
+    /* It is still the candidate the unbounded search picks, and it still cannot
+     * load: the miss is correct, the silence is not. */
+    ds4_kvstore_lookup_bound open_bound={0};
+    assert(ds4_kvstore_find_text_prefix_bound(&k,prompt,0,4,262144,&open_bound)==di);
+    cap_log_n=0;cap_log[0]='\0';
+    assert(ds4_kvstore_try_load_text_bound(&k,e,&sink,prompt,&effective,&lr,NULL,true,
+                                          NULL)==0);
+    /* The reason string is the other half of the fix.  Every one of the twenty field
+     * refusals printed `kv cache load failed ... : ` and stopped, because the
+     * segment-miss returns wrote nothing into err and the operator got no cause. */
+    assert(strstr(cap_log,"kv cache segment miss"));
+    char *why=strstr(cap_log,"kv cache load failed");
+    assert(why);
+    assert(strstr(why,"state segment "));
+    assert(strstr(why,"is absent"));
+    /* The store must say which file it could not read, and how deep that file was,
+     * or the caller has nothing to exclude and the search ends here. */
+    assert(lr.path);                          /* the red assertion, now the fix */
+    assert(!strcmp(lr.path,deep_p));
+    assert(lr.rejected_depth==(uint32_t)k.entry[di].tokens);
+    assert(!access(deep_p,F_OK));             /* a miss never unlinks */
+    ds4_tokens_free(&effective);
+    /* That verdict is exactly what the server's walk consumes: the path onto its
+     * exclude list, the depth as its ceiling.  The same search then reaches the next
+     * shallower head instead of ending and rebuilding the prompt from token zero. */
+    const char *seen[1]={lr.path};
+    ds4_kvstore_lookup_bound bound={0};
+    bound.exclude=seen;bound.exclude_count=1;
+    bound.frontier_max_tokens=(int)lr.rejected_depth;
+    ds4_kvstore_load_result lr2={0};
+    ds4_tokens effective2={0};
+    assert(ds4_kvstore_try_load_text_bound(&k,e,&sink,prompt,&effective2,&lr2,NULL,true,
+                                          &bound)==640);
+    assert(!access(deep_p,F_OK)&&!access(mid_p,F_OK)&&!access(short_p,F_OK));
+    ds4_kvstore_load_result_free(&lr);
+    ds4_kvstore_load_result_free(&lr2);
+    ds4_tokens_free(&effective2);
+    ds4_kvstore_close(&k);
+    ds4_tokens_free(&shallow.tokens);
+    ds4_tokens_free(&mid.tokens);
+    ds4_tokens_free(&deep.tokens);
+    ds4_tokens_free(&sink.tokens);
+    DIR *d=opendir(dir);assert(d);
+    struct dirent *de;
+    while((de=readdir(d))){
+        if(!strcmp(de->d_name,".")||!strcmp(de->d_name,".."))continue;
+        char *q=malloc(strlen(dir)+strlen(de->d_name)+2);
+        sprintf(q,"%s/%s",dir,de->d_name);
+        assert(!unlink(q));free(q);
+    }
+    closedir(d);
+    assert(!rmdir(dir));
+    mock_row_rate=0;
+    mock_pred_row=0;
+    free(short_p);free(mid_p);free(deep_p);
+}
+
 int main(void){
     strcpy(fixture_dir,"/tmp/ds4-kvstore-tail-XXXXXX");
     assert(mkdtemp(fixture_dir));
@@ -1782,6 +1887,7 @@ int main(void){
         assert(ds4_kvstore_try_load_text(&vk,&e,&vs4,bad,&eff3,&lr3,&bh,false)==0);
         struct stat keep;
         assert(!stat(vpath,&keep));
+        ds4_kvstore_load_result_free(&lr3);   /* G20: a refusal now names its file */
         /* A block that would read past the request's prompt is refused the same
          * way; the payload is never published with a truncated image. */
         ds4_kvstore_vision_tail_image far[2]={0};
@@ -1796,6 +1902,7 @@ int main(void){
         ds4_session vs5={0};
         assert(ds4_kvstore_try_load_text(&vk,&e,&vs5,full,&eff4,&lr4,&fh,false)==0);
         assert(!stat(vpath,&keep));
+        ds4_kvstore_load_result_free(&lr4);   /* G20: a refusal now names its file */
         free(vpath);
         ds4_tokens_free(&src);
         ds4_tokens_free(&vs.tokens);
@@ -1975,6 +2082,7 @@ int main(void){
     trailer_rewrite_case(&e);
     inventory_reason_case(&e);
     retire_rule_case(&e);
+    unreadable_candidate_names_itself_case(&e);
     assert(!rmdir(fixture_dir));
     puts("KV checkpoint store fixture PASS (mock payload; no model oracle)");
     return 0;

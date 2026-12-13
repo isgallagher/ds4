@@ -3122,6 +3122,12 @@ static bool kv_manifest_load_payload(ds4_kvstore *kc, ds4_session *session,
     if (!fp) {
         kv_logf(kc, DS4_KVSTORE_LOG_WARNING, "%s: kv cache segment miss file=%s",
                 kv_log_name(kc), sp);
+        /* The caller prints err on its refusal line.  Without it that line reads
+         * `kv cache load failed ... : ` and stops -- which is every one of the twenty
+         * refusals in ~/ds4-router.log on 2026-12-13.  The warning above carries the
+         * full path; err carries the name, and the name is the segment's sha. */
+        if (errlen)
+            snprintf(err, errlen, "state segment %.40s is absent", hdr->state_sha);
         free(sp);
         return false;
     }
@@ -3143,6 +3149,8 @@ static bool kv_manifest_load_payload(ds4_kvstore *kc, ds4_session *session,
         if (!rf) {
             kv_logf(kc, DS4_KVSTORE_LOG_WARNING, "%s: kv cache segment miss file=%s",
                     kv_log_name(kc), p);
+            if (errlen)
+                snprintf(err, errlen, "row segment %.40s is absent", hdr->rows[i].name);
             free(p);
             return false;
         }
@@ -3197,7 +3205,22 @@ int ds4_kvstore_try_load_text_bound(ds4_kvstore *kc,
     const double load_t0 = kv_now_sec();
     FILE *fp = fopen(path, "rb");
     if (!fp) {
-        free(path);
+        /* G20. The manifest itself is not readable -- deleted under us, permissions,
+         * an I/O error.  Nothing here may unlink what it cannot read (C11), so the
+         * file stays, and a file that stays is a file the caller has to be able to
+         * exclude.  The header was never read, so the depth comes from the inventory. */
+        kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
+                "%s: kv cache load failed%s%s %s: manifest is not readable load=0.0 ms",
+                kv_log_name(kc),
+                responses_protocol ? " " : "",
+                responses_protocol ? "RESPPROTO" : "",
+                path);
+        if (result) {
+            result->path = path;
+            result->rejected_depth = e.tokens;
+        } else {
+            free(path);
+        }
         return 0;
     }
     uint32_t text_bytes = 0;
@@ -3386,6 +3409,27 @@ int ds4_kvstore_try_load_text_bound(ds4_kvstore *kc,
             result->load_ms = load_ms;
             result->path = kv_xstrdup(path);
         }
+    }
+    if (loaded == 0 && result && !result->path) {
+        /* G20, and the reason this function now names every candidate it keeps.
+         * Every failure above that leaves the file on disk -- a state segment the
+         * retire rule unlinked, a header that will not parse, a cached text whose hash
+         * does not match its own index, a vision tail the request could not splice --
+         * used to return 0 with result->path NULL.  The caller can only retry on a
+         * named file, so `if (!retry_shorter) break;` ended the entire disk search and
+         * the turn rebuilt from token zero: twenty such events in ~/ds4-router.log on
+         * 2026-12-13, every one of them followed by `chat ctx=0..`, the worst a
+         * 318,956-token rebuild in 382.6 s on the door that serves the owner's agent,
+         * while readable heads sat shallower in the same store.  An identity refusal
+         * already handed this pair back (I-13); these failures never had one.
+         * The depth is the file's own frontier: this checkpoint is unusable, and
+         * everything at or below that depth stays a candidate -- including a second
+         * file at the same depth, which the name, not the depth, is what excludes.
+         * The discard path names its file too: it is already unlinked, so the entry on
+         * the caller's exclude list costs the walk nothing and buys it another look. */
+        const uint32_t depth = hdr.tokens ? hdr.tokens : e.tokens;
+        result->path = kv_xstrdup(path);
+        result->rejected_depth = depth;
     }
     free(cached_text);
     free(path);

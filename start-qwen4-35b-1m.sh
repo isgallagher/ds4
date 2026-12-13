@@ -128,7 +128,32 @@ PORT="${PORT:-8080}"
 HOST="${HOST:-0.0.0.0}"
 SESSIONS="${SESSIONS:-1}"
 KV_GB="${KV_GB:-96}"
-KV_DIR="${KV_DIR:-$HOME/.ds4/kv-cache-qwen4-35b-$PROFILE}"
+# The store directory is per model, context and rope frame (R1, design §9.4) — the same
+# layout start-qwen38-512k.sh builds, and for the same reason: the startup sweep deletes
+# every checkpoint whose provenance frame is not its own (ds4_kvstore.c:1851), so two
+# models in one directory destroy each other's stores. This file is 1M-native, so the
+# frame is `native` (no YaRN) — see the rope note in the header.
+KV_SLUG=$(basename "$MODEL" .gguf)
+KV_FRAME=native
+KV_DIR_DEFAULT="$HOME/.ds4/kv/$KV_SLUG-$CTX-$KV_FRAME"
+KV_DIR="${KV_DIR:-$KV_DIR_DEFAULT}"
+# Where this launcher's store lived before R1, for the one-time rename further down.
+KV_LEGACY="$HOME/.ds4/kv-cache-qwen4-35b-$PROFILE"
+# The path is asked for here so ./ds4srv never keeps a second copy of the rule.
+if [ "${KV_PATH:-0}" = 1 ]; then echo "$KV_DIR"; exit 0; fi
+# Inside ~/.ds4/kv the layout is not negotiable: pointing this run at another model's
+# directory means the sweep deletes that store on startup.
+if [ "$KV_DIR" != "$KV_DIR_DEFAULT" ]; then
+  case "$KV_DIR" in
+    "$HOME"/.ds4/kv/*)
+      if [ "${KV_DIR##*/}" != "$(basename "$KV_DIR_DEFAULT")" ]; then
+        echo "refusing: KV_DIR=$KV_DIR is not this run's store directory." >&2
+        echo "          this run is $(basename "$KV_DIR_DEFAULT"). Leave KV_DIR unset, or" >&2
+        echo "          point it outside ~/.ds4/kv for a deliberate experiment." >&2
+        exit 1
+      fi ;;
+  esac
+fi
 KV_MIN_TOKENS="${KV_MIN_TOKENS:-4096}"
 KV_COLD_MAX="${KV_COLD_MAX:-$CTX}"
 CONTINUED="${CONTINUED:-0}"
@@ -268,7 +293,39 @@ if [ "${FORCE:-0}" != 1 ] && pgrep -x ds4-server >/dev/null 2>&1; then
   exit 1
 fi
 
-mkdir -p "$KV_DIR"
+# ---- one-time rename of the pre-R1 store into the per-model directory ----------
+# Runs BEFORE any mkdir, because an un-moved store is identified by the new path being
+# absent or EMPTY — and a read-only mode that mkdirs the target leaves an empty directory
+# that reads as "already migrated", so the real store never moves and the box goes cold.
+# Measured on this box 2026-12-12: CHECK=1 did exactly that. The read-only modes below
+# therefore create nothing, and a rename rmdir's the empty target first (mv of a
+# directory onto an existing directory nests it instead of renaming).
+#
+# A live server holds the old path open, and a cross-volume move is a copy of ~2 GiB or
+# more rather than a rename, so both are refused rather than attempted. Worst case here
+# is a cold store, never a lost one: the old directory stays exactly where it is.
+if [ "${DRY:-0}" != 1 ] && [ "${CHECK:-0}" != 1 ] \
+   && { [ ! -d "$KV_DIR" ] || [ -z "$(ls -A "$KV_DIR" 2>/dev/null)" ]; } \
+   && [ -d "$KV_LEGACY" ] && [ "$KV_LEGACY" != "$KV_DIR" ]; then
+  if pgrep -x ds4-server >/dev/null 2>&1; then
+    echo "  ! REFUSING to move the store: a ds4-server is running and holds $KV_LEGACY"
+    echo "  ! open. This run starts COLD on $KV_DIR. Stop the server first to keep it warm."
+  elif [ "$(stat -f %d "$KV_LEGACY")" != "$(stat -f %d "$HOME/.ds4")" ]; then
+    echo "  ! REFUSING to move the store: cross-device ($KV_LEGACY is on $(stat -f %d "$KV_LEGACY"),"
+    echo "  ! ~/.ds4 on $(stat -f %d "$HOME/.ds4")). That would be a copy. Starting cold."
+  else
+    rmdir "$KV_DIR" 2>/dev/null || true   # a rename needs the name free; only ever empty here
+    mkdir -p "$(dirname "$KV_DIR")"
+    if mv "$KV_LEGACY" "$KV_DIR"; then
+      echo "  store   moved $KV_LEGACY"
+      echo "          -> $KV_DIR (rename, same volume, $(ls "$KV_DIR" | wc -l | tr -d ' ') files carried over)"
+    else
+      echo "  ! WARNING: could not move $KV_LEGACY; starting on the new path. Cold, not lost."
+    fi
+  fi
+fi
+# Read-only modes create nothing at all — see the note above.
+if [ "${DRY:-0}" != 1 ] && [ "${CHECK:-0}" != 1 ]; then mkdir -p "$KV_DIR"; fi
 echo "log it (the server writes stderr, so tee alone captures nothing):"
 echo "  $0 >> ~/ds4-qwen4-$PROFILE.log 2>&1"
 exec "$BIN" "${ARGS[@]}"

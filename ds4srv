@@ -65,6 +65,25 @@ REPO="$HOME/repos/ds4"
 DOMAIN="gui/$(id -u)"
 BIN="$REPO/ds4-server"
 
+# Profile helpers, defined before the JOB case because that case asks them for the
+# store path. job_label/job_log are plain tables; job_store is NOT — see its comment.
+job_label()   { case "$1" in 512k) echo com.ds4.serve-512k;; qwen4-1m) echo com.ds4.serve-qwen4-1m;; esac; }
+job_log()     { case "$1" in 512k) echo "$HOME/ds4-512k.log";; qwen4-1m) echo "$HOME/ds4-qwen4-1m.log";; esac; }
+job_launcher() { case "$1" in 512k) echo start-qwen38-512k.sh;; qwen4-1m) echo start-qwen4-35b-1m.sh;; esac; }
+# The store path is the LAUNCHER's fact, not this script's. Since R1 it is derived from
+# the model file, the context and the rope frame, and a second copy of that rule here is
+# how a `status` line ends up naming a directory nobody writes to. So ask the launcher
+# (KV_PATH=1 prints it and exits before any guard, move or exec) and fall back to the
+# legacy path only if the launcher cannot answer.
+job_store() {
+    local j="$1" out=""
+    if [ -f "$REPO/$(job_launcher "$j")" ]; then
+        out=$(KV_PATH=1 /bin/bash "$REPO/$(job_launcher "$j")" 2>/dev/null | tail -1)
+    fi
+    case "$out" in "$HOME"/.ds4/*) echo "$out"; return 0;; esac
+    case "$j" in 512k) echo "$HOME/.ds4/kv-cache-512k";; qwen4-1m) echo "$HOME/.ds4/kv-cache-qwen4-35b-1m";; esac
+}
+
 case "$JOB" in
     512k)
         LABEL="com.ds4.serve-512k"
@@ -74,7 +93,7 @@ case "$JOB" in
         MODEL="Qwen3.8-Flash-Next @ 524288"
         CTX_EXPECT=524288
         LOG="$HOME/ds4-512k.log"
-        STORE="$HOME/.ds4/kv-cache-512k"
+        STORE="$(job_store 512k)"
         ;;
     qwen4-1m)
         LABEL="com.ds4.serve-qwen4-1m"
@@ -84,7 +103,7 @@ case "$JOB" in
         MODEL="Qwen4-35B-A3B @ 1048576"
         CTX_EXPECT=1048576
         LOG="$HOME/ds4-qwen4-1m.log"
-        STORE="$HOME/.ds4/kv-cache-qwen4-35b-1m"
+        STORE="$(job_store qwen4-1m)"
         ;;
     *)
         printf '%s\n' "unknown JOB '$JOB'. This box knows two profiles:" >&2
@@ -103,10 +122,6 @@ PLIST_DST="$HOME/Library/LaunchAgents/$LABEL.plist"
 # box" guard. Kept as one line per profile so a new job is one line here and one case
 # arm above.
 ALL_JOBS="512k qwen4-1m"
-
-job_label()   { case "$1" in 512k) echo com.ds4.serve-512k;; qwen4-1m) echo com.ds4.serve-qwen4-1m;; esac; }
-job_store()   { case "$1" in 512k) echo "$HOME/.ds4/kv-cache-512k";; qwen4-1m) echo "$HOME/.ds4/kv-cache-qwen4-35b-1m";; esac; }
-job_log()     { case "$1" in 512k) echo "$HOME/ds4-512k.log";; qwen4-1m) echo "$HOME/ds4-qwen4-1m.log";; esac; }
 
 job_loaded()    { launchctl print "gui/$UID/$1" >/dev/null 2>&1; }
 target_loaded() { launchctl print "$TARGET" >/dev/null 2>&1; }

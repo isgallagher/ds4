@@ -98,11 +98,14 @@
 #   not a verdict, and watch RSS: ps -o rss= -p $(pgrep -f ds4-server).
 #
 # KV DISK TIER — read this before you call a restart slow
-#   1. Each profile owns a directory and a rope frame. Since patch 0020 the
+#   1. Each model+context+rope-frame triple owns ONE directory under ~/.ds4/kv/, and
+#      the layout is the isolation mechanism (R1, design §9.4). Since patch 0020 the
 #      checkpoint header carries a 24-bit provenance frame id (rope table, mscale,
 #      native ctx, model, quant, ctx, model-file shape) and the server sweeps the
-#      directory at startup, deleting anything that is not its own. Read the
-#      "kv cache sweep" line: "removed=0 kept=N" means the profile is unchanged.
+#      directory at startup, deleting anything that is not its own — so two profiles
+#      pointed at one directory do not merely go cold, they DELETE each other's
+#      stores. Read the "kv cache sweep" line: "removed=0 kept=N" means the profile
+#      is unchanged.
 #   2. One budget, one exit order (owner ruling 2026-11-28, patch 0009). Every
 #      checkpoint, the per-turn frontier included, is admitted against the whole
 #      --kv-disk-space-mb and nothing else: the retired near-tail sub-share
@@ -157,17 +160,55 @@ WARM="${WARM---warm-weights}"
 CONTINUED="${CONTINUED:-131072}"
 # 0 = warn only. The 1M profile raises this to a hard gate.
 WIRED_MIN_MB="${WIRED_MIN_MB:-0}"
-# The store directory follows the rope factor, so a factor change never reuses
-# another profile's checkpoints. Patch 0020 makes that a correctness matter only at
-# the sweep; keeping the directories apart is what keeps each store WARM.
+# ---- the checkpoint store: one directory per model, context and rope frame ------
+# The store is not shared, and since R1 that is a layout fact rather than a launcher
+# convention. The path is:
+#
+#   ~/.ds4/kv/<model-file>-<ctx>-<frame>/      frame = yarn<factor>, or native at 1.0
+#
+# Why the model FILE name and not the model id: the name carries the quantization
+# (…-Q4, …-BF16), and quantization is one of the bytes in the checkpoint's provenance
+# frame. Two quants of one model are two frames, so they must be two stores.
+# Why the rope frame is in the name: a factor change at the same ctx is the same
+# destructive case in a different costume — the sweep would delete the other run's
+# checkpoints on startup. Keying on all three means no two runs can share one
+# directory, which is what the guard below can no longer do on its own.
+KV_SLUG=$(basename "$MODEL" .gguf)
+KV_FRAME=$(awk -v y="$YARN" 'BEGIN { if (y+0 > 1.0) printf "yarn%g", y+0; else printf "native" }')
+KV_DIR_DEFAULT="$HOME/.ds4/kv/$KV_SLUG-$CTX-$KV_FRAME"
+KV_DIR="${KV_DIR:-$KV_DIR_DEFAULT}"
+
+# The directory this launcher wrote before R1, so the one-time rename below can find
+# it. Kept as the old factor-derived rule on purpose: it is what is actually on disk.
 case "$(awk -v y="$YARN" 'BEGIN { printf "%.1f", y+0 }')" in
-  1.0|0.*) KV_DIR="${KV_DIR:-$HOME/.ds4/kv-cache}" ;;
-  2.0)     KV_DIR="${KV_DIR:-$HOME/.ds4/kv-cache-512k}" ;;
-  4.0)     KV_DIR="${KV_DIR:-$HOME/.ds4/kv-cache-1m}" ;;
-  *)       KV_DIR="${KV_DIR:-$HOME/.ds4/kv-cache-yarn$(awk -v y="$YARN" 'BEGIN { printf "%g", y }')}" ;;
+  1.0|0.*) KV_LEGACY="$HOME/.ds4/kv-cache" ;;
+  2.0)     KV_LEGACY="$HOME/.ds4/kv-cache-512k" ;;
+  4.0)     KV_LEGACY="$HOME/.ds4/kv-cache-1m" ;;
+  *)       KV_LEGACY="$HOME/.ds4/kv-cache-yarn$(awk -v y="$YARN" 'BEGIN { printf "%g", y }')" ;;
 esac
 
+# The store path, asked for rather than duplicated. ./ds4srv status|jobs|doctor read it
+# from here, so the directory has one owner; a second copy of the rule in the control
+# script is how a status line ends up pointing at a store nobody writes to.
+if [ "${KV_PATH:-0}" = 1 ]; then echo "$KV_DIR"; exit 0; fi
+
 # ---- guards ---------------------------------------------------------------------
+# Inside the per-model root the layout is not negotiable: a hand-set KV_DIR there that
+# is not this run's own directory means the startup sweep deletes another model's store
+# on start. Outside that root you are on your own, which is what a deliberate A/B needs.
+if [ "$KV_DIR" != "$KV_DIR_DEFAULT" ]; then
+  case "$KV_DIR" in
+    "$HOME"/.ds4/kv/*)
+      if [ "${KV_DIR##*/}" != "$(basename "$KV_DIR_DEFAULT")" ]; then
+        echo "refusing: KV_DIR=$KV_DIR is not this run's store directory." >&2
+        echo "          this run is $(basename "$KV_DIR_DEFAULT"); the sweep would delete" >&2
+        echo "          whatever else lives in the directory you named. Either:" >&2
+        echo "            leave KV_DIR unset, or" >&2
+        echo "            KV_DIR=<a path outside ~/.ds4/kv> for a deliberate experiment" >&2
+        exit 1
+      fi ;;
+  esac
+fi
 # Above native you must carry a real factor, or you silently degrade past 262k.
 if awk -v c="$CTX" -v y="$YARN" 'BEGIN { exit !(c+0 > 262144 && y+0 <= 1.0) }'; then
   echo "refusing: ctx $CTX > native 262144 with YARN=$YARN — would silently degrade past 262k" >&2
@@ -178,7 +219,9 @@ if awk -v c="$CTX" -v y="$YARN" 'BEGIN { exit !(c+0 <= 262144 && y+0 > 1.0) }'; 
   echo "refusing: ctx $CTX is native but YARN=$YARN > 1 — that writes a foreign rotary frame into $KV_DIR" >&2
   exit 1
 fi
-# Never let two rope frames share one directory.
+# Never let two rope frames share one legacy directory. Since R1 the default is never
+# one of these, so this guard now only catches a hand-set KV_DIR aimed at an old shared
+# store — which is exactly the case the sweep punishes by deleting.
 for other in "$HOME/.ds4/kv-cache" "$HOME/.ds4/kv-cache-512k" "$HOME/.ds4/kv-cache-1m"; do
   if [ "$KV_DIR" = "$other" ]; then
     case "$other" in
@@ -261,7 +304,52 @@ if [ "${WIRED:-0}" -eq 0 ]; then
   echo "         WARNING: iogpu.wired_limit_mb is unset (macOS default ~96 GiB). Raise it (resets on reboot):"
   echo "           sudo sysctl iogpu.wired_limit_mb=118784"
 fi
-mkdir -p "$KV_DIR"
+# ---- one-time rename of the pre-R1 store into the per-model directory ----------
+# NOTE the order: this block runs BEFORE any mkdir, because "the new path does not
+# exist yet" is the condition that identifies an un-moved store. Creating the
+# directory first would make the move unreachable.
+#
+# And "does not exist" is not enough on its own: a read-only mode that mkdirs the target
+# would leave an EMPTY directory behind, an empty directory reads as "already migrated",
+# and the real store then never moves — a cold 240 GiB store caused by a gate that was
+# only looking. So the condition is absent-OR-empty, and the read-only modes below do not
+# create anything at all. Measured here 2026-12-12: CHECK=1 created exactly that empty
+# directory, and the test is what caught it.
+# The store is a cache, so getting this wrong is not destructive — but getting it wrong
+# costs the warm 240 GiB you already have, so the order is guarded rather than trusted:
+#   * the OLD path is held open by a running server, so a move while one is up is out
+#     of the question — and the move must happen BEFORE the first start on the new
+#     path, or that start opens an empty directory and everything rebuilds (G11);
+#   * DRY / CHECK / KV_PATH are read-only modes and never touch data;
+#   * a rename is one step only on the same volume — across volumes it is a 240 GiB
+#     copy, so the device ids are compared and a cross-device move is refused, not
+#     attempted, rather than filling the disk mid-restart.
+if [ "${DRY:-0}" != 1 ] && [ "${CHECK:-0}" != 1 ] \
+   && { [ ! -d "$KV_DIR" ] || [ -z "$(ls -A "$KV_DIR" 2>/dev/null)" ]; } \
+   && [ -d "$KV_LEGACY" ] && [ "$KV_LEGACY" != "$KV_DIR" ]; then
+  if pgrep -x ds4-server >/dev/null 2>&1; then
+    echo "         REFUSING to move the store: a ds4-server is running (pid $(pgrep -x ds4-server | tr '\n' ' '))"
+    echo "         and it holds $KV_LEGACY open. The store is NOT moved and this run will"
+    echo "         start COLD on $KV_DIR. To keep it warm: stop the server, then start again."
+  elif [ "$(stat -f %d "$KV_LEGACY")" != "$(stat -f %d "$HOME/.ds4")" ]; then
+    echo "         REFUSING to move the store: $KV_LEGACY is on device $(stat -f %d "$KV_LEGACY")"
+    echo "         and ~/.ds4 is on $(stat -f %d "$HOME/.ds4") — that would be a copy, not a rename."
+    echo "         This run starts COLD on $KV_DIR. Move it yourself when you meant to."
+  else
+    rmdir "$KV_DIR" 2>/dev/null || true   # the empty directory is not data; a rename needs the name free
+    mkdir -p "$(dirname "$KV_DIR")"
+    if mv "$KV_LEGACY" "$KV_DIR"; then
+      echo "         store: moved $KV_LEGACY"
+      echo "                -> $KV_DIR (rename, same volume, $(ls "$KV_DIR" | wc -l | tr -d ' ') files carried over)"
+    else
+      echo "         WARNING: could not move $KV_LEGACY to $KV_DIR; starting on the new path anyway."
+      echo "         The old store is untouched, so this is cold, not lost."
+    fi
+  fi
+fi
+# A read-only mode never creates the store directory: an empty directory left behind by
+# a gate is indistinguishable from a migrated store, and would block the move above.
+if [ "${DRY:-0}" != 1 ] && [ "${CHECK:-0}" != 1 ]; then mkdir -p "$KV_DIR"; fi
 if ls "$KV_DIR"/*.kv >/dev/null 2>&1; then
   echo "         NOTE: $KV_DIR already holds checkpoints. Since patch 0020 the server sweeps them"
   echo "         at startup and deletes any file whose version, payload ABI or provenance frame"

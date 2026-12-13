@@ -50,4 +50,10 @@
 
 # name                 launcher                    ds4 knobs (env the launcher already reads)
 qwen3.8-flash-next     @HOME@/repos/ds4/start-qwen38-512k.sh   KV_GB=240 SESSIONS=1 YARN=2.0 IDLE_UNLOAD_MIN=15 WEIGHTS_MIN_GB=60
-qwen4-35b-a3b          @HOME@/repos/ds4/start-qwen4-35b-1m.sh  KV_GB=96 SESSIONS=1 IDLE_UNLOAD_MIN=15 WEIGHTS_MIN_GB=100
+#   ANY OTHER KEY=VALUE is setenv'd for the child (ds4_shim.cpp:326), which is how
+#   DS4_CACHE_MISS_DEBUG=1 got armed on the qwen4 row on 2026-12-13: gap G18 needs the
+#   engine's ±32-token divergence window (ids plus base64, never plaintext) to say what
+#   the client re-rendered differently. The short repro did not trigger it, so it stays
+#   armed until a long session does. Remove it when the capture lands — it prints on every
+#   miss, and a decoded window is a hazard: report ids and classes, never the spelling.
+qwen4-35b-a3b          @HOME@/repos/ds4/start-qwen4-35b-1m.sh  KV_GB=96 SESSIONS=1 IDLE_UNLOAD_MIN=15 WEIGHTS_MIN_GB=100 DS4_CACHE_MISS_DEBUG=1

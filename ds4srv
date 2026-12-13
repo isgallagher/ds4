@@ -595,9 +595,11 @@ probe_live() { # the pass checks, against whatever is listening. Read-only.
     ctx=$(printf '%s' "$models" | jq -r '.data[0].context_length // empty' 2>/dev/null)
 
     # The router with nothing loaded answers an EMPTY model list, and that is healthy:
-    # --no-models-autoload plus load-on-startup=false is the ruling (one resident model
-    # against a 116 GiB wired limit). So an empty list is not a failure here — it is the
-    # steady state the proof starts from. What must hold is that the router ANSWERED.
+    # load-on-startup = false in the INI's [*] is the ruling (one resident model against
+    # a 116 GiB wired limit; autoload itself stays ON, because it is what makes a request
+    # for an unloaded model queue instead of being refused). So an empty list is not a
+    # failure here — it is the steady state the proof starts from. What must hold is that
+    # the router ANSWERED.
     if [ "$JOB" = router ]; then
         printf '%s' "$models" | jq -e '.data | type == "array"' >/dev/null 2>&1 || {
             FAIL_WHY="/v1/models did not answer a JSON data array (router down or not the router on this port)"; return 1; }
@@ -715,7 +717,18 @@ do_probes() {
         *) fail "probes takes no arguments (got '$1'). ./ds4srv help" ;;
     esac
     if probe_live; then
-        say "probes: PASS on $(server_pid) running $(basename "$(running_bin)")"
+        # Name the pid that was ACTUALLY checked (box_pid, the port holder for this
+        # profile) and, for the router, which models are resident. The first version
+        # printed server_pid, which is empty for JOB=router — so the proof line read
+        # "PASS on <empty> running ds4-router" and told you nothing about what answered.
+        local p names
+        p=$(box_pid)
+        if [ "$JOB" = router ]; then
+            names=$(curl -s -m 10 "http://127.0.0.1:$PORT/v1/models" | jq -r '[.data[].id] | join(",")' 2>/dev/null)
+            say "probes: PASS on pid $p ($(basename "$(running_bin)")), resident: ${names:-none — idle, nothing loaded}"
+        else
+            say "probes: PASS on pid $p running $(basename "$(running_bin)")"
+        fi
         return 0
     fi
     say "probes: FAIL — $FAIL_WHY" >&2

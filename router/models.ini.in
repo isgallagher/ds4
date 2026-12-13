@@ -5,16 +5,42 @@
 # else, and the router never sets ignore_unknown_keys. So ds4's own knobs are NOT here
 # — they live in router/models.table, which the shim reads (design §9.2).
 #
-# The router owns and overwrites host, port, alias, API key and the HF keys
+# The router owns and overwrites host, port, API key and the HF keys
 # (ROUTER_RESERVED_ARGS, tools/server/server-models.cpp:289-304): it forces every child
-# to 127.0.0.1 on an ephemeral port and sets --alias to the section name. Do not try to
-# set them; the child binds what the router assigns, which is what keeps the router the
-# only door (gap G6).
+# to 127.0.0.1 on an ephemeral port. Do not try to set those; the child binds what the
+# router assigns, which is what keeps the router the only door (gap G6).
 #
 # The section name is the model's canonical name and must be a name the ds4 child
 # advertises on /v1/models (REQ-12: the router cannot invent support, and R2's refusal
 # must not reject the router's own requests).
-
+#
+# `alias` IS settable, and it is how the ds4 name variants reach the engine. Read the
+# order in their code: add_model() calls parse_aliases_tags() at server-models.cpp:495,
+# which splits the preset's LLAMA_ARG_ALIAS value into meta.aliases ("additional names
+# that resolve to this model", server-models.h:81), and only then calls update_args()
+# at :513, which overwrites that preset value with the section name for the child's
+# argv. So the extra names steer the ROUTER and never reach the child as --alias.
+# alias is not in ROUTER_RESERVED_ARGS, so nothing refuses it.
+#
+# Why the variants have to route at all: ds4 reads the model name from the request BODY
+# and the suffix selects the generation mode — `-reasoner` turns thinking on, `-chat`
+# and `-no-think` turn it off (ds4_server.c:1230-1260, applied at :4653-4654). The
+# router forwards the body verbatim (proxy_request passes req.body, :2008) and rewrites
+# only its OWN routing name, so a client that asks a variant by name keeps the mode that
+# name means. A name the INI does not carry is refused by the router in milliseconds:
+# 400 {"code":400,"message":"model 'x' not found"} (router_validate_model :2301-2310).
+# That is how the agent's own model id, qwen3.8-flash-next-reasoner, died on 2026-12-12.
+#
+# Declare the union ds4's parser accepts, not only the set /v1/models advertises. send_models
+# (ds4_server.c:17010-17027) offers base, -chat and -reasoner; server_model_alias_known
+# (:1282-1315) also accepts -no-think and -nothink, and those work against the direct box
+# today (measured 2026-12-12 on the live 512k server: -reasoner and bare base return
+# reasoning_content, -chat and -no-think return none). A name that works today and gets a
+# 400 after the cutover is a silent regression, so all four route. They are names on ONE
+# instance, so the extra two cost no child, no store and no slot.
+# The `qwen/`-prefixed forms in the same table are NOT declared: no client on this box
+# sends them, and every extra name is a name the R2 refusal has to keep honest later.
+#
 # @HOME@ is rendered to the real home directory by ./build-router.sh into
 # ~/.ds4/router/models.ini. Keep it that way: this repo is public, and an absolute
 # path here would publish the username and the box's layout. Neither llama.cpp's
@@ -30,7 +56,11 @@ stop-timeout = 180
 [qwen3.8-flash-next]
 model = @HOME@/repos/ds4/gguf/Qwen3.8-Flash-Next-Q4.gguf
 ctx-size = 524288
+# one instance, five names: the variants resolve here, so the suffix still reaches the
+# engine and still selects the thinking mode it names. See the header note.
+alias = qwen3.8-flash-next-chat, qwen3.8-flash-next-reasoner, qwen3.8-flash-next-no-think, qwen3.8-flash-next-nothink
 
 [qwen4-35b-a3b]
 model = @HOME@/gguf/Qwen4-35B-A3B-BF16.gguf
 ctx-size = 1048576
+alias = qwen4-35b-a3b-chat, qwen4-35b-a3b-reasoner, qwen4-35b-a3b-no-think, qwen4-35b-a3b-nothink

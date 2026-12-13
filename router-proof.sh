@@ -5,6 +5,10 @@
 #
 #   A. does a request for a DECLARED BUT UNLOADED model get queued, loaded, and served
 #      — resuming from that model's own KV checkpoint store?
+#   D. does the NAME the agent itself sends (qwen3.8-flash-next-reasoner, a ds4 variant
+#      suffix) route to the instance already resident? This phase is the 2026-12-12
+#      lesson: A/B/C all passed and the owner's session still died on a 400, because the
+#      router validates the model name against the INI and the variant was not declared.
 #   B. does the box SWITCH to a second model for a later request, with the first model
 #      fully released before the second maps its weights?
 #   C. does switching BACK find the first model's store intact (a `kv cache hit`, not a
@@ -44,13 +48,14 @@ PORT="${PORT:-8080}"
 LOAD_WAIT="${LOAD_WAIT:-420}"      # a real cold load: streamed weights + frontier reload
 FROM_JOB="512k"                    # what serves the agent; the restore always returns here
 A_MODEL="qwen3.8-flash-next"       # declared, warm store, known to fit
+D_MODEL="qwen3.8-flash-next-reasoner"  # the NAME the agent actually sends (pi.nix id)
 B_MODEL="qwen4-35b-a3b"            # the swap; 1048576 ctx, streamed experts
 
 mkdir -p "$PROOF_DIR"
 : > "$LOG"
 say() { printf '%s\n' "$*" | tee -a "$LOG"; }
 
-A_RES="not-run"; B_RES="not-run"; C_RES="not-run"
+A_RES="not-run"; B_RES="not-run"; C_RES="not-run"; D_RES="not-run"
 A_LOAD=""; SWITCH_SECS=""; RESTORED=0; VERDICT="incomplete"
 
 # ---------------------------------------------------------------------------
@@ -98,7 +103,7 @@ restore_prod() {
     fi
 
     write_receipt
-    say "  verdict=$VERDICT A=$A_RES B=$B_RES C=$C_RES restored=$RESTORED"
+    say "  verdict=$VERDICT A=$A_RES B=$B_RES C=$C_RES D_alias=$D_RES restored=$RESTORED"
     say "  receipt: $RECEIPT"
     [ "$RESTORED" = 1 ] || exit 1
     exit 0
@@ -106,8 +111,8 @@ restore_prod() {
 trap restore_prod EXIT
 
 write_receipt() {
-    printf '{\n  "at": "%s",\n  "verdict": "%s",\n  "A_queue_load_serve": "%s",\n  "B_switch": "%s",\n  "C_switch_back_and_store": "%s",\n  "prod_restored": %s,\n  "switch_seconds": "%s",\n  "log": "%s"\n}\n' \
-        "$(date '+%Y-%m-%dT%H:%M:%S%z')" "$VERDICT" "$A_RES" "$B_RES" "$C_RES" "$RESTORED" "$SWITCH_SECS" "$LOG" > "$RECEIPT"
+    printf '{\n  "at": "%s",\n  "verdict": "%s",\n  "A_queue_load_serve": "%s",\n  "D_alias_variant": "%s",\n  "B_switch": "%s",\n  "C_switch_back_and_store": "%s",\n  "prod_restored": %s,\n  "switch_seconds": "%s",\n  "log": "%s"\n}\n' \
+        "$(date '+%Y-%m-%dT%H:%M:%S%z')" "$VERDICT" "$A_RES" "$D_RES" "$B_RES" "$C_RES" "$RESTORED" "$SWITCH_SECS" "$LOG" > "$RECEIPT"
 }
 
 # one completion, timed, body kept. Returns 0 only on 200 + text.
@@ -155,6 +160,14 @@ for n in "$A_MODEL" "$B_MODEL"; do
     grep -q "^\[$n\]" "$STATE/models.ini" || { VERDICT="refused-to-start"; say "[$n] is not in $STATE/models.ini"; exit 1; }
     grep -q "^$n " "$STATE/models.table"  || { VERDICT="refused-to-start"; say "$n has no row in $STATE/models.table"; exit 1; }
 done
+# the agent's own name must be routable by this INI — section name or declared alias.
+# Checking it here turns "the proof killed my session" into "the proof refused to start".
+if ! grep -q "^\[$D_MODEL\]" "$STATE/models.ini" && ! grep -q "^alias.*$D_MODEL" "$STATE/models.ini"; then
+    VERDICT="refused-to-start"
+    say "$D_MODEL (the name the agent sends) is neither a section nor a declared alias in $STATE/models.ini."
+    say "D would fail for a config reason. Run ./build-router.sh to render the template, or declare it."
+    exit 1
+fi
 B_GGUF=$(awk -v m="$B_MODEL" 'BEGIN{s=0} $0=="["m"]"{s=1;next} /^\[/{s=0} s && /^model *=/{sub(/^model *= */,"");print}' "$STATE/models.ini" | head -1)
 [ -n "$B_GGUF" ] && [ -f "$B_GGUF" ] || { VERDICT="refused-to-start"; say "the swap model's weights are missing ($B_GGUF). B would fail for the wrong reason."; exit 1; }
 say "pre-flight: router binary verifies, both models declared, swap weights present ($(stat -f%z "$B_GGUF") bytes)"
@@ -162,9 +175,14 @@ say ""
 
 # ---- 1. hand the box to the router ----
 say "=== 1. hand the box to JOB=router (nothing loaded yet) ==="
-MARK_512=$(wc -c < "$HOME/ds4-$FROM_JOB.log" 2>/dev/null | tr -d ' ' || echo 0)
+# Every byte marker is read with the [ -f ] guard, never `wc -c < file || echo 0`. The
+# redirect fails BEFORE the || runs when the log does not exist yet, and the shell's own
+# "No such file or directory" lands in the log while MARK silently becomes 0 — which made
+# wait-and-probe scan the whole file, including a previous run's listening line. Cost was
+# nothing this time; a stale line in a file that is NOT freshly truncated would be a lie.
+MARK_512=$( [ -f "$HOME/ds4-$FROM_JOB.log" ] && wc -c < "$HOME/ds4-$FROM_JOB.log" | tr -d ' ' || echo 0 )
 JOB="$FROM_JOB" "$SRV" stop >>"$LOG" 2>&1 || { VERDICT="failed-stop"; say "could not stop prod"; exit 1; }
-MARK=$(wc -c < "$HOME/ds4-router.log" 2>/dev/null | tr -d ' ' || echo 0)
+MARK=$( [ -f "$HOME/ds4-router.log" ] && wc -c < "$HOME/ds4-router.log" | tr -d ' ' || echo 0 )
 JOB=router "$SRV" install >>"$LOG" 2>&1 || { VERDICT="failed-install"; say "could not install the router job"; exit 1; }
 if ! JOB=router "$SRV" wait-and-probe "$MARK" >>"$LOG" 2>&1; then
     VERDICT="failed-router-start"; say "the router did not come up. Restoring prod."
@@ -190,12 +208,48 @@ else
 fi
 say ""
 
+# ---- D. the NAME SURFACE, while A's model is still resident ----
+# This phase exists because the 2026-12-12 run passed A, B and C and still killed the
+# owner's session: his agent asks for `qwen3.8-flash-next-reasoner`, the router validates
+# the name against the INI, and the variant was not declared, so every request for the
+# agent's own model id answered 400 in milliseconds. A green queue test with a dead agent
+# is exactly what "the proof is not done until prod serves AND the name the agent asks for
+# answers" was written to catch. A variant must resolve to the SAME instance (one child,
+# one store) and the suffix must still reach the engine, because ds4 reads the thinking
+# mode off it (ds4_server.c:4653-4654).
+say "=== D. request $D_MODEL — the name the agent itself sends ==="
+say "  must be served by the instance already resident (no second load), and the child"
+say "  must see the suffix in the body because that is what selects thinking mode."
+MODEL_LIST=$(curl -s -m 10 "http://127.0.0.1:$PORT/v1/models" | jq -r '[.data[].id] | join(",")')
+say "  router lists: ${MODEL_LIST:-<empty>} (canonical names only; aliases route, they are not advertised)"
+SERVERS_BEFORE=$(pgrep -x ds4-server | wc -l | tr -d ' ')
+if probe_completion "$D_MODEL" 60; then
+    D_RES="pass"
+    SERVERS_AFTER=$(pgrep -x ds4-server | wc -l | tr -d ' ')
+    if [ "$SERVERS_BEFORE" = "$SERVERS_AFTER" ]; then
+        say "  -> D PASS: the alias resolved to the instance already running (children: $SERVERS_AFTER, unchanged)."
+    else
+        D_RES="pass-but-spawned"
+        say "  -> D WEAK: it answered, but the child count moved $SERVERS_BEFORE -> $SERVERS_AFTER."
+        say "     An alias must not be a second model instance; check the INI's alias line."
+    fi
+    say "  the sweep line of the model that served it (its store must be the same one):"
+    grep -a 'kv cache sweep' "$HOME/ds4-router.log" | tail -1 | grep -o 'dir=[^ ]*\|removed=[0-9]*\|kept=[0-9]*' | tr '\n' ' ' | sed 's/^/     /' | tee -a "$LOG"
+    say ""
+else
+    D_RES="fail"
+    say "  -> D FAIL: the agent's own model name does not route. The router is NOT usable"
+    say "     as the serving path — prod must stay on JOB=$FROM_JOB until it does."
+    grep -a -E "not found|\[shim\]" "$HOME/ds4-router.log" | tail -5 | sed 's/^/     /' | tee -a "$LOG"
+fi
+say ""
+
 # ---- B. the switch ----
 say "=== B. request $B_MODEL — the swap. The first model must be released FIRST ==="
 say "  safety, from source: make_room() unloads the LRU and WAITS for status UNLOADED"
 say "  before the next spawn (server-models-sched.cpp:276-313), so two models are never"
 say "  resident together. This is the phase that tests that with real GiB."
-MARK_B=$(wc -c < "$HOME/ds4-router.log" 2>/dev/null | tr -d ' ' || echo 0)
+MARK_B=$( [ -f "$HOME/ds4-router.log" ] && wc -c < "$HOME/ds4-router.log" | tr -d ' ' || echo 0 )
 if probe_completion "$B_MODEL" "$LOAD_WAIT"; then
     B_RES="pass"; SWITCH_SECS="$LAST_SECS"
     say "  -> B PASS: switched to $B_MODEL in ${SWITCH_SECS}s."
@@ -211,7 +265,7 @@ say ""
 
 # ---- C. switch back, and the store question ----
 say "=== C. request $A_MODEL again — switch back, and did its checkpoints survive? ==="
-MARK_C=$(wc -c < "$HOME/ds4-router.log" 2>/dev/null | tr -d ' ' || echo 0)
+MARK_C=$( [ -f "$HOME/ds4-router.log" ] && wc -c < "$HOME/ds4-router.log" | tr -d ' ' || echo 0 )
 if probe_completion "$A_MODEL" "$LOAD_WAIT"; then
     C_RES="served"
     say "  -> served after the switch back in ${LAST_SECS}s."

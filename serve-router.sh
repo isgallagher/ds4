@@ -44,6 +44,17 @@
 #
 # What the router is NOT: it never opens a KV directory. Every checkpoint path is the
 # child's, built by that child's launcher (design §9.1).
+#
+# THE NAME SURFACE — the constraint that broke the owner's session on 2026-12-12.
+# The router validates the model name in the request against the INI (router_validate_model,
+# server-models.cpp:2301-2310) and refuses anything it does not know with a 400 in
+# milliseconds. ds4's variant suffixes are part of its API — `-reasoner` turns thinking on,
+# `-chat` and `-no-think` turn it off (ds4_server.c:1230-1260, applied at :4653-4654) — and
+# the agent's own model id is qwen3.8-flash-next-reasoner. So a router whose INI carries
+# only base names is not a serving path for this box: it answers a 400 to the very client
+# that keeps this machine useful. `alias` in each INI section declares the extra names
+# (see router/models.ini.in); a 400 arriving in milliseconds is a NAME problem, not a load
+# problem, and no retry budget covers it — 400 is not retryable in pi.
 set -u
 REPO="$HOME/repos/ds4"
 cd "$REPO" || exit 1

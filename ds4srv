@@ -184,7 +184,12 @@ server_pid()   { pgrep -x ds4-server | head -1; }
 #     router with one model loaded legitimately has one;
 #   * a ds4-server with NO router above it is the conflict case: a hand start, or the
 #     old direct job, holding 8080 while the router tries to bind it.
-router_pid()   { pgrep -x ds4-router | head -1; }
+# The ROUTER is the process in router mode, not every process named ds4-router: the same
+# two-mode binary is also the shim in each child. Measured 2026-12-13: `./ds4srv probes`
+# printed `PASS on pid 28232 (ds4-router)` while the router was 92259 and 28232 was its
+# shim child — `head -1` takes the lowest pid, and a pid reused after a restart can be
+# lower than its own parent's. Key the check on the flag only the parent carries.
+router_pid()   { pgrep -f 'ds4-router.*--models-preset' | head -1; }
 box_pid()      { if [ "$JOB" = router ]; then router_pid; else server_pid; fi; }
 
 # Every ds4-server whose ancestry does NOT lead to a running router. For JOB=router this

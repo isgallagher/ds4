@@ -57,14 +57,29 @@ echo "stub $NAME: pretend-weights mapped, ctx=${CTX:-unset} dir=${KV_DIR:-unset}
 # only once the socket is live — a stub that prints it first marks the model ready
 # before the port answers, and the router's proxy then hits a closed socket. That is a
 # stub artifact, not a machinery finding, and it cost a confusing 500.
-MODEL="$NAME" PORT="$PORTV" ALIASES="${STUB_ALIAS:-}" exec /usr/bin/python3 -c '
+MODEL="$NAME" PORT="$PORTV" ALIASES="${STUB_ALIAS:-}" STATUS_FILE="${STUB_STATUS_FILE:-}" exec /usr/bin/python3 -c '
 import json, os, time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 name = os.environ["MODEL"]; port = int(os.environ["PORT"])
 aliases = [a.strip() for a in os.environ.get("ALIASES", "").split(",") if a.strip()]
+status_file = os.environ.get("STATUS_FILE", "")
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
     def do_GET(self):
+        # R4: the engine answers GET /status with the connections it is serving, and the
+        # idle timer in the shim reads it. The stub serves the same path from a file the
+        # test can rewrite at any moment, so the idle arm and the busy arm are the SAME
+        # stub with a different number — the only variable is the signal.
+        # (No apostrophes in this block: it lives inside a single-quoted python -c string,
+        # and one closed that string — the stub then died of IndentationError at spawn and
+        # the router reported "failed to load" for a syntax problem in a comment.)
+        if self.path.startswith("/status"):
+            body = "{\"model\":\"%s\",\"connections\":0,\"model_busy\":false,\"ctx_size\":0}" % name
+            if status_file and os.path.exists(status_file):
+                with open(status_file) as fh: body = fh.read().strip() or body
+            b = body.encode()
+            self.send_response(200); self.send_header("Content-Type","application/json")
+            self.send_header("Content-Length",str(len(b))); self.end_headers(); self.wfile.write(b); return
         if self.path.startswith("/v1/models"):
             b = json.dumps({"object":"list","data":[{"id":name,"object":"model",
                 "created":0,"owned_by":"ds4-stub","context_length":int(os.environ.get("CTX","0") or 0)}]}).encode()
@@ -106,6 +121,10 @@ chmod +x "$WORK/stub/serve.sh"
 # 2026-12-12: with the lines stripped, the canonical name answers 200 and both variants
 # answer 400 "model 'stub-alpha-reasoner' not found", which is the owner's exact failure.
 NO_ALIAS="${NO_ALIAS:-0}"
+# IDLETEST=1 arms the alpha stub with a 1-minute idle window (the shortest the shim's
+# 15-second probe can distinguish cleanly) and leaves beta unarmed, so the table itself is
+# the control for "unset means never".
+if [ "${IDLETEST:-0}" = 1 ]; then A_IDLE_ENV="IDLE_UNLOAD_MIN=1"; B_IDLE_ENV="IDLE_UNLOAD_MIN=0"; else A_IDLE_ENV=""; B_IDLE_ENV=""; fi
 if [ "$NO_ALIAS" = 1 ]; then A_ALIAS_LINE=""; B_ALIAS_LINE=""; A_ALIAS_ENV=""; B_ALIAS_ENV=""; else
 A_ALIAS_LINE="alias = stub-alpha-chat, stub-alpha-reasoner"; B_ALIAS_LINE="alias = stub-beta-reasoner"
 A_ALIAS_ENV="STUB_ALIAS=stub-alpha-chat,stub-alpha-reasoner"; B_ALIAS_ENV="STUB_ALIAS=stub-beta-reasoner"
@@ -130,9 +149,12 @@ EOF
 : > "$WORK/alpha.gguf"; : > "$WORK/beta.gguf"
 
 cat > "$WORK/models.table" <<EOF
-stub-alpha  $WORK/stub/serve.sh  KV_DIR=$WORK/kv-alpha $A_ALIAS_ENV
-stub-beta   $WORK/stub/serve.sh  KV_DIR=$WORK/kv-beta $B_ALIAS_ENV
+stub-alpha  $WORK/stub/serve.sh  KV_DIR=$WORK/kv-alpha $A_ALIAS_ENV $A_IDLE_ENV STUB_STATUS_FILE=$WORK/status-alpha.json
+stub-beta   $WORK/stub/serve.sh  KV_DIR=$WORK/kv-beta $B_ALIAS_ENV $B_IDLE_ENV
 EOF
+# R4: the idle signal the shim polls. "idle" is the file the idle test writes; a test that
+# wants the busy arm rewrites it with connections=1 and the unload must NOT happen.
+printf '%s' '{"model":"stub-alpha","connections":0,"model_busy":false,"ctx_size":4096}' > "$WORK/status-alpha.json"
 
 printf '#!/bin/bash\nexport DS4_MODEL_NAME="%s"\nexec "%s" "%s"\n' \
   "stub-alpha" "$WORK/stub/serve.sh" "stub-alpha" > /dev/null # (documented no-op; the shim sets the env itself)
@@ -148,6 +170,92 @@ router_args=(--host 127.0.0.1 --port "$PORT" --models-preset "$WORK/models.ini" 
 router_env=(LLAMA_CACHE="$WORK/cache" DS4_ROUTER_TABLE="$WORK/models.table")
 
 # ---------------------------------------------------------------------------
+# IDLETEST=1 — R4's gate, model-free: the shim unloads a quiet model and the router
+# brings it back on the next request. ~3 minutes, because the shortest idle window the
+# shim's 15-second probe can measure cleanly is one minute, and both arms need one.
+#
+#   arm A  the child reports connections=0  → the shim must SIGTERM it and exit 0, and
+#          the router must then report the model `unloaded` (G7: exit 0 is not a crash),
+#          and the NEXT request must load it again.
+#   arm B  the child reports connections=1  → the same shim, the same window, and the
+#          model must STILL be loaded. This is the control that proves the unload is
+#          driven by the engine's signal and not by a timer expiring: without it, a shim
+#          that ignored /status entirely would pass arm A.
+#   arm C  IDLE_UNLOAD_MIN=0 on beta        → "unset or 0 means never" is the table's
+#          documented rule, so it gets an assertion rather than a comment.
+if [ "${IDLETEST:-0}" = 1 ]; then
+    fails=0
+    ok()  { printf '  PASS  %s\n' "$*"; }
+    bad() { printf '  FAIL  %s\n' "$*"; fails=$((fails + 1)); }
+    status_of() { curl -s -m 10 "http://127.0.0.1:$PORT/v1/models" | jq -r --arg m "$1" '[.data[] | select(.id==$m)][0].status.value'; }
+    ask_alpha() {
+        curl -s -m 60 -o "$WORK/idle.json" -w '%{http_code}' "http://127.0.0.1:$PORT/v1/chat/completions" \
+            -H 'Content-Type: application/json' \
+            -d '{"model":"stub-alpha","messages":[{"role":"user","content":"x"}],"max_tokens":4}'
+    }
+
+    if curl -s -m 2 "http://127.0.0.1:$PORT/v1/models" >/dev/null 2>&1; then
+        echo "REFUSING: something already answers on 127.0.0.1:$PORT" >&2; exit 1
+    fi
+    rm -f "$WORK/router.log"
+    env "${router_env[@]}" "$BIN" "${router_args[@]}" >"$WORK/router.log" 2>&1 &
+    ROUTER_PID=$!
+    for _ in $(seq 1 60); do curl -s -m 2 "http://127.0.0.1:$PORT/v1/models" >/dev/null 2>&1 && break; sleep 1; done
+
+    echo "=== arm A: idle child must be unloaded, then loadable again ==="
+    [ "$(ask_alpha)" = 200 ] || bad "arm A: could not load stub-alpha to start with"
+    [ "$(status_of stub-alpha)" = loaded ] && ok "stub-alpha loaded and ready (window starts)" \
+        || bad "arm A: expected status loaded, got '$(status_of stub-alpha)'"
+    printf '%s' '{"model":"stub-alpha","connections":0,"model_busy":false,"ctx_size":4096}' > "$WORK/status-alpha.json"
+    unloaded=0
+    for _ in $(seq 1 20); do
+        sleep 6
+        [ "$(status_of stub-alpha)" = unloaded ] && { unloaded=1; break; }
+    done
+    [ "$unloaded" = 1 ] && ok "after ~60s of connections=0 the router reports stub-alpha unloaded" \
+        || bad "arm A: still '$(status_of stub-alpha)' after 120s — the idle unload never happened"
+    grep -q 'idle unload' "$WORK/router.log" && ok "the shim said why: $(grep -a -m1 'idle unload' "$WORK/router.log" | sed 's/.*\[shim\] //; s/ (R4).*//')" \
+        || bad "arm A: no 'idle unload' line in the shim's output"
+    # The property is what the ROUTER recorded, not what the grandchild returned: the shim
+    # reports its own exit, and that is the number that decides `unloaded` vs `failed`
+    # (server-models.h:121 is_failed() = UNLOADED && exit_code != 0). The shim's own line
+    # names the engine's exit status, which is 1 here because SIGTERM killed the stub — an
+    # earlier version of this assertion grepped that line and failed a passing run.
+    grep -q 'instance name=stub-alpha exited with status 0' "$WORK/router.log" \
+        && ok "the router recorded exit 0 — G7's rule: a non-zero exit marks the model failed" \
+        || bad "arm A: the router did not record a clean exit for stub-alpha"
+    grep -q '"failed":true' "$WORK/router.log" \
+        && bad "arm A: the router marked the model failed — every later waiter pays an error" \
+        || ok "no failed flag anywhere in the router's output — the unload read as intended"
+    [ "$(ask_alpha)" = 200 ] && [ "$(status_of stub-alpha)" = loaded ] \
+        && ok "the next request re-loaded it and was served (the loop closes)" \
+        || bad "arm A: the model did not come back on the next request"
+
+    echo "=== arm B: the SAME window with connections=1 must NOT unload ==="
+    printf '%s' '{"model":"stub-alpha","connections":1,"model_busy":true,"ctx_size":4096}' > "$WORK/status-alpha.json"
+    sleep 90
+    [ "$(status_of stub-alpha)" = loaded ] && ok "a busy child survived the window — the unload follows the engine's signal, not the clock" \
+        || bad "arm B: a BUSY model was unloaded ('$(status_of stub-alpha)') — that loses a client's turn"
+    printf '%s' '{"model":"stub-alpha","connections":0,"model_busy":false,"ctx_size":4096}' > "$WORK/status-alpha.json"
+
+    echo "=== arm C: IDLE_UNLOAD_MIN=0 means never ==="
+    grep -q 'idle unload armed: name=stub-beta' "$WORK/router.log" \
+        && bad "arm C: beta was armed despite IDLE_UNLOAD_MIN=0" \
+        || ok "beta (IDLE_UNLOAD_MIN=0) never armed a timer — unset or 0 means never"
+    grep -q 'idle unload armed: name=stub-alpha' "$WORK/router.log" \
+        && ok "alpha (IDLE_UNLOAD_MIN=1) did arm — the table is what turns it on" \
+        || bad "arm C: alpha never armed, so the table value is not reaching the shim"
+
+    echo ""
+    kill -TERM "$ROUTER_PID" 2>/dev/null
+    for _ in $(seq 1 30); do kill -0 "$ROUTER_PID" 2>/dev/null || break; sleep 1; done
+    pkill -f "$WORK/stub/serve.sh" 2>/dev/null
+    [ "$fails" = 0 ] || exit "$fails"
+    echo "IDLETEST: PASS — idle unload, the busy control, and the table's off switch"
+    exit 0
+fi
+
+# ---------------------------------------------------------------------------
 # SELFTEST=1 — the NAME SURFACE test, model-free, self-asserting, and it cleans up.
 #
 # Why this exists: on 2026-12-12 the machinery passed every queue/switch question and
@@ -155,7 +263,10 @@ router_env=(LLAMA_CACHE="$WORK/cache" DS4_ROUTER_TABLE="$WORK/models.table")
 # the INI and ds4s variant suffixes (-reasoner, -chat) were not declared anywhere. A
 # test that only asks "did the queue work" cannot see that class of failure. This mode
 # asks the name questions and fails red when a name stops routing:
-#   1. the INI `alias` key reaches the router's alias set (log line, not my inference);
+#   1. the INI `alias` key reaches the router's alias set (log line, not my inference) AND
+#      the card advertises the aliases array to a discovering client (server-models.cpp
+#      :2520 — measured 2026-12-12; an earlier claim that the list showed only canonical
+#      names was read off .data[].id alone and was wrong);
 #   2. a request naming an ALIAS is served by the ONE instance it belongs to;
 #   3. the body arrives at the child VERBATIM, so ds4 still sees the suffix it acts on
 #      (the stub echoes `asked=`, and its own name arrives as `served=` — the router
@@ -189,8 +300,22 @@ if [ "${SELFTEST:-0}" = 1 ]; then
     echo "=== 1. the router's own view of the names ==="
     models=$(curl -s -m 10 "http://127.0.0.1:$PORT/v1/models" | jq -r '[.data[].id] | join(",")')
     [ "$models" = "stub-alpha,stub-beta" ] \
-        && ok "GET /v1/models -> $models (canonical only, aliases not advertised)" \
+        && ok "GET /v1/models lists one entry per instance: $models" \
         || bad "GET /v1/models -> '$models', expected 'stub-alpha,stub-beta'"
+    # The card question is DISCOVERABILITY, not entry count. Measured 2026-12-12 against a
+    # live router on the real INI: each entry carries an `aliases` array (server-models.cpp
+    # :2520 {"aliases", meta.aliases}), so a client that reads the card DOES see the
+    # variants. Asserting on .data[].id alone is the pattern-set-narrower-than-the-claim
+    # failure — it is what made an earlier run of this file claim the variants were hidden.
+    card_aliases=$(curl -s -m 10 "http://127.0.0.1:$PORT/v1/models" \
+        | jq -r '[.data[] | select(.id=="stub-alpha") | .aliases[]?] | join(",")')
+    if [ "$NO_ALIAS" = 1 ] && [ -z "$card_aliases" ]; then
+        ok "control mode: the card carries no aliases for stub-alpha"
+    elif [ "$card_aliases" = "stub-alpha-chat,stub-alpha-reasoner" ]; then
+        ok "the card ADVERTISES the variants to a discovering client: $card_aliases"
+    else
+        bad "card aliases for stub-alpha = '$card_aliases', expected 'stub-alpha-chat,stub-alpha-reasoner'"
+    fi
     alias_lines=$(grep -ac 'aliases:' "$WORK/router.log")
     if [ "$NO_ALIAS" = 1 ] && [ "$alias_lines" = 0 ]; then
         ok "control mode: the router declares no aliases at all (log has no 'aliases:' line)"

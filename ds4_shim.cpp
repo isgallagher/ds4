@@ -38,6 +38,8 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <sys/wait.h>
+#include <sys/socket.h>
+#include <netdb.h>
 #include <unistd.h>
 
 int llama_server(int argc, char ** argv);
@@ -68,6 +70,82 @@ void tell_router(const std::string & state, const json & payload) {
     std::printf("%s%s\n", CMD_CHILD_TO_ROUTER_STATE,
                 json{{"state", state}, {"payload", payload}}.dump().c_str());
     std::fflush(stdout);
+}
+
+// an integer knob from the environment — the ds4 table's KEY=VALUE columns are setenv'd
+// before the launcher runs, so the shim reads the same row it hands to the launcher.
+int env_int(const char * name, int def) {
+    const char * v = std::getenv(name);
+    if (v == nullptr || v[0] == '\0') return def;
+    char * end = nullptr;
+    long n = std::strtol(v, &end, 10);
+    if (end == v || n < 0) return def;
+    return (int)n;
+}
+
+// R4 (design §9.5): the child's own idle signal. The engine answers GET /status with the
+// number of connections it is serving (ds4_server.c, build_status_json); the router says
+// only whether a model is LOADED, and this shim is not a proxy — the router talks to the
+// child directly (§9.6) — so the engine is the one place that knows a request is in
+// flight. Returns the count, or -1 when the child did not answer.
+//
+// A failed read MUST be read as busy by the caller: a supervision bug is not allowed to
+// unload a model that is serving a turn. Every probe is bounded by a poll timeout, so
+// this can never stall the loop that reads the child's stdout.
+int child_connections(const std::string & host, const std::string & port) {
+    struct addrinfo hints, * res = nullptr;
+    std::memset(&hints, 0, sizeof(hints));
+    hints.ai_family   = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    if (getaddrinfo(host.c_str(), port.c_str(), &hints, &res) != 0 || res == nullptr) return -1;
+    int fd = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
+    if (fd < 0) { freeaddrinfo(res); return -1; }
+    fcntl(fd, F_SETFL, O_NONBLOCK);
+    int rc = connect(fd, res->ai_addr, res->ai_addrlen);
+    freeaddrinfo(res);
+    if (rc != 0) {
+        struct pollfd w = { fd, POLLOUT, 0 };
+        if (poll(&w, 1, 1000) <= 0) { close(fd); return -1; }
+        int err = 0; socklen_t len = sizeof(err);
+        if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len) != 0 || err != 0) { close(fd); return -1; }
+    }
+    const std::string req = "GET /status HTTP/1.0\r\nHost: " + host + "\r\n\r\n";
+    size_t off = 0;
+    while (off < req.size()) {
+        ssize_t n = send(fd, req.data() + off, req.size() - off, 0);
+        if (n <= 0) {
+            if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) {
+                struct pollfd w = { fd, POLLOUT, 0 };
+                if (poll(&w, 1, 1000) <= 0) { close(fd); return -1; }
+                continue;
+            }
+            close(fd);
+            return -1;
+        }
+        off += (size_t)n;
+    }
+    std::string body;
+    char buf[1024];
+    for (int guard = 0; guard < 16; guard++) {
+        struct pollfd r = { fd, POLLIN, 0 };
+        if (poll(&r, 1, 1000) <= 0) break;
+        ssize_t n = recv(fd, buf, sizeof(buf), 0);
+        if (n <= 0) break;
+        body.append(buf, (size_t)n);
+        if (body.find('}') != std::string::npos) break;
+    }
+    close(fd);
+    size_t brace = body.find('{');
+    if (brace == std::string::npos) return -1;
+    try {
+        json j = json::parse(body.substr(brace));
+        if (j.contains("connections") && j["connections"].is_number_integer()) {
+            return j["connections"].get<int>();
+        }
+    } catch (const std::exception &) {
+        // a truncated or non-JSON answer is a failed read, which the caller reads as busy
+    }
+    return -1;
 }
 
 // the table: `<name> <launcher> [KEY=VALUE ...]`, '#' comments. It is the ds4 half of
@@ -217,6 +295,22 @@ int child_mode(int argc, char ** argv, const char * router_port) {
     bool child_done = false;
     int status = 0;
 
+    // R4 — idle unload (design §9.5, his #8). Declared per model in router/models.table as
+    // IDLE_UNLOAD_MIN; unset or 0 means this child never unloads itself, so the behaviour
+    // lives in one file with the rest of the ds4 knobs and never in someone's memory.
+    // The mechanism is the shim's own clean exit: G7 measured on this box that a child
+    // which exits 0 is marked `unloaded` with no `failed` flag and nothing respawns it, so
+    // the next request re-claims the slot and loads again. Exit non-zero here and every
+    // idle unload would read as a crash.
+    const long idle_seconds = (long)env_int("IDLE_UNLOAD_MIN", 0) * 60;
+    const std::string probe_host = host.empty() ? "127.0.0.1" : host;
+    long idle_quiet = 0;   // seconds the child has reported zero connections
+    long tick_ms    = 0;   // the poll loop wakes every 200 ms; probe every 15 s
+    if (idle_seconds > 0) {
+        logmsg("idle unload armed: name=%s unloads after %lds with no request in flight",
+               alias.c_str(), idle_seconds);
+    }
+
     while (!child_done) {
         struct pollfd pfds[2];
         pfds[0] = { pipefd[0], POLLIN, 0 };
@@ -303,6 +397,33 @@ int child_mode(int argc, char ** argv, const char * router_port) {
 
         if (g_stop_requested && !child_done) {
             // keep draining while it drains and writes its checkpoint
+        }
+
+        if (ready && idle_seconds > 0 && !g_stop_requested) {
+            tick_ms += 200;
+            if (tick_ms >= 15000) {
+                tick_ms = 0;
+                int conns = child_connections(probe_host, port);
+                if (conns > 0) {
+                    if (idle_quiet > 0) logmsg("request in flight again (connections=%d) — idle clock reset", conns);
+                    idle_quiet = 0;
+                } else if (conns == 0) {
+                    idle_quiet += 15;
+                    if (idle_quiet >= idle_seconds) {
+                        logmsg("idle %lds with no request in flight — unloading name=%s: SIGTERM so the engine writes its shutdown checkpoint, then exit 0 so the router reads this as intended (R4)",
+                               idle_quiet, alias.c_str());
+                        terminate_child("idle unload");
+                        g_stop_requested = true;
+                    } else if (idle_quiet % 60 == 0) {
+                        logmsg("idle %lds/%lds name=%s", idle_quiet, idle_seconds, alias.c_str());
+                    }
+                } else {
+                    // the probe failed. Treat it as BUSY: an unload needs a positive
+                    // reading of "no request in flight", never the absence of one.
+                    if (idle_quiet > 0) logmsg("status probe failed for name=%s — idle clock reset", alias.c_str());
+                    idle_quiet = 0;
+                }
+            }
         }
 
         int st = 0;

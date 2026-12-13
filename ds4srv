@@ -303,6 +303,22 @@ do_status() {
     else
         say "  prod   no pointer yet — the job would serve $BIN"
     fi
+    # JOB=router: the useful question is not which binary holds the door, it is which
+    # model is resident and on which port. The router's own card answers both —
+    # status.value is the state and status.args is the argv it rendered for the instance,
+    # `--port <n>` included (server-models.cpp:2502, the port from
+    # common_http_get_free_port()). Nothing new has to be written to disk for the operator
+    # to see this; the earlier note about a `status.args` FILE is why the item read as
+    # unfinished.
+    if [ "$JOB" = router ]; then
+        local loaded
+        loaded=$(curl -s -m 10 "http://127.0.0.1:$PORT/v1/models" 2>/dev/null | jq -r '
+            [.data[]? | select(.status.value == "loaded")
+             | .id as $id | (.status.args | index("--port")) as $p
+             | "\($id) on port \(if $p == null then "?" else .status.args[$p+1] end)"] | join(", ")' 2>/dev/null)
+        say "  resident ${loaded:-none — the router is idle, and that is the steady state}"
+        say "  children ds4-server pids: $(pgrep -x ds4-server | tr '\n' ' ')$([ -z "$(pgrep -x ds4-server)" ] && echo none)"
+    fi
     say "  on disk  $BIN $(digest "$BIN")"
     [ -d "$STORE" ] && say "  store    $(du -sh "$STORE" 2>/dev/null | cut -f1) in $(ls "$STORE" 2>/dev/null | wc -l | tr -d ' ') files"
     say "  log      $LOG"

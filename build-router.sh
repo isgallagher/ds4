@@ -71,6 +71,34 @@ for tpl in models.ini models.table; do
 done
 say "config rendered  : $STATE_DIR/models.ini + models.table (@HOME@ -> $HOME)"
 
+# ---------------------------------------------------------------------------
+# G10 — the shared store maximum, checked here because this is the only place that
+# sees every budget at once. A store's inventory reads only its own directory
+# (ADR-006), so two models can each stay inside their own KV_GB and together run the
+# volume full — and a full volume is the failure that made the store refuse every
+# write for a day in November. Refuse the SET at build time; never plan to delete
+# after. The weights count too: they live on the same volume as the stores.
+# ---------------------------------------------------------------------------
+KV_STORE_ROOT="${KV_STORE_ROOT:-$HOME/.ds4/kv}"
+FLOOR_GB="${FLOOR_GB:-100}"          # free space the box always keeps for itself
+kv_sum=$(awk '!/^\s*#/ && NF { for (i = 2; i <= NF; i++) if ($i ~ /^KV_GB=/) { split($i, a, "="); s += a[2] } } END { print s + 0 }' "$STATE_DIR/models.table")
+weight_gib=0
+while IFS= read -r gb; do weight_gib=$(( weight_gib + gb )); done < <(
+  awk '/^\[/{ s = ($0 !~ /^\[\*\]/) } s && /^model *=/ { sub(/^model *= */, ""); print }' "$STATE_DIR/models.ini" \
+    | while IFS= read -r p; do [ -f "$p" ] && stat -f%z "$p"; done \
+    | awk '{ printf "%.0f\n", $1 / 1073741824 }')
+vol_gib=$(df -g "$KV_STORE_ROOT" 2>/dev/null | awk 'NR==2 { print $2 }')
+if [ -z "$vol_gib" ] || [ "$vol_gib" = "0" ]; then
+  say "store maximum : SKIPPED — no capacity readable at $KV_STORE_ROOT (set KV_STORE_ROOT= to check the right volume)"
+elif [ "$kv_sum" = "0" ]; then
+  say "store maximum : no KV_GB declared in any row — nothing to sum"
+else
+  need_gib=$(( kv_sum + weight_gib + FLOOR_GB ))
+  say "store maximum : budgets ${kv_sum} GiB + weights ${weight_gib} GiB + floor ${FLOOR_GB} GiB = ${need_gib} GiB against a ${vol_gib} GiB volume at $KV_STORE_ROOT"
+  [ "$need_gib" -le "$vol_gib" ] || die "the declared set cannot fit this volume: ${kv_sum} GiB of KV budgets + ${weight_gib} GiB of weights + a ${FLOOR_GB} GiB floor = ${need_gib} GiB against ${vol_gib} GiB. Cut a KV_GB, drop a model, or point KV_STORE_ROOT at the volume that will hold it."
+  say "store maximum : ok — the sum fits, so no child can be refused after it starts writing"
+fi
+
 /usr/bin/clang++ -std=c++17 -O2 \
   -DDS4_SHIM_DEFAULT_TABLE="\"$TABLE\"" \
   -DDS4_SHIM_STATE_DIR="\"$STATE_DIR\"" \

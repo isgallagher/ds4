@@ -17,10 +17,21 @@
 #   KEY=VALUE   exported before the launcher runs. PORT and HOST come from the router
 #               at spawn time and always win (it forces 127.0.0.1 and an ephemeral
 #               port), so never set them here.
+#   IDLE_UNLOAD_MIN   R4, design §9.5 — minutes of no-request-in-flight after which this
+#               child unloads itself (the shim SIGTERMs the engine so it writes its
+#               shutdown checkpoint, then exits 0 so the router reads it as intended and
+#               not as a crash; measured 2026-12-12, gap G7). 0 or absent = never. The
+#               shim reads the engine's own GET /status `connections` count, because the
+#               router reports only whether a model is LOADED and this shim is not a proxy.
+#               His #8 asked for 15.
+#   KV_GB       the checkpoint-store budget for THIS model. The sum of this column across
+#               the file is the shared maximum gap G10 is about: one store's inventory
+#               sees only its own directory, so the sum is the only number that knows the
+#               volume. build-router.sh refuses a set whose sum cannot fit.
 #
 # A new model = one INI section + one row here. That is the whole upgrade path
 # REQ-12 asked for: the pin move brings the model support, these two lines wire it up.
 
 # name                 launcher                    ds4 knobs (env the launcher already reads)
-qwen3.8-flash-next     @HOME@/repos/ds4/start-qwen38-512k.sh   KV_GB=240 SESSIONS=1 YARN=2.0
-qwen4-35b-a3b          @HOME@/repos/ds4/start-qwen4-35b-1m.sh  KV_GB=96 SESSIONS=1
+qwen3.8-flash-next     @HOME@/repos/ds4/start-qwen38-512k.sh   KV_GB=240 SESSIONS=1 YARN=2.0 IDLE_UNLOAD_MIN=15
+qwen4-35b-a3b          @HOME@/repos/ds4/start-qwen4-35b-1m.sh  KV_GB=96 SESSIONS=1 IDLE_UNLOAD_MIN=15

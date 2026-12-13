@@ -81,19 +81,30 @@
 #   ds4_kvstore.c:1942-1944 still describes the deleted min(budget/8, 16 GiB) rule; the
 #   admission path is the authority, not that comment.
 #
-# LOG LEVEL — why debug is the default here, and what info actually costs you
-#   Measured on the live log 2026-12-11: the INFO lines are `prompt done 21.562s` and
-#   `finish=stop 36.454s`. Those are DURATIONS. The rates are printed only by the two
-#   per-chunk lines, and both are gated at DEBUG by our own M26.1 log gate:
+# LOG LEVEL — info is the default here, and it now carries the rates (changed 2026-12-13)
+#   Measured on the live log 2026-12-11: the INFO lines were `prompt done 21.562s` and
+#   `finish=stop 36.454s`. Those are DURATIONS. The rates were printed only by the two
+#   per-chunk lines, and both were gated at DEBUG by our own M26.1 log gate:
 #     decode  "... decoding chunk=%.2f t/s avg=%.2f t/s %.3fs"      (ds4_server.c:13493)
 #     prefill "... chunk %d/%d (%.1f%%) chunk=%.2f t/s avg=%.2f t/s %.3fs" (:14110)
-#   So INFO gives you seconds you have to divide, and DEBUG gives you tokens per second
-#   as it is measured. The cost is volume: LOG_LEVELS.md measured 532 of 795 lines as
-#   decode-chunk progress, so DEBUG is roughly 3x the log. Set LOG_LEVEL=info when you
-#   want the turn summaries only, and DS4_LOG_LEVEL=… still works as the env alias.
-#   TODO worth a line to the next session: putting avg t/s on the INFO `prompt done`
-#   and `finish=` lines would give the rate without the 3x, and the code comment at
-#   ds4_server.c:13490 claims INFO already does that. It does not -- it prints seconds.
+#   So INFO gave you seconds you had to divide, and DEBUG gave you tokens per second as
+#   it is measured — at the cost of volume: LOG_LEVELS.md measured 532 of 795 lines as
+#   decode-chunk progress, so DEBUG is roughly 3x the log. That trade is gone: the two
+#   turn lines now carry the rate themselves, so INFO answers "how fast was that turn"
+#   and DEBUG is only for per-chunk forensics.
+#     prompt done 0.869s prefill=397.05 t/s new=345 cached=40523
+#     chat ctx=… gen=833 … finish=tool_calls 43.832s decode=38.51 t/s
+#   `prefill=` is (tokens the engine actually processed)/(the prefill window), and
+#   `new=`/`cached=` are its numerator and the work it did not have to do. `decode=` is
+#   completion/(the decode window from `decode_t0`), never the request window — the
+#   request window also holds the prefill and would print ~19 t/s for a turn the engine
+#   decoded at 38. Owner ask 2026-12-13, with the per-token `decode batch count=1
+#   elapsed=25 ms status=ok` line named as noise: that line is now DEBUG and prints only
+#   when it carries information (count != 1, or a failed batch). DS4_LOG_LEVEL=… still
+#   works as the env alias, and LOG_LEVEL=debug still turns the per-chunk band on.
+#   The old TODO on this page asked for exactly this and noted that the code comment at
+#   ds4_server.c:13490 claimed INFO already printed the rate. It did not; it printed
+#   seconds. Both the comment and the behaviour are true now.
 #   FIXED 2026-12-11 as part of this landing: upstream 68112aa parsed --log-level and
 #   then FELL THROUGH into the rest of the option chain, so the loop refused its own
 #   flag with "unknown option: --log-level" and exited 2. One `continue` in
@@ -170,7 +181,7 @@ TRACE="${TRACE-}"
 WIRED_MIN_MB="${WIRED_MIN_MB:-118784}"
 # debug = the per-chunk t/s lines (see the LOG LEVEL block above). info = turn summaries
 # only, and those are DURATIONS with no rate. Empty = do not pass the flag at all.
-LOG_LEVEL="${LOG_LEVEL:-debug}"
+LOG_LEVEL="${LOG_LEVEL:-info}"
 EVICT="${EVICT:-read}"
 
 # Which binary to run, in this order: an explicit DS4_BIN (the direct job exports it from

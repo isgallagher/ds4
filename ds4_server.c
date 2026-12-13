@@ -13572,8 +13572,11 @@ static void log_decode_progress(req_kind kind, int prompt_tokens, int completion
     log_flags(flags, sizeof(flags), responses_protocol,
               tools, thinking, dsml_start, dsml_end);
     /* Per-chunk progress is the DEBUG band: it was 532 of 795 lines in the live log
-     * on 2026-12-01. The speed the operator reads is still at INFO -- `prompt done`
-     * with the prefill total and the `finish=` line with the decode total. */
+     * on 2026-12-01. The speed the operator reads is at INFO on the turn lines: the
+     * `prompt done` line carries the prefill rate and the `finish=` line carries the
+     * decode rate, both named `avg=`. That became true on 2026-12-13 — until then this
+     * comment described a rate INFO did not print, and the only rate at INFO was seconds
+     * the reader had to divide. */
     server_log(DS4_LOG_GENERATION, DS4_LOG_LVL_DEBUG,
                "ds4-server: %s ctx=%s gen=%d%s%s decoding chunk=%.2f t/s avg=%.2f t/s %.3fs",
                kind == REQ_CHAT ? "chat" : "completion",
@@ -13586,6 +13589,17 @@ static void log_decode_progress(req_kind kind, int prompt_tokens, int completion
                elapsed);
     *last_t = now;
     *last_completion = completion;
+}
+
+/* The decode rate for a turn: tokens generated over the window that began when the
+ * first decode step was allowed (`decode_t0`), not over the request window, which also
+ * holds the prefill. The difference is a factor of two on this box — measured
+ * 2026-12-13 on a live turn: `gen=833 … finish=tool_calls 43.832s` (19 t/s if divided
+ * naively) against the engine's own `chunk=38.72 t/s avg=38.46 t/s`. A rate printed over
+ * the wrong window is worse than no rate, so the window is a parameter here. */
+static double decode_rate(int completion, double decode_t0) {
+    const double elapsed = now_sec() - decode_t0;
+    return elapsed > 0.0 ? (double) completion / elapsed : 0.0;
 }
 
 typedef struct {
@@ -14967,8 +14981,15 @@ static void *decode_worker_main(void *arg) {
         if (rc != 0)
             for (int i = 0; i < count; i++) ds4_session_invalidate(items[i].session);
         pthread_mutex_unlock(&s->inference_mu);
-        if (log_batches) {
-            server_log(DS4_LOG_DEFAULT, DS4_LOG_LVL_INFO,
+        if (log_batches && (count != 1 || rc != 0)) {
+            /* One token, one slot, no error is the ordinary decode step, and its elapsed
+             * number is the same measurement the chunk line reports as tokens per second.
+             * At the qwen4 profile's old default log level it printed roughly 40 lines per
+             * second of generation and hid every turn line. Owner ask 2026-12-13: drop it.
+             * Kept for the two cases where it carries information — a batch that joined
+             * more than one slot, and any batch that failed — and printed at the DEBUG
+             * level its own gate already tests. */
+            server_log(DS4_LOG_DEFAULT, DS4_LOG_LVL_DEBUG,
                        "ds4-server: decode batch count=%d elapsed=%.3f ms status=%s",
                        count, (now_sec() - batch_t0) * 1000.0,
                        rc == 0 ? "ok" : "error");
@@ -15734,13 +15755,26 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
     ds4_session_set_progress(slot->session, NULL, NULL);
     ds4_session_set_display_progress(slot->session, NULL, NULL);
     if (!multimodal) kv_cache_maybe_store_continued(s, slot);
-    server_log(DS4_LOG_PREFILL, DS4_LOG_LVL_INFO,
-               "ds4-server: %s ctx=%s%s%s prompt done %.3fs",
-               j->req.kind == REQ_CHAT ? "chat" : "completion",
-               ctx_span,
-               req_flags[0] ? " " : "",
-               req_flags,
-               now_sec() - t0);
+    /* The rate the operator reads. `t0` is set at the prefill start (15551 in this
+     * function), after the disk load, so this window is prefill work and not request
+     * queueing: `new` is what the engine actually processed and `cached` is what came
+     * from the live tier or a checkpoint instead. Owner ask 2026-12-13: INFO must carry
+     * the decode and prefill rate for every turn, and the per-token `decode batch` line
+     * must stop filling the log. The comment above `log_decode_progress` claimed INFO
+     * already did this; it printed seconds. */
+    {
+        const double prompt_elapsed = now_sec() - t0;
+        const int prefilled = prompt_tokens > cached ? prompt_tokens - cached : 0;
+        server_log(DS4_LOG_PREFILL, DS4_LOG_LVL_INFO,
+                   "ds4-server: %s ctx=%s%s%s prompt done %.3fs prefill=%.2f t/s new=%d cached=%d",
+                   j->req.kind == REQ_CHAT ? "chat" : "completion",
+                   ctx_span,
+                   req_flags[0] ? " " : "",
+                   req_flags,
+                   prompt_elapsed,
+                   prompt_elapsed > 0.0 ? (double) prefilled / prompt_elapsed : 0.0,
+                   prefilled, cached);
+    }
     if (cold_store_len == prompt_for_sync->len) {
         if (!multimodal && kv_cache_store_live_prefix(s, slot, prompt_for_sync,
                                        cold_store_len, "cold", false)) {
@@ -16652,23 +16686,25 @@ decode_again:
                   saw_tool_end);
         if (!strcmp(final_finish, "error") && err[0]) {
             server_log(DS4_LOG_GENERATION, DS4_LOG_LVL_INFO,
-                       "ds4-server: chat ctx=%s gen=%d%s%s finish=%s error=\"%s\" %.3fs",
+                       "ds4-server: chat ctx=%s gen=%d%s%s finish=%s error=\"%s\" %.3fs decode=%.2f t/s",
                        ctx_span,
                        completion,
                        flags[0] ? " " : "",
                        flags,
                        final_finish,
                        err,
-                       now_sec() - t0);
+                       now_sec() - t0,
+                       decode_rate(completion, decode_t0));
         } else {
             server_log(DS4_LOG_GENERATION, DS4_LOG_LVL_INFO,
-                       "ds4-server: chat ctx=%s gen=%d%s%s finish=%s %.3fs",
+                       "ds4-server: chat ctx=%s gen=%d%s%s finish=%s %.3fs decode=%.2f t/s",
                        ctx_span,
                        completion,
                        flags[0] ? " " : "",
                        flags,
                        final_finish,
-                       now_sec() - t0);
+                       now_sec() - t0,
+                       decode_rate(completion, decode_t0));
         }
     } else {
         char flags[80];
@@ -16680,7 +16716,7 @@ decode_again:
                   false);
         if (!strcmp(final_finish, "error") && err[0]) {
             server_log(DS4_LOG_GENERATION, DS4_LOG_LVL_INFO,
-                       "ds4-server: %s ctx=%s gen=%d%s%s finish=%s error=\"%s\" %.3fs",
+                       "ds4-server: %s ctx=%s gen=%d%s%s finish=%s error=\"%s\" %.3fs decode=%.2f t/s",
                        j->req.kind == REQ_CHAT ? "chat" : "completion",
                        ctx_span,
                        completion,
@@ -16688,17 +16724,19 @@ decode_again:
                        flags,
                        final_finish,
                        err,
-                       now_sec() - t0);
+                       now_sec() - t0,
+                       decode_rate(completion, decode_t0));
         } else {
             server_log(DS4_LOG_GENERATION, DS4_LOG_LVL_INFO,
-                       "ds4-server: %s ctx=%s gen=%d%s%s finish=%s %.3fs",
+                       "ds4-server: %s ctx=%s gen=%d%s%s finish=%s %.3fs decode=%.2f t/s",
                        j->req.kind == REQ_CHAT ? "chat" : "completion",
                        ctx_span,
                        completion,
                        flags[0] ? " " : "",
                        flags,
                        final_finish,
-                       now_sec() - t0);
+                       now_sec() - t0,
+                       decode_rate(completion, decode_t0));
         }
     }
     free(parsed_content);

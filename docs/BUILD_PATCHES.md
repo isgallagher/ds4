@@ -75,6 +75,63 @@ candidate**: a candidate named `ds4-server.r2-<stamp>` served the port and was i
 `cutover` now refuses any candidate not named exactly `ds4-server`, and `wait_listening`
 requires the port holder to exist before it accepts a `listening` line.
 
+**Verification record, 2026-12-12 (R4 / R5 / R6 — the router becomes the serving path).**
+The three pieces sit on opposite sides of the patch boundary, so they are recorded separately.
+
+**Engine side — inside `patches/0021-contract-on-68112aa.patch`** (`32c4320` adds
+`GET /status`, `651cc17` changes what it counts, `b3ed742` excludes the probing
+connection, `107910d` regenerates: 18 files, 15,574 lines, byte-identity checked inside
+the regeneration). `./build.sh` → binary `6323360071e2f51a`, cut over at 22:32:25 with the
+note recorded in `~/.ds4/serve/512k/prod.json` (`git_sha: 107910d`). On the running binary:
+`strings … | grep -c '"requests_in_flight"'` → **1** (the loose `grep -c requests_in_flight`
+also matches the symbol and its `.cold` blocks — use the quoted form). What it answers, read
+off the live child port 64193 at 23:25: `{"model":"qwen3.8-flash-next",
+"requests_in_flight":0,"connections":0,"model_busy":false,"ctx_size":524288}`.
+
+**Why `requests_in_flight` exists at all: `connections` was a lie behind a proxy.** The live
+P2 check measured the model at rest with `connections=2`, stable — llama.cpp's proxy parks
+its socket to the child, so a timer on that gauge would never have fired. The engine now
+counts jobs on `s->head` plus slots assigned/busy, and it subtracts the connection that is
+asking: a gauge that counts its own reader is never zero.
+
+**Shim side — outside the patch, built by `build-router.sh`** (`69d0ade` the unload timer and
+the store maximum, `c3a3862` the weights guard and the launcher's pointer resolution). The
+shim is the same file as the router (`ds4-router`, two modes: llama.cpp's router in the
+parent, `ds4_shim.cpp` in each child). `strings ./ds4-router | grep -c 'idle unload armed'`
+→ **1**, `'refusing to load'` → **2**, `'FETCH_TARGET'` → **3**.
+
+**The gates, re-run 2026-12-12 23:12–23:20 against the shipped `a69c3713945f2397` bytes**
+(model-free, safe beside the box):
+
+| Gate | Command | Result |
+|---|---|---|
+| name surface | `PORT=8123 SELFTEST=1 ./router-stub-run.sh` | **11 PASS** — aliases route, body verbatim to the child, undeclared name refused 400 at the door, gamma refused with the reason |
+| inverted control | `PORT=8124 SELFTEST=1 NO_ALIAS=1 ./router-stub-run.sh` | **11 PASS** — with no `alias` declared every variant is refused, so the first run is not a mirror |
+| R4 idle unload | `PORT=8127 IDLETEST=1 ./router-stub-run.sh` | **9 PASS, 3 arms** — idle unloads (router records exit 0, no failed flag, next request re-loads); `requests_in_flight=1` survives the same window; `IDLE_UNLOAD_MIN=0` arms nothing |
+| R5 acceptance | `./router-acceptance.sh` | **`fails: 0`** (`~/.ds4/router/acceptance/LAST.json`, 22:50:59) — cold qwen4 **9 s**, switch back **15 s**, a cross-model request held behind a 700-token generation **57 s** and the held turn completed in full; both stores swept `removed=0` (`kept=3051` / `kept=4`) |
+| G10 store maximum | `./build-router.sh`, negative control `FLOOR_GB=9000` | prints `budgets 336 GiB + weights 271 GiB + floor 100 GiB = 707 GiB against a 1858 GiB volume` and **refuses** when the sum does not fit |
+
+**The stub gate went red first, and the guard was right.** `c3a3862` refuses a **zero-byte**
+weights file, and the stub fixtures were empty placeholders, so alpha and beta failed to
+load. The fixture changed, not the guard: `printf 'stub' > "$WORK/alpha.gguf"`
+(`router-stub-run.sh:158`). A new guard is allowed to break a fixture whose artifact is a
+placeholder — that is the guard working.
+
+**R6 ships with the fetch deliberately NOT armed.** A missing or short weights file is
+refused by name, with the path, the byte count, and the gate; `FETCH=1` plus
+`FETCH_TARGET=<target>` in the shim's table would call `download_model.sh` through the
+router's `downloading` state. Weight floors are set from `ls -l` on the real files (Qwen3.8
+165.1 GiB → floor 60, Qwen4 105.9 GiB → floor 100); a floor above the real size would refuse
+a good model and stop the box cold.
+
+**The box is on the router, and the restart carries the store.** `JOB=router ./ds4srv
+restart` fired detached at 23:24:17 → `serving router a69c3713945f2397`, and the four live
+checks pass: P1 the agent's own id `qwen3.8-flash-next-reasoner` → 200 with reasoning, P2 the
+child's `/status` → `requests_in_flight=0`, P3 `-reasoner` reasons and `-chat` does not, P4
+`no-such-model` → 400. The agent's conversation continued off the checkpoint: `kv cache hit
+text RESPPROTO tokens=76552 text=261898 load=217.5 ms`. Revert in one command:
+`JOB=router ./ds4srv stop && JOB=512k ./ds4srv start`.
+
 ### Two gate facts this landing found, and both are load-bearing
 
 **1. `./ds4_test` with no arguments is NOT the gate — `./ds4_test --server` is (§ step 3

@@ -84,6 +84,38 @@ JOB=512k ./ds4srv cutover --target ~/.ds4/candidate/$STAMP/ds4-server --note "�
 the layout table's manual restore path. After that order, `prod` is the candidate,
 `previous` is the repo path holding the old bytes, and `./ds4srv revert` reverts for real.
 
+## Who resolves the pointer — the direct job and a router child
+
+There are two ways onto the same binary, and both must read the same pointer.
+
+| Path | Who resolves `prod` | Evidence |
+|---|---|---|
+| the direct job | `serve-<profile>.sh` resolves it, verifies the bytes, snapshots them, and exports `DS4_BIN` | `serve-qwen38-512k.sh:33-46` |
+| a router child | the **launcher** resolves it, because the shim runs `start-<profile>.sh` directly with no job wrapper to set `DS4_BIN` | `start-qwen38-512k.sh:412` — `BIN="${DS4_BIN:-$HOME/.ds4/serve/512k/prod}"`, then `[ -x "$BIN" ] || BIN="./ds4-server"` |
+
+Until 2026-12-12 only the first row existed. A router child therefore fell through to
+`./ds4-server` — the repo build — while `prod` pointed somewhere else, so the box served a
+binary nobody cut over and no pointer write could change it. The symptom was specific and is
+now named in the tool: `router-live.sh`'s P2 asks the child for `requests_in_flight`, and an
+absent field means the child is not the prod binary (`c3a3862`, `bb5287a`). **If a child ever
+behaves like an older build, read the pointer first:**
+
+```sh
+ps -eo pid,ppid,rss,command | grep '[d]s4-router\|[s]erve/512k/prod'   # argv[0] names the file
+ls -l ~/.ds4/serve/512k/prod                                            # and where it points
+cat ~/.ds4/serve/512k/prod.json                                         # digest + git_sha
+```
+
+Measured on the router that serves now: the child's `argv[0]` is
+`~/.ds4/serve/512k/prod` (`ps` prints it with `$HOME` expanded), that symlink is `~/.ds4/candidate/r4c-2026-12-12-2232/ds4-server`,
+and `prod.json` reads `6323360071e2f51a` / `git_sha 107910d` — pointer, file, and process agree.
+
+The router job itself has no pointer (`~/.ds4/serve/router/` does not exist): `JOB=router` runs
+`$REPO/ds4-router` directly (`ds4srv:83`). So a router rebuild is in place, and the running
+process can be older than the file — `serve-router.sh:113` prints the digest at each start
+(`serving router a69c3713945f2397`), and that is the line to compare against `shasum -a 256
+ds4-router | cut -c1-16` when it matters which bytes are serving.
+
 ## The pass checks
 
 `JOB=512k ./ds4srv probes` runs the same set against whatever is live, and changes

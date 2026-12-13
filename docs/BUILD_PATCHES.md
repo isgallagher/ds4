@@ -45,6 +45,36 @@ the port moved it), and `test-kvstore-near-tail` → `PASS` with zero link error
 `CHECK=1 ./start-qwen38-512k.sh` and `CHECK=1 ./start-qwen4-35b-1m.sh` → **SEAM OK**
 against the new binary, so both launchers' argv parse on the build this repo ships.
 
+**Verification record, 2026-12-12 (R2 — the model-name refusal, repo `90dc375` + `10a77ac`).**
+1 `./build.sh` → exit 0, `applied (clean): patches/0021-contract-on-68112aa.patch`, 3 warnings
+(the two documented `-Wpointer-sign` and the one `-Wsign-compare`, now at `ds4_server.c:15522`
+— shifted by these additions), `codesign -v` silent, binary `be021d3e881e063c`, previous
+binary kept at `~/.ds4/bin/ds4-server.2026-12-12-1936`. **2 Byte-identity ran inside the
+patch regeneration itself** (T-7 form: pin → stage → the change → diff with no file list):
+18 files before and after, and `diff -q <staged tree>/ds4_server.c ./ds4_server.c` →
+**IDENTICAL**. **3 `./ds4_test --server` → `server: OK`, `ds4 tests: ok`** (19 new
+assertions in `test_server_model_name_servable`), and the mutation control: flip one of
+them to `!` and the suite reads `ds4_server.c:21114: assertion failed` → `1 failure(s)`,
+so the new test bites. `test-kvstore-near-tail` → `PASS`; `test-qwen-tool-disk-key` → the
+documented red at `read_published:232`, unchanged. Standing invariant on the new binary:
+`kv cache discarded reason` **0**, `kv cache entry kept reason=%s file=%s` **1**. **4 = the
+live cutover and acceptance, PASSED 2026-12-12 19:41** — `CUTOVER OK`, prod
+`be021d3e881e063c`, fallback `560bc1bf16939b5a` at the repo path, store warm
+(`sweep removed=0 kept=3190`, then `kv cache hit tokens=266122 load=878.3 ms`). Against the
+serving box: `no-such-model`, `deepseek-v4-pro` and `qwen3.8-flash-next-bogus` → **404**
+with `param:"model"`, `code:"model_not_found"`; `/v1/messages` with a bad name → **404**
+`{"type":"error","error":{"type":"not_found_error",…}}`; `qwen3.8-flash-next`,
+`-reasoner`, `-chat`, `-no-think` and `qwen/qwen3.8-flash-next-reasoner` → **200**, with
+`reasoning_content` present for the first two and absent for `-chat`/`-no-think`; no
+`model` field and an empty `model` → **200** (the default fill). Each refusal logs
+`model refused requested='…' served='…' reason=not-servable status=404`.
+
+**The cutover trap this landing found is written into `docs/CUTOVER.md` §Staging a
+candidate**: a candidate named `ds4-server.r2-<stamp>` served the port and was invisible to
+`pgrep -x ds4-server`, so the run reported a false failure and reverted a healthy server.
+`cutover` now refuses any candidate not named exactly `ds4-server`, and `wait_listening`
+requires the port holder to exist before it accepts a `listening` line.
+
 ### Two gate facts this landing found, and both are load-bearing
 
 **1. `./ds4_test` with no arguments is NOT the gate — `./ds4_test --server` is (§ step 3

@@ -48,6 +48,42 @@ JOB=512k ./ds4srv cutover --note "what changed and why"
    after the stop. Default ceiling 300 s.
 8. The pass checks below.
 
+## Staging a candidate — two traps, both measured on 2026-12-12
+
+**1. A candidate must be named exactly `ds4-server`.** Every live-box check in `ds4srv`
+is `pgrep -x ds4-server` (`server_pid`, `box_pid`, `foreign_servers`, `running_bin`), and
+launchd names the child after the FILE the `prod` pointer targets. A candidate copied to
+`~/.ds4/candidate/ds4-server.r2-2026-12-12-1940` therefore **serves the port perfectly and
+is invisible**: the cutover printed `ok listening after 9s`, then
+`CUTOVER FAILED — no ds4-server process on the box`, reverted a healthy server, and the
+auto-revert reported the same false failure. `cutover` now refuses that name before it
+touches anything. Stage it as a directory instead:
+
+```sh
+STAMP=$(date +%Y-%m-%d-%H%M)
+mkdir -p ~/.ds4/candidate/r2-$STAMP
+cp ./ds4-server ~/.ds4/candidate/r2-$STAMP/ds4-server
+JOB=512k ./ds4srv cutover --target ~/.ds4/candidate/r2-$STAMP/ds4-server --note "…"
+```
+
+**2. `./build.sh` writes `./ds4-server`, and when `prod` points at that path the build
+overwrites prod's target in place.** The running process keeps its old inode, so the
+pointer, the file, and the process all disagree, and `cutover`'s "candidate IS prod" check
+is a **path** comparison — it then reports the new bytes as the fallback, which is not a
+fallback. The order that keeps the revert real:
+
+```sh
+cp ./ds4-server ~/.ds4/candidate/$STAMP/ds4-server               # the new bytes, named right
+cp ~/.ds4/bin/ds4-server.<previous-stamp> ./ds4-server           # the repo path back to the
+                                                                 # bytes actually running
+codesign -v ./ds4-server
+JOB=512k ./ds4srv cutover --target ~/.ds4/candidate/$STAMP/ds4-server --note "…"
+```
+
+`~/.ds4/bin/ds4-server.<stamp>` is the snapshot `build.sh` kept of the binary it replaced —
+the layout table's manual restore path. After that order, `prod` is the candidate,
+`previous` is the repo path holding the old bytes, and `./ds4srv revert` reverts for real.
+
 ## The pass checks
 
 `JOB=512k ./ds4srv probes` runs the same set against whatever is live, and changes
@@ -59,7 +95,7 @@ nothing. Run it before you trust a cutover, and after.
 | `context_length` equals the profile (`524288`, `1048576`) | yes | catches a preset or flag that disagrees with the engine |
 | one completion of 8 tokens returns HTTP 200 with tokens and text | yes | text may sit in `reasoning_content` |
 | resident memory below `iogpu.wired_limit_mb` | yes | |
-| `listening` appears in the log inside the ceiling | yes | |
+| the server's own `listening` line appears in the log inside the ceiling, **and** the port holder exists | yes | both halves: a line alone matched a previous process's output on 2026-12-12 and reported `listening after 0s` for a server that had not started |
 | the server process exits before it listens | yes | reported with the last five log lines |
 | `kv cache sweep … removed=N kept=N` | no | reported. A cold store is not a failure |
 

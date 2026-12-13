@@ -651,11 +651,16 @@ wait_listening() { # tail the job's log from a byte marker for the server's own 
     [ "$JOB" = router ] && want="server_on_li: listening on http"
     local mark="$1" waited=0 line
     while [ "$waited" -lt "$LOAD_TIMEOUT" ]; do
-        if tail -c +"$((mark + 1))" "$LOG" 2>/dev/null | grep -q "$want"; then
-            say "  ok    listening after ${waited}s"
+        # The line AND the process. Grepping alone accepted a `listening` line an earlier
+        # process had written: the revert of 2026-12-12 printed "listening after 0s" for a
+        # server that had not started yet, because the marker was taken in the same second
+        # as the restart. box_pid is the port holder for THIS profile (the router for
+        # JOB=router), so the router is never asked to have a ds4-server up.
+        if [ -n "$(box_pid)" ] && tail -c +"$((mark + 1))" "$LOG" 2>/dev/null | grep -q "$want"; then
+            say "  ok    listening after ${waited}s (pid $(box_pid))"
             return 0
         fi
-        if [ "$waited" -gt 15 ] && [ -z "$(server_pid)" ]; then
+        if [ "$waited" -gt 15 ] && [ -z "$(box_pid)" ]; then
             say "  the process went away. Last lines after the marker:"
             while IFS= read -r line; do say "    $line"; done < <(tail -c +"$((mark + 1))" "$LOG" 2>/dev/null | tail -5)
             FAIL_WHY="the server exited before it listened"; return 1
@@ -749,6 +754,14 @@ do_cutover() {
     case "$target" in /*) ;; *) target="$PWD/$target" ;; esac
     cand_abs=$(cd "$(dirname "$target")" 2>/dev/null && printf '%s/%s' "$(pwd)" "$(basename "$target")") || fail "no candidate at $target"
     [ -x "$cand_abs" ] || fail "candidate is not executable: $cand_abs"
+    # Every process check in this file is `pgrep -x ds4-server` (server_pid, box_pid,
+    # foreign_servers, running_bin), and launchd names the child after the FILE the prod
+    # pointer targets. So a candidate staged as `ds4-server.r2-2026-12-12-1940` runs
+    # perfectly and is invisible to every pass check: measured 2026-12-12, the cutover
+    # printed "no ds4-server process on the box" and reverted a server that had listened
+    # 9 s earlier — and the auto-revert then reported the same false failure. Stage the
+    # candidate as <dir>/ds4-server. Refused here, before anything is touched.
+    [ "$(basename "$cand_abs")" = ds4-server ] || fail "the candidate must be named exactly ds4-server (got $(basename "$cand_abs") at $cand_abs). The live-box checks are pgrep -x ds4-server, so any other file name serves the port and reads as no process. Stage it in a directory instead: mkdir -p ~/.ds4/candidate/<stamp> && cp ./ds4-server ~/.ds4/candidate/<stamp>/ds4-server"
 
     say "cutover JOB=$JOB — candidate $(name "$cand_abs")"
     codesign -v "$cand_abs" || fail "the candidate does not verify. Nothing touched."

@@ -12353,6 +12353,12 @@ static int kv_cache_prompt_tail_coverage(const server_slot *slot, int prompt_len
  * The effective exact tokens remain in the payload; Responses prompt bytes
  * bind that state exactly as the existing Responses-visible checkpoint does.
  * No split sync, rewind, changed geometry or periodic-schedule suppression. */
+/* Forward: the writer below needs the slot's published visible transcript as the key for a
+ * post-answer frontier (owner ruling 2026-12-14, move the checkpoint off the first-token path).
+ * The definition is a few lines below it. */
+static char *kv_cache_visible_checkpoint(server *s, server_slot *slot,
+                                        uint8_t *ext_out, const char **key_out);
+
 static void kv_cache_maybe_store_prompt_tail(server *s, server_slot *slot,
                                         const request *req,
                                         const ds4_tokens *prompt, int cached,
@@ -12419,12 +12425,30 @@ static void kv_cache_maybe_store_prompt_tail(server *s, server_slot *slot,
         if (!normalized) return;
         key_text = normalized;
     }
+    /* Post-answer, the request's own text no longer names this depth: the frontier now carries
+     * the answer as well. The visible transcript the turn just published IS the text the next
+     * request replays, so that is what keys the write (owner ruling 2026-12-14: move the
+     * checkpoint off the first-token path). With no published transcript there is no
+     * client-replay text for this depth, and the retired decode key is not written (docs §21) --
+     * the line below names it, because a conversation silently losing its per-turn checkpoint is
+     * the REQ-9 failure this function already exists to report. */
+    uint8_t vis_ext = 0;
+    const char *vis_key = NULL;
+    char *vis_text = kv_cache_visible_checkpoint(s, slot, &vis_ext, &vis_key);
+    if (!vis_text && !normalized) {
+        server_log(DS4_LOG_KVCACHE, DS4_LOG_LVL_WARN,
+                   "ds4-server: prompt checkpoint not written reason=no-visible-transcript "
+                   "depth=%d covered=%d", prompt->len, covered);
+        return;
+    }
     const bool stored = kv_cache_store_live_prefix_text(s, slot, prompt, prompt->len,
-                                         "near-tail", key_text,
-                                         KV_EXT_RESPONSES_VISIBLE,
-                                         "responses-prompt",
+                                         "near-tail",
+                                         vis_text ? vis_text : key_text,
+                                         vis_ext ? vis_ext : KV_EXT_RESPONSES_VISIBLE,
+                                         vis_text ? vis_key : "responses-prompt",
                                          req->image_count != 0);
     free(normalized);
+    free(vis_text);
     if (stored) {
         slot->neartail_last_store_tokens = prompt->len;
     } else {
@@ -15839,7 +15863,14 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
                                              cold_store_len);
         }
     }
-    kv_cache_maybe_store_prompt_tail(s, slot, &j->req, prompt_for_sync, cached, cold_saved ? cold_store_len : 0);
+    /* The per-turn checkpoint used to be written HERE, between the prefill and the first sampled
+     * token. It is now written after the answer, once the live bindings are published (see the
+     * site below), because the write is serial with the request: kv_cache_store_live_prefix_text
+     * holds inference_mu for the whole payload, so every turn paid it before token one. Measured
+     * on this box 2026-12-14: qwen4 551.9 -> 849.3 ms per turn growing with depth -- a 15-token
+     * prompt spent 0.902 s of prefill window plus 838.8 ms of checkpoint before its first token --
+     * and 2,205-2,573 ms on the 512k profile. Owner ruling: "moving it from before the decode to
+     * after makes sense as well. we could try that and see if it's acceptable performance wise". */
     char id[96];
     responses_random_id(id, sizeof(id),
                         j->req.kind == REQ_CHAT ? "chatcmpl-" : "cmpl-");
@@ -16611,6 +16642,19 @@ decode_again:
             responses_live_remember_turn(s, slot, &j->req,
                 parsed_content ? parsed_content : "", parsed_reasoning,
                 &parsed_calls);
+            /* THE PER-TURN CHECKPOINT, off the first-token path (the comment at the old site
+             * above carries the measurement and the ruling). Written at the post-answer live
+             * frontier, keyed by the transcript the block above just published -- so it is deeper
+             * than the prompt frontier it replaces, and the next request resumes with the answer
+             * already on disk. Given up: a turn cancelled or killed mid-decode leaves no
+             * checkpoint for itself, so its prompt re-prefills. The 512k profile's ladder rungs
+             * cover the depth inside a long turn (docs 21.2); the qwen4 profile runs the ladder
+             * at 0, so there a long interrupted turn costs its own prefill. */
+            if (!job_cancelled(j)) {
+                const ds4_tokens *live = ds4_session_tokens(slot->session);
+                if (live) kv_cache_maybe_store_prompt_tail(s, slot, &j->req, live,
+                                                           prompt_tokens, 0);
+            }
         } else {
             responses_live_clear(s, slot);
         }

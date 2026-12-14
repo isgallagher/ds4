@@ -157,7 +157,15 @@ else
   MTPARGS=(--mtp --mtp-timing --mtp-draft "$MTP_DRAFT")
 fi
 WARM="${WARM---warm-weights}"
-CONTINUED="${CONTINUED:-131072}"
+# THE ALIGNED LADDER IS OFF: THE STORE NO LONGER WRITES THAT KIND (docs/KV_CHECKPOINT_FORMAT.md §21,
+# owner ruling 2026-12-14: one checkpoint type). The ladder keyed every rung by the server's own
+# decode of its tokens (`key=token-text`), which is not the text a replaying client sends back, so
+# the disk search that matters could not reach it: measured 2026-12-13, a 262,144-token rung cost
+# 19,590.1 ms to write and 8,532 MiB of rows, shared no range with the frontier of the same
+# conversation, and was retired 7 minutes later. The per-turn frontier (reason=near-tail, keyed by
+# the request's own rendering) is the only kind written and the only kind a restore may land on.
+# The store refuses a ladder write outright, so this line is documentation of intent, not the switch.
+CONTINUED="${CONTINUED:-0}"
 # 0 = warn only. The 1M profile raises this to a hard gate.
 WIRED_MIN_MB="${WIRED_MIN_MB:-0}"
 # ---- the checkpoint store: one directory per model, context and rope frame ------

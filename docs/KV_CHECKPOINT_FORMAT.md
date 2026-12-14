@@ -57,7 +57,7 @@ directory on this box, with the line quoted. Claims marked **inference** are min
 | 3 | 1 | **version** | `2` = whole payload, `3` = manifest (`DS4_KVSTORE_VERSION_MANIFEST`, ds4_kvstore.h:17). Anything else is refused at read. |
 | 4 | 1 | routed-expert `quant_bits` | supported set: 2,4,5,6,8 (ds4_kvstore.c:439) |
 | 5 | 1 | reason | `cold`1 `continued`2 `evict`3 `shutdown`4 `agent-system`5 `agent-session`6 `near-tail`7 (ds4_kvstore.h:38-47, `ds4_kvstore_reason_code` :171). **Descriptive only: it decides nothing about eviction since C10.** |
-| 6 | 1 | `ext_flags` | bit 0 tool map, 1 responses-visible, 2 thinking-visible, 3 session title, 4 vision identity (ds4_kvstore.h:28-36). Bit 1 or 2 selects the key kind the log prints (ds4_kvstore.c:183). |
+| 6 | 1 | `ext_flags` | bit 0 tool map, 1 responses-visible, 2 thinking-visible, 3 session title, 4 vision identity (ds4_kvstore.h:28-36). Bit 1 or 2 selects the key kind the log prints (ds4_kvstore.c:183) **and, since the single-kind ruling of 2026-12-14, whether the checkpoint is written at all, whether a restore may land on it, and whether the boot sweep keeps it — §21. The predicate is `ds4_kvstore_key_is_client_replay` (ds4_kvstore.c:189).** |
 | 7 | 1 | `model_id` | |
 | 8 | 4 | **tokens** | the frontier, in tokens |
 | 12 | 4 | hits | re-stamped on every load (`ds4_kvstore_touch_file`, :749) |
@@ -294,12 +294,13 @@ is legal only if the state it carries belongs to the row count it loads.
 
 ## 10. The startup sweep
 
-`kv_cache_sweep_version` (ds4_kvstore.c:923), at boot, before serving.
+`kv_cache_sweep_version` (ds4_kvstore.c:1378), at boot, before serving.
 
-- Pass 1 judges **envelopes**: bad magic, unreadable, version ≠ 3, `PAYLOAD_ABI` mismatch, or
-  frame mismatch → deleted. The version test accepts only `DS4_KVSTORE_VERSION_MANIFEST`, so
-  the first start of a compartment build deletes every whole-payload checkpoint. That is how a
-  format change pays for itself: **the wipe is the migration.**
+- Pass 1 judges **envelopes**: bad magic, unreadable, version ≠ 3, `PAYLOAD_ABI` mismatch, frame
+  mismatch, or **the retired key kind** (`reason=retired-key-kind`, §21) → deleted. The version
+  test accepts only `DS4_KVSTORE_VERSION_MANIFEST`, so the first start of a compartment build
+  deletes every whole-payload checkpoint. That is how a format change pays for itself: **the wipe
+  is the migration.**
 - Pass 2: every hex-named file with **no envelope** is a segment; it survives only if a
   surviving manifest names it, else `reason=segment-orphan`. This is also crash recovery for a
   segment whose manifest died before publishing.
@@ -925,6 +926,92 @@ freed-bytes assertion.
 **What the box owes this change.** A restart and one frontier write that needs room. The
 observable is `kv cache ranges reclaimed ranges=N freed=X MiB` and a `du` of the store
 that falls by roughly the exclusive bytes of the heads it retires.
+
+---
+
+## 21. One kind of checkpoint — the key is the text the client replays (2026-12-14)
+
+Owner ruling 2026-12-14, answering "did you just tell me we have two types of snapshots? … my
+design called for incremental checkpoints. did we add the incremental checkpoints code without
+removing the old type of snapshots?" — and then, on scope: **"i meant retire the old-type
+checkpoints … decommission/remove the old kind from the system."** One kind is written, one kind
+is restored, and the other kind is deleted at boot. This section is the table the spec never
+carried; its absence is why both the owner and the session were surprised by an 8.5 GiB ladder
+sitting in the store.
+
+### The kinds, the key surface, and who can find them
+
+| kind | byte 6 | key text is | written by | findable by |
+|---|---|---|---|---|
+| **client-replay** — the only kind | bit 1 or bit 2 set | the rendering the client will send back on its next request: the request's own prompt text (`responses-prompt`), the remembered visible transcript (`responses-visible`), that transcript with the reasoning summary (`responses-visible-reasoning`), or the thinking tier's transcript (`thinking-visible`) | the per-turn frontier `kv_cache_maybe_store_prompt_tail` (ds4_server.c:12364); `kv_cache_store_current` (ds4_server.c:12518) at evict/shutdown when a visible transcript is remembered | the disk search, always |
+| **token-text** — retired | neither bit | the server's own decode of the tokens it holds (`ds4_kvstore_render_tokens_text`) | was: the aligned `continued` ladder, the `cold` first-prompt save, and the evict/shutdown fallback when no visible transcript was remembered | only a request whose rendering is byte-identical to that decode |
+
+The search is a byte-prefix match between the request's key text and each stored key text
+(`ds4_kvstore_find_text_prefix_bound`, ds4_kvstore.c:3091). Until now it **never asked which kind
+it was hitting**, which is the property that made two kinds affordable — and the property that hid
+what they cost.
+
+### What the retired kind cost, measured on the box
+
+- **Written dear.** `2026-12-13 21:53:25 kv cache stored tokens=262144 reason=continued key=token-text
+  segments=8/8 save=19590.1 ms` — 19.6 s and 8,532 MiB of rows for one rung of a ladder the fork
+  search could not use.
+- **Deleted first.** `22:00:54 kv cache state retired tokens=262144 … ranges=8/0` — eight ranges
+  freed, none kept (§18's retire rule, and note the field is freed/**kept**, not freed/total).
+- **Unreachable when it was needed.** The head that forked at 18:29 has 197 same-key ancestors and
+  **0 loadable**; the only loadable head in its lineage is a `token-text` file at a depth the walk
+  was not allowed to use. That turn rebuilt 317,988 tokens in 677.8 s.
+- **The whole census, 2026-12-14 (`~/.ds4/scratch/store-kind-cost.py`, read-only):** 2,731
+  manifests in the 512k store — 2,665 client-replay (2,592 `near-tail`, 37 `shutdown`, 36 `evict`)
+  and **66 token-text** (22 `continued`, 19 `shutdown`, 18 `cold`, 7 `evict`). Those 66 hold **84
+  row ranges and 66 state segments nothing else names: 13.54 GiB** of a 240 GiB store, while the
+  102 ranges they share with a frontier (106.23 GiB) stay claimed either way.
+
+### Where the rule is enforced
+
+| half | what it does | site |
+|---|---|---|
+| write | a caller that supplies no key text is asking for the retired kind: refused, with a line that names the kind and this section. Both writers are gated, so the ladder, the `cold` save and the evict/shutdown fallback all stop at once. | `ds4_kvstore.c:2324` (`…_store_live_prefix_segments`, the one the server calls), `:2707` (`…_store_live_prefix_text`) |
+| read | a checkpoint of the retired kind is not a candidate, even when its text is the longest byte prefix of the prompt. The file is passed over, never destroyed (C11). | `ds4_kvstore.c:3128` |
+| removal | the startup sweep judges the key kind the way it judges a header this build can never load: the manifest goes, and pass 2 reaps the segments nothing surviving names (§10, `reason=retired-key-kind`). | `ds4_kvstore.c:1441` |
+
+The launcher says it too: `CONTINUED=0` in `start-qwen38-512k.sh`, and the qwen4 profile already
+ran 0 with the cost arithmetic written out (`sum(k*N × KV)` — 1.5 TiB of writes from one cold 1M
+rebuild at the upstream default interval).
+
+### What this gives up, and what replaces it
+
+Mid-prefill recovery. The ladder and the `cold` save were the only checkpoints written **inside** a
+turn, so an interrupt at 350k of a 400k prefill now resumes from the last stored frontier instead of
+from an aligned rung. That is accepted: the rung that would have served the resend is the kind the
+search no longer offers, so keeping it would buy a checkpoint nobody can ask for. The replacement is
+**rungs on the client-replay key**, priced in the project's design doc (a 32,768-token ladder on the
+same surface lands the 18:29 fork at 190 s instead of 678 s for +9.98 GiB) — not a revival of this kind.
+
+### Migration
+
+The first boot of a store that holds the retired kind removes it through §10 and prints the count in
+the sweep summary (`retired-key-kind=66` on this box's 512k store). No flag, no report-only escape —
+the same shape as every other format migration here, where the wipe is the migration. The 106 GiB of
+ranges the retired heads shared with a frontier is untouched, because a surviving manifest names them.
+
+### Tests
+
+`tests/test_kvstore_near_tail.c`, four reds from four mutations:
+
+- the write refusal on the segmented writer, beside the successful call that proves the store would
+  otherwise have taken it (`kv_file_count` unchanged) — mutation: drop the guard → red;
+- the refusal line on the text writer, captured from the store's log callback — mutation: drop that
+  guard → red;
+- the search pass-over in `fork_walk_case`: the deepest manifest's two key bits cleared, and the
+  search returns the shallower client-replay head — mutation: drop the filter → red;
+- the sweep removal in `compartment_case`: the retired manifest and the segments only it named go,
+  every segment the survivor names stays, and the summary carries `retired-key-kind=1` — mutation:
+  drop the clause → red.
+
+`ds4_server.c`'s checkpoint stubs now stamp the visible bit, because a stub without it models the
+retired kind and the search would pass it over. `test-qwen-tool-disk-key` stays at its documented
+red (`read_published`, :232) and prints no refusal line, so this change did not move it.
 
 ---
 

@@ -186,6 +186,10 @@ const char *ds4_kvstore_key_kind(uint8_t ext_flags) {
     return "token-text";
 }
 
+bool ds4_kvstore_key_is_client_replay(uint8_t ext_flags) {
+    return strcmp(ds4_kvstore_key_kind(ext_flags), "token-text") != 0;
+}
+
 void ds4_kvstore_le_put32(uint8_t *p, uint32_t v) {
     p[0] = (uint8_t)v;
     p[1] = (uint8_t)(v >> 8);
@@ -1376,7 +1380,7 @@ static int kv_cache_sweep_version(ds4_kvstore *kc, uint64_t *freed) {
     if (!d) return 0;
     int removed = 0, kept = 0, would = 0;
     int n_short = 0, n_magic = 0, n_version = 0, n_abi = 0, n_frame = 0, n_index = 0;
-    int n_segment = 0, n_orphan = 0;
+    int n_segment = 0, n_orphan = 0, n_kind = 0;
     struct dirent *de;
     uint8_t h[DS4_KVSTORE_FIXED_HEADER];
 
@@ -1425,6 +1429,16 @@ static int kv_cache_sweep_version(ds4_kvstore *kc, uint64_t *freed) {
         else if (h[20] != (uint8_t)KV_CACHE_PAYLOAD_ABI) { why = "payload-abi"; n_abi++; }
         else if (((uint32_t)h[21] | ((uint32_t)h[22] << 8) | ((uint32_t)h[23] << 16)) !=
                  (kc->frame_id & 0xffffffu)) { why = "frame"; n_frame++; }
+        /* The single-kind rule, removal half (docs §21, owner ruling 2026-12-14: the old
+         * kind is decommissioned, not merely ignored).  A checkpoint keyed by the server's
+         * own decode cannot serve a restore -- the search does not offer it -- and it holds
+         * bytes the one kind needs: measured on the live 512k store, 66 such manifests held
+         * 84 row ranges and 66 state segments nothing else named, 13.54 GiB of a 240 GiB
+         * store.  Deciding it here, at startup, is the same rule that already removes a
+         * header this build can never load, and pass two below is what frees its segments: a
+         * manifest judged here contributes no names, so a segment no surviving checkpoint
+         * names is unlinked by the orphan rule and a segment a frontier also names stays. */
+        else if (!ds4_kvstore_key_is_client_replay(h[6])) { why = "retired-key-kind"; n_kind++; }
         ds4_kvstore_entry e = {0};
         /* Only a manifest is read further: it is the one envelope that names other
          * files, and pass two needs those names.  A version-2 checkpoint's body is
@@ -1504,14 +1518,14 @@ static int kv_cache_sweep_version(ds4_kvstore *kc, uint64_t *freed) {
     free(segs);
     free(names);
     kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
-            "%s: kv cache sweep dir=%s mode=%s version=%u payload_abi=%u frame=%06x removed=%d would_remove=%d kept=%d segments=%d orphan_segments=%d freed=%llu bytes (%.2f GiB) (unreadable=%d bad-magic=%d version=%d payload-abi=%d frame=%d index=%d)",
+            "%s: kv cache sweep dir=%s mode=%s version=%u payload_abi=%u frame=%06x removed=%d would_remove=%d kept=%d segments=%d orphan_segments=%d freed=%llu bytes (%.2f GiB) (unreadable=%d bad-magic=%d version=%d payload-abi=%d frame=%d index=%d retired-key-kind=%d)",
             kv_log_name(kc), kc->dir, kc->sweep_enforce ? "enforce" : "report-only",
             (unsigned)DS4_KVSTORE_VERSION_MANIFEST,
             (unsigned)KV_CACHE_PAYLOAD_ABI, (unsigned)(kc->frame_id & 0xffffffu), removed, would, kept,
             n_segment, n_orphan,
             (unsigned long long)*freed,
             (double)*freed / (1024.0 * 1024.0 * 1024.0),
-            n_short, n_magic, n_version, n_abi, n_frame, n_index);
+            n_short, n_magic, n_version, n_abi, n_frame, n_index, n_kind);
     return removed;
 }
 
@@ -2297,6 +2311,23 @@ bool ds4_kvstore_store_live_prefix_segments(ds4_kvstore *kc,
                                             size_t err_len) {
     if (!kc->enabled) return false;
     if (!tokens || store_len < kc->opt.min_tokens) return false;
+    /* The single-kind rule, write half (docs §21): a checkpoint is keyed by the text
+     * the client replays.  A caller that supplies no key text is asking to store the
+     * retired kind -- the server's own decode of the tokens in memory -- and that key
+     * is what the two-kind failure came from: an aligned head written every
+     * `--kv-cache-continued-interval-tokens` cost 19.6 s and 8.5 GiB to write (measured
+     * 2026-12-13 21:53:25, tokens=262144), shared no range with the frontier of the
+     * same conversation, and was the first thing the retire rule deleted.  Refusing
+     * here stops every writer of that kind at once -- the continued ladder, the cold
+     * first-prompt save, and the evict/shutdown fallback -- and names the one that
+     * still asks. */
+    if (!(cache_text_override && cache_text_override[0])) {
+        kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
+                "%s: kv cache store refused tokens=%d reason=%s key=token-text "
+                "because the retired key kind is not written (docs §21)",
+                kv_log_name(kc), store_len, reason ? reason : "unknown");
+        return false;
+    }
     if (segment_tokens == 0u) segment_tokens = DS4_KVSTORE_SEGMENT_TOKENS;
     if (segment_tokens % 4u != 0u) {
         if (err_len) snprintf(err, err_len, "segment size %u is not on the 4-token block",
@@ -2669,6 +2700,17 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
                                         size_t err_len) {
     if (!kc->enabled) return false;
     if (!tokens || store_len < kc->opt.min_tokens) return false;
+    /* The same write half of the single-kind rule as ds4_kvstore_store_live_prefix_segments
+     * (docs §21): no key text means the retired kind, and the retired kind is not written.
+     * This is also what makes ds4_kvstore_maybe_store_continued above unable to produce a
+     * checkpoint, whatever its caller does. */
+    if (!(cache_text_override && cache_text_override[0])) {
+        kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
+                "%s: kv cache store refused tokens=%d reason=%s key=token-text "
+                "because the retired key kind is not written (docs §21)",
+                kv_log_name(kc), store_len, reason ? reason : "unknown");
+        return false;
+    }
     const int original_len = tokens->len;
 
     ds4_tokens store_tokens = {0};
@@ -3073,6 +3115,17 @@ int ds4_kvstore_find_text_prefix_bound(ds4_kvstore *kc, const char *prompt_text,
          * costs one of the caller's four attempts. The measured population in the live
          * 512k store: 2,922 manifests, 2,810 of them in this state. */
         if (e->version == DS4_KVSTORE_VERSION_MANIFEST && !e->state_sha[0]) continue;
+        /* The single-kind rule, read half (docs §21, owner ruling 2026-12-14): a restore
+         * is served only by a checkpoint keyed by the text the client replays.  The
+         * search is a byte-prefix match on the stored key text, so it never asked which
+         * kind it was hitting -- which is how a retired-kind head could win a restore and
+         * hand back a shallower resume than the conversation's own frontier.  Measured on
+         * the live 512k store 2026-12-14: 66 of 2,731 manifests are of the retired kind
+         * and they hold 13.54 GiB nothing else names (84 ranges + 66 state segments),
+         * while sharing 106 GiB of ranges with the frontier of the same conversations.
+         * Those 66 files stay on disk (C11: a request never destroys a checkpoint) and
+         * leave through the budget like anything else nothing asks for. */
+        if (!ds4_kvstore_key_is_client_replay(e->ext_flags)) continue;
         cand[n++] = (kv_text_candidate){ e->text_bytes, i };
     }
     qsort(cand, (size_t)n, sizeof(cand[0]), kv_text_candidate_cmp);

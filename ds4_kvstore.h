@@ -297,6 +297,13 @@ typedef struct {
 ds4_kvstore_options ds4_kvstore_default_options(void);
 uint8_t ds4_kvstore_reason_code(const char *reason);
 const char *ds4_kvstore_key_kind(uint8_t ext_flags);
+/* The single-kind rule (docs/KV_CHECKPOINT_FORMAT.md §21, owner ruling 2026-12-14):
+ * a checkpoint is keyed by the text the client replays, and that is what its header
+ * says.  True for the visible-transcript and thinking-visible keys, false for the
+ * retired kind (the server's own decode of the tokens it holds, logged as
+ * `key=token-text`).  The store refuses to write the retired kind and the disk
+ * search refuses to return it, so a restore can only ever land on the one kind. */
+bool ds4_kvstore_key_is_client_replay(uint8_t ext_flags);
 
 bool ds4_kvstore_open(ds4_kvstore *kc, const char *dir, uint64_t budget_mb,
                       bool sweep_enforce, ds4_kvstore_options opt,

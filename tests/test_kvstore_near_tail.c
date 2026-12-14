@@ -535,6 +535,19 @@ static void compartment_case(ds4_engine *e) {
     assert(store_seg(&k, e, &shallow, "foo", 128));
     assert(save_rows_calls == 4 && save_state_calls == 1);
     assert(kv_file_count(dir) == 6);
+    /* The write half of the single-kind rule (docs §21), on the writer the server calls and
+     * immediately beside the call above that succeeds: the same session and depth with NO key
+     * text is the retired kind -- the server's own decode -- and it publishes nothing, no
+     * manifest and no segment. Owner ruling 2026-12-14: one checkpoint type. */
+    {
+        const int f0 = kv_file_count(dir);
+        char werr[160];
+        assert(!ds4_kvstore_store_live_prefix_segments(&k, e, &shallow, &shallow.tokens,
+                                                      shallow.tokens.len, "continued",
+                                                      NULL, 0, NULL, NULL, 128u,
+                                                      werr, sizeof(werr)));
+        assert(kv_file_count(dir) == f0);
+    }
     char *shallow_p = key_path(&k, "foo");
     kv_cache_refresh(&k);
     int si = entry_index(&k, shallow_p);
@@ -690,7 +703,82 @@ static void compartment_case(ds4_engine *e) {
      * fixture removed: the store does not stat every segment on every scan, so it
      * charges what the index says and errs on the side of holding less, not more. */
     assert(sw.len == 2 && sw.bytes_held == dir_bytes(dir) + tail_bytes);
+
+    /* The single-kind rule, removal half (docs §21, owner ruling 2026-12-14: the old kind is
+     * decommissioned, not merely ignored). The startup sweep is what takes it out of the
+     * system: a manifest keyed by the server's own decode is judged the way a header this
+     * build can never load is judged, and pass two below reaps the segments no surviving
+     * manifest names -- while a range the frontier also names stays. Flip the shallower
+     * survivor's two key bits, because no writer can produce that kind any more. */
+    int flip = -1;
+    for (int i = 0; i < sw.len; i++)
+        if (flip < 0 || sw.entry[i].tokens < sw.entry[flip].tokens) flip = i;
+    assert(flip >= 0);
+    char flip_path[400];
+    snprintf(flip_path, sizeof(flip_path), "%s", sw.entry[flip].path);
+    const uint32_t flip_tokens = sw.entry[flip].tokens;
+    const ds4_kvstore_entry *keep_e = &sw.entry[flip == 0 ? 1 : 0];
+    /* Snapshot the survivor's names before the close: ds4_kvstore_close frees the inventory
+     * these pointers live in, and the check below runs after the next boot. */
+    int keep_row_count = keep_e->segment_count;
+    char keep_rows[64][DS4_KVSTORE_SEGMENT_NAME];
+    if (keep_row_count > 64) keep_row_count = 64;
+    for (int i = 0; i < keep_row_count; i++)
+        snprintf(keep_rows[i], DS4_KVSTORE_SEGMENT_NAME, "%s", keep_e->rows[i].name);
+    /* What the sweep owes the survivor: a segment the retired manifest named alone goes with
+     * it, and a segment the survivor also names stays. Counted against the files that exist
+     * now, because this fixture deliberately unlinks one range above (the billing case). */
+    int expect_gone = 1;                       /* the manifest itself */
+    {
+        const ds4_kvstore_entry *f = &sw.entry[flip];
+        char probe[400];
+        int named_by_keeper = 0;
+        if (f->state_sha[0]) {
+            for (int i = 0; i < keep_e->segment_count + 1; i++) {
+                const char *n = i < keep_e->segment_count ? keep_e->rows[i].name : keep_e->state_sha;
+                if (!strcmp(n, f->state_sha)) { named_by_keeper = 1; break; }
+            }
+            snprintf(probe, sizeof(probe), "%s/%s.kv", dir, f->state_sha);
+            if (!named_by_keeper && access(probe, F_OK) == 0) expect_gone++;
+        }
+        for (int j = 0; j < f->segment_count; j++) {
+            named_by_keeper = 0;
+            for (int i = 0; i < keep_e->segment_count; i++)
+                if (!strcmp(keep_e->rows[i].name, f->rows[j].name)) { named_by_keeper = 1; break; }
+            snprintf(probe, sizeof(probe), "%s/%s.kv", dir, f->rows[j].name);
+            if (!named_by_keeper && access(probe, F_OK) == 0) expect_gone++;
+        }
+    }
+    const int files_before = kv_file_count(dir);
+    {
+        FILE *rf = fopen(flip_path, "r+b");
+        assert(rf);
+        uint8_t hb = 0;
+        assert(fseek(rf, 6, SEEK_SET) == 0 && fread(&hb, 1, 1, rf) == 1);
+        hb = (uint8_t)(hb & ~(DS4_KVSTORE_EXT_RESPONSES_VISIBLE |
+                              DS4_KVSTORE_EXT_THINKING_VISIBLE));
+        assert(fseek(rf, 6, SEEK_SET) == 0 && fwrite(&hb, 1, 1, rf) == 1);
+        assert(!fclose(rf));
+    }
     ds4_kvstore_close(&sw);
+    sweep_log_reset();
+    ds4_kvstore kf = {0};
+    assert(ds4_kvstore_open(&kf, dir, 1024, true, o, "kvstore-seg", sweep_log, NULL));
+    assert(strstr(sweep_log_buf, "reason=retired-key-kind"));
+    assert(strstr(sweep_log_buf, "retired-key-kind=1"));
+    assert(access(flip_path, F_OK) != 0);
+    assert(kv_file_count(dir) == files_before - expect_gone);
+    kv_cache_refresh(&kf);
+    assert(kf.len == 1 && kf.entry[0].tokens != flip_tokens);
+    /* The frontier that stays is still whole: every segment it names that was on the disk
+     * before this boot is still there, so the removal took the retired head's own bytes and
+     * nothing else. */
+    for (int i = 0; i < keep_row_count; i++) {
+        char seg[400];
+        snprintf(seg, sizeof(seg), "%s/%s.kv", dir, keep_rows[i]);
+        assert(access(seg, F_OK) == 0 || !strcmp(seg, tail_path));   /* tail_path: the hole this fixture dug above */
+    }
+    ds4_kvstore_close(&kf);
 
     /* A different frame is a different server, and the wipe reaches the segments.
      * The manifest goes on the frame rule; every file it named is then unclaimed,
@@ -1296,6 +1384,17 @@ static void inventory_reason_case(ds4_engine *e) {
     assert(strstr(r2, "unclaimed"));
     assert(!strstr(r2, "Inappropriate ioctl"));
     assert(!strstr(r2, "(Success)"));
+    /* Now the retired kind, on the writer that the continued ladder and the cold
+     * first-prompt save used to call: no key text means the server's own decode, and
+     * the store refuses it on both writers with a line that names the kind and the
+     * section (docs §21, owner ruling 2026-12-14 -- one checkpoint type). */
+    cap_log_n = 0;
+    cap_log[0] = '\0';
+    char err3[160];
+    assert(!ds4_kvstore_store_live_prefix_text(&k, e, &s, &s.tokens, s.tokens.len,
+               "continued", NULL, 0, NULL, NULL, err3, sizeof(err3)));
+    assert(strstr(cap_log, "kv cache store refused"));
+    assert(strstr(cap_log, "key=token-text"));
     ds4_kvstore_close(&k);
     DIR *d = opendir(dir);
     assert(d);
@@ -1390,6 +1489,28 @@ static void fork_walk_case(ds4_engine *e){
     kv_cache_refresh(&k);
     assert(k.len==3);
     for(int i=0;i<k.len;i++)assert(!access(k.entry[i].path,F_OK));
+    /* The single-kind rule, read half (docs §21, owner ruling 2026-12-14: the old kind is
+     * decommissioned). A checkpoint keyed by the server's own decode carries neither visible
+     * bit in header byte 6, and it is not a candidate even when its text is the longest byte
+     * prefix of the prompt -- the shape that made the aligned ladder cost 8,532 MiB and
+     * 19,590.1 ms for a resume no fork could use (measured 2026-12-13 21:53:25). The writer
+     * cannot produce that kind any more, so the fixture stands one up by clearing the two key
+     * bits and leaving the conversation-id bit alone. */
+    {
+        FILE *rf = fopen(deep_p, "r+b");
+        assert(rf);
+        uint8_t hb = 0;
+        assert(fseek(rf, 6, SEEK_SET) == 0 && fread(&hb, 1, 1, rf) == 1);
+        hb = (uint8_t)(hb & ~(DS4_KVSTORE_EXT_RESPONSES_VISIBLE |
+                              DS4_KVSTORE_EXT_THINKING_VISIBLE));
+        assert(fseek(rf, 6, SEEK_SET) == 0 && fwrite(&hb, 1, 1, rf) == 1);
+        assert(!fclose(rf));
+    }
+    bound.frontier_max_tokens=0;   /* no ceiling: the pass-over must be about the kind */
+    assert(ds4_kvstore_find_text_prefix_bound(&k,prompt,0,4,262144,&bound)
+           ==entry_index(&k,mid_p));
+    /* Passing it over does not destroy it -- C11 still holds on a miss. */
+    assert(!access(deep_p,F_OK));
     for(int i=0;i<k.len;i++)assert(!unlink(k.entry[i].path));
     ds4_kvstore_close(&k);
     assert(!rmdir(dir));

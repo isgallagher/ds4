@@ -25040,7 +25040,12 @@ static void test_kv_text_stub_file_model(const char *dir, const char *text,
     }
 
     uint8_t h[KV_CACHE_FIXED_HEADER];
-    ds4_kvstore_fill_header(h, model_id, 2, reason, 0, tokens, 0,
+    /* The visible bit is not decoration: since the single-kind ruling (docs §21, 2026-12-14)
+     * it is what makes a checkpoint findable by a restore, and a stub without it would model
+     * the retired kind -- which the search now passes over. The retired kind is proven where
+     * it belongs, in the store fixture (test_kvstore_near_tail: the fork walk, the sweep). */
+    ds4_kvstore_fill_header(h, model_id, 2, reason, DS4_KVSTORE_EXT_RESPONSES_VISIBLE,
+                            tokens, 0,
                             32768, 100, 100, payload_bytes);
     uint8_t text_len[4];
     le_put32(text_len, (uint32_t)strlen(text));

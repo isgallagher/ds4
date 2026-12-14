@@ -86,6 +86,8 @@ are gone; `prompt done %.3fs` and the `finish=` line still carry the prefill and
 the owner asked INFO to show. If he wants the chunk lines back at INFO, that is one argument on
 two call sites (`ds4_server.c` decode and prefill progress).
 
+**Built 2026-12-14 — volume control on a refusal that repeats (binary `0ea3ed3d2967c549`).** The ladder's rung-key refusal re-fires on every progress callback, so one conversation printed 6,039 identical INFO lines in a day and the line stopped being a signal. The rule now lives in `rung_key_refuse_should_log` (`ds4_server.c`): **the first refusal per site prints, the repeats are counted, and one prints per 1,000** so a reader can tell a still-broken condition from a frozen counter. `delta=` (the render length minus the request length) is a field on the line, because that subtraction is the whole diagnosis. The level did not drop: a refusal that silences a checkpoint is operator signal, and DEBUG would have hidden the ratio that named the defect (6,216 refusals against 7 checkpoints written). Both reset edges are asserted by `test_rung_key_refusal_is_reported_once_per_conversation` — a rung that lands clears the state, and `request_live_state_clear` clears it so the next conversation gets its own first line. A counter that outlives the thing it describes does not fail, it silences.
+
 **Still an ask:** nothing in this page needs the model. What needs the box is the field check
 that the levels filter in practice — the private project notes M26, ask **F2**.
 

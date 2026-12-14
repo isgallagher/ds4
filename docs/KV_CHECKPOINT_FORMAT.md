@@ -1013,6 +1013,59 @@ ranges the retired heads shared with a frontier is untouched, because a survivin
 retired kind and the search would pass it over. `test-qwen-tool-disk-key` stays at its documented
 red (`read_published`, :232) and prints no refusal line, so this change did not move it.
 
+### §21.2 The ladder comes back — on the key a restore can reach (2026-12-14, same ruling)
+
+The ruling continued: **"Don't waste time converting checkpoint files. Just if we can implement the
+functionality in the new key"** and **"It should be parameterized what the ladder size is. I think
+64k is probably a good default, but the old default was 128k?"** So the mid-prefill checkpoint
+survives as a mechanism and only the key changes. The old 512k launcher default was **131,072**
+(128 × 1024); the upstream code default is **10,000** (`ds4_kvstore.c:42`), which is too small to be
+usable; the profile default is now **65,536** (64 × 1024 = two ranges, so every rung lands on a
+range boundary). The knob is unchanged: `CONTINUED=<tokens>` → `--kv-cache-continued-interval-tokens`.
+
+**Writing a rung on this key needs one thing the engine does not have: a token-to-byte-offset map.**
+The store resumes tokenizing at the key's byte length, so a key naming more bytes than the rows
+cover is not a miss — it is a short payload accepted as a long one. The rule in
+`kv_cache_store_rung` (`ds4_server.c`) is therefore: render the rung's tokens, and take the
+request's text **only where it is byte-identical to that render**; otherwise write nothing and print
+`reason=rung-key-not-a-render-prefix`. Vision requests never get a rung (the marker nonce makes a
+mid-prefill render a non-prefix of the next request); the frontier still covers them.
+
+**The target rule changed, and this is why the ladder was near-dead.** The old rule required
+`live_tokens % step == 0`, and a prefill reports its position only at chunk boundaries. A run that
+resumed from a checkpoint at 219,836 tokens with an 8,192-token chunk produces positions all
+congruent to 23,228 modulo 65,536 — so it never wrote a rung, for any prompt, ever. Measured on the
+live log: **7 ladder writes across a day of deep prefills.** The rule is now "the deepest boundary
+already passed, if it is deeper than the last one written" (`ds4_kvstore_continued_store_target`),
+which is the same rung one chunk later and always arrives.
+
+**A rung is cheap on this key and was dear on the old one — and the reason is the donor.** A row
+range's file name is the SHA-1 of the bytes it holds (`kv_segment_write`, `ds4_kvstore.c:2200-2211`),
+so ranges are content-shared across everything. But the store only *skips writing* the ranges below
+its frontier when it finds a **donor**, and a donor's key text must be a byte prefix of the new
+checkpoint's (`kv_cache_find_donor`, `:2163-2179`; the write loop starts at `carry`, `:2557`). The
+retired decode key was never a prefix of a replaying client's rendering, so every old ladder write
+paid for its whole payload: **`segments=8/8`, 8,532 MiB, 19,590.1 ms** for one rung at 262,144
+tokens. A rung on the client-replay key finds the frontier chain as its donor and pays its state
+segment (~115 MiB, named from the manifest sha, `:2234-2236`) plus any range past the donor.
+
+**A rung is protected from retirement, not from eviction.** The retire rule marks a shallower head
+superseded when a deeper head of the same conversation extends it, and that is exactly what ate the
+ladder from the shallow end — 197 same-key ancestors with **0 loadable**, and a 677.8 s rebuild when
+a fork needed one (design §10.6). Both halves of the rule now skip a head whose reason is
+`continued`: the boot re-derive (`kv_cache_derive_superseded`) and the store's donor marking. When
+the store needs room, the ordinary exit order still takes rungs — protection means "not unlinked
+while a deeper head exists", never "immortal". The standing price is one state segment per rung:
+about 8 rungs and ~920 MiB for a full 512k conversation, measured at +4.40 GiB across the chain in
+the design's pricing, which lands the 2026-12-13 fork at ~264 s instead of 678 s.
+
+**Tests.** `rung_protection_case` in `tests/test_kvstore_near_tail.c`: a rung, a frontier that
+extends it, and a deeper head that extends the frontier — the rung is never marked superseded
+(through the store marking *and* through a fresh boot's re-derive) while the frontier, written under
+an ordinary reason, is. Two mutations, two reds. The target rule is covered in `ds4_test --server`
+(`test_kv_cache_continued_uses_aligned_frontiers`) with the 219,836-token resume case; reverting the
+rule turns two assertions red.
+
 ---
 
 ## 🔗 Related

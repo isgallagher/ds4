@@ -157,15 +157,23 @@ else
   MTPARGS=(--mtp --mtp-timing --mtp-draft "$MTP_DRAFT")
 fi
 WARM="${WARM---warm-weights}"
-# THE ALIGNED LADDER IS OFF: THE STORE NO LONGER WRITES THAT KIND (docs/KV_CHECKPOINT_FORMAT.md §21,
-# owner ruling 2026-12-14: one checkpoint type). The ladder keyed every rung by the server's own
-# decode of its tokens (`key=token-text`), which is not the text a replaying client sends back, so
-# the disk search that matters could not reach it: measured 2026-12-13, a 262,144-token rung cost
-# 19,590.1 ms to write and 8,532 MiB of rows, shared no range with the frontier of the same
-# conversation, and was retired 7 minutes later. The per-turn frontier (reason=near-tail, keyed by
-# the request's own rendering) is the only kind written and the only kind a restore may land on.
-# The store refuses a ladder write outright, so this line is documentation of intent, not the switch.
-CONTINUED="${CONTINUED:-0}"
+# THE LADDER: one checkpoint every N tokens INSIDE a long prompt, on the key a restore can reach.
+# CONTINUED=0 turns it off. This is the same flag the retired kind used; what changed is the key
+# (docs/KV_CHECKPOINT_FORMAT.md §21.2, owner ruling 2026-12-14: "just if we can implement the
+# functionality in the new key", "it should be parameterized", "64k is probably a good default").
+#   65,536 = 64 x 1024 = two 32,768-token ranges, so every rung lands on a range boundary and
+#   shares its row files with the frontier. The old 512k default was 131,072 (128 x 1024); the
+#   upstream code default is 10,000, which is far too small to be usable.
+#   WHY IT IS CHEAP NOW: a rung finds a donor, so the store carries the ranges it already has
+#   instead of writing them again. The old decode-keyed ladder never found one -- measured
+#   segments=8/8, 8,532 MiB and 19,590.1 ms for one rung at 262,144 tokens on 2026-12-13.
+#   WHY IT IS WORTH IT: a fork or an interrupt lands on the last rung instead of the last
+#   finished turn, and a rung is no longer eaten by the retire rule (protected from retirement,
+#   still evictable for room). Priced on this store: +4.40 GiB at 65,536, and the rebuild that
+#   cost 677.8 s on 2026-12-13 lands at ~264 s.
+#   Cost per conversation: one state segment (~115 MiB) per rung, so a 512k conversation holds
+#   about 8 of them.
+CONTINUED="${CONTINUED:-65536}"
 # 0 = warn only. The 1M profile raises this to a hard gate.
 WIRED_MIN_MB="${WIRED_MIN_MB:-0}"
 # ---- the checkpoint store: one directory per model, context and rope frame ------

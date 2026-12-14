@@ -25013,19 +25013,22 @@ static void test_kv_cache_continued_uses_aligned_frontiers(void) {
      * its position at chunk boundaries, so a run that resumed from a checkpoint at 219,836
      * tokens with an 8,192-token chunk never lands on a multiple of 65,536 -- under the old
      * `live % step == 0` rule that request wrote no rung ever, which is most of them because
-     * resuming from a checkpoint is normal (measured on the live log: 7 ladder writes across a
-     * day of deep prefills). The rung is the deepest boundary already passed, and it is never
-     * written twice. */
+     * resuming from a checkpoint is normal (measured: 7 ladder writes across a day of deep
+     * prefills). Crossing a boundary triggers the write, and the depth written is where the
+     * session actually is: the store refuses every other depth, because the state segment is
+     * the recurrent state at the LIVE frontier and cannot be captured earlier once the session
+     * has moved (measured 2026-12-14 09:36:14: `kv cache skipped tokens=327680 reason=continued
+     * because live checkpoint is at 349033`, three times, from the first version of this rule). */
     kc.opt.continued_interval_tokens = 65536;
     kc.opt.boundary_align_tokens = 2048;
     kc.continued_last_store_tokens = 0;
-    TEST_ASSERT(kv_cache_continued_store_target(&kc, 219836) == 196608);
-    TEST_ASSERT(kv_cache_continued_store_target(&kc, 226000) == 196608);
-    kc.continued_last_store_tokens = 196608;
-    TEST_ASSERT(kv_cache_continued_store_target(&kc, 226000) == 0);
-    TEST_ASSERT(kv_cache_continued_store_target(&kc, 262144) == 262144);
-    kc.continued_last_store_tokens = 0;
     TEST_ASSERT(kv_cache_continued_store_target(&kc, 65535) == 0);
+    TEST_ASSERT(kv_cache_continued_store_target(&kc, 219836) == 219836);
+    kc.continued_last_store_tokens = 219836;
+    /* the next boundary is 262,144: below it nothing, at or above it the live depth */
+    TEST_ASSERT(kv_cache_continued_store_target(&kc, 262000) == 0);
+    TEST_ASSERT(kv_cache_continued_store_target(&kc, 262144) == 262144);
+    TEST_ASSERT(kv_cache_continued_store_target(&kc, 300000) == 300000);
 }
 
 static void test_kv_cache_cold_store_suppresses_duplicate_continued_boundary(void) {

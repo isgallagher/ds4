@@ -1775,18 +1775,22 @@ int ds4_kvstore_continued_store_target(const ds4_kvstore *kc, int live_tokens) {
     const int step = kv_cache_continued_step(kc);
     if (step <= 0) return 0;
     if (live_tokens < kc->opt.min_tokens) return 0;
-    /* The deepest rung this position has passed, not the exact multiple.
-     * The old rule required `live_tokens % step == 0`, and a prefill only reports a
-     * position at its chunk boundary: with an 8,192-token chunk resuming from a
-     * checkpoint at 219,836 tokens, every reported position is congruent to 23,228
-     * modulo 65,536, so the ladder never fires for that request -- which is most of
-     * them, because resuming from a checkpoint is the normal case. Measured on the live
-     * log: 7 ladder writes across a day of deep prefills. A rung written at the last
-     * boundary already passed is the same rung one chunk later, and it always arrives. */
-    const int target = (live_tokens / step) * step;
-    if (target < kc->opt.min_tokens) return 0;
-    if (target <= kc->continued_last_store_tokens) return 0;
-    return target;
+    /* The boundary is the TRIGGER, not the depth written.
+     * Two facts, both measured. (1) The old rule required `live_tokens % step == 0`, and a
+     * prefill reports its position only at chunk boundaries: a run resuming from a checkpoint
+     * at 219,836 tokens with an 8,192-token chunk is always congruent to 23,228 modulo 65,536,
+     * so it never fired -- which is most runs, because resuming is the normal case (7 ladder
+     * writes across a day of deep prefills). (2) Relaxing it to the boundary already passed then
+     * asked the store for a depth the session is not at, and the store refused correctly:
+     * `kv cache skipped tokens=327680 reason=continued because live checkpoint is at 349033`,
+     * three times at 2026-12-14 09:36:14. The refusal is right -- the state segment is the
+     * recurrent state AT the live frontier, and it cannot be captured at an earlier depth once
+     * the session has moved past it. So: cross a boundary and the rung is written where the
+     * session actually is. The parameter stays the ladder size: the rebuild distance is bounded
+     * by one interval plus one prefill chunk. */
+    const int64_t next = ((int64_t)(kc->continued_last_store_tokens / step) + 1) * step;
+    if ((int64_t)live_tokens < next) return 0;
+    return live_tokens;
 }
 
 void ds4_kvstore_note_store(ds4_kvstore *kc, int tokens) {

@@ -10524,6 +10524,20 @@ struct server_slot {
      * that measure is never behind the prompt and the conversation silently
      * keeps no checkpoint (design 5.1, REQ-9). */
     int neartail_last_store_tokens;
+    /* The rung-key refusal is a per-conversation fact, not a per-attempt one.  The
+     * ladder's target rule re-tries on every progress callback, so one conversation
+     * whose session runs ahead of the client's replay printed 6,039 identical lines
+     * in a day and the signal was worth nothing (gap G28).  Report the first refusal
+     * per site, count the rest, and let one through every HEARTBEAT so a reader can
+     * tell "still broken" from "counter frozen".
+     * RESET, both edges asserted by
+     * test_rung_key_refusal_is_reported_once_per_conversation(): a successful rung
+     * (kv_cache_store_rung) clears the site and the count, so a fresh failure is
+     * reported again; a slot handoff (request_live_state_clear) clears them so the
+     * next conversation gets its own first line.  A counter that outlives the thing
+     * it describes does not fail, it silences -- the 2026-11-28 lesson. */
+    char rung_key_refuse_site[24];
+    int rung_key_refuse_seen;
     /* Wall time of the last completed job on this slot, stamped by the slot
      * worker; drives the staleness tiers in job_slot_score(). */
     time_t last_used;
@@ -11140,10 +11154,39 @@ static void anthropic_live_clear(server *s, server_slot *slot) {
     pthread_mutex_unlock(&s->tool_mu);
 }
 
+/* Every DS4_RUNG_KEY_REFUSE_HEARTBEAT-th repeat of the same refusal reaches the log.
+ * 6,039 lines a day is unreadable; one line a day plus a heartbeat is not. */
+#define DS4_RUNG_KEY_REFUSE_HEARTBEAT 1000
+
+/* Decide whether this rung-key refusal reaches the log, and update the slot's
+ * suppression state.  Split out of the writer so the rule is assertable without a
+ * model: what is under test is which lines an operator sees, not the store's
+ * answer to the request. */
+static bool rung_key_refuse_should_log(server_slot *slot, const char *site) {
+    if (!slot || !site || !site[0]) return true;
+    if (strncmp(slot->rung_key_refuse_site, site, sizeof(slot->rung_key_refuse_site) - 1) != 0) {
+        snprintf(slot->rung_key_refuse_site, sizeof(slot->rung_key_refuse_site), "%s", site);
+        slot->rung_key_refuse_seen = 1;
+        return true;
+    }
+    slot->rung_key_refuse_seen++;
+    return (slot->rung_key_refuse_seen - 1) % DS4_RUNG_KEY_REFUSE_HEARTBEAT == 0;
+}
+
+/* Both reset edges (a rung that landed, a slot changing hands). */
+static void rung_key_refuse_reset(server_slot *slot) {
+    if (!slot) return;
+    slot->rung_key_refuse_site[0] = '\0';
+    slot->rung_key_refuse_seen = 0;
+}
+
 static void request_live_state_clear(server *s, server_slot *slot) {
     responses_live_clear(s, slot);
     anthropic_live_clear(s, slot);
     thinking_live_clear(s, slot);
+    /* The rung-key suppression belongs to this conversation, not to the slot.
+     * A new conversation must get its own first refusal line (gap G28). */
+    rung_key_refuse_reset(slot);
 }
 
 static bool responses_live_has_call_id(server *s, const char *id) {
@@ -12674,11 +12717,25 @@ static bool kv_cache_store_rung(server *s, server_slot *slot, const request *req
                                             KV_EXT_RESPONSES_VISIBLE, "responses-prompt",
                                             false);
         free(key);
+        /* A rung landed, so this conversation's suppression is spent: the next
+         * refusal is a new fact and gets its own line (gap G28). */
+        if (ok) rung_key_refuse_reset(slot);
     } else {
-        server_log(DS4_LOG_KVCACHE, DS4_LOG_LVL_INFO,
-                   "ds4-server: prompt checkpoint not written reason=rung-key-not-a-render-prefix "
-                   "depth=%d rendered=%zu request_text=%zu site=%s",
-                   depth, rendered_len, req_len, reason ? reason : "unknown");
+        /* The refusal is correct, not a mis-cut: `depth` counts session tokens and
+         * the key is a byte length of the client's text, and on reasoning-retaining
+         * traffic the session runs ahead of what the client replays (gap G28, and
+         * design 12.6 for the measurement).  `delta` is the whole diagnosis, so it
+         * is a field and not something a reader has to subtract. */
+        const char *site = reason ? reason : "unknown";
+        const int seen = slot ? slot->rung_key_refuse_seen : 0;
+        if (rung_key_refuse_should_log(slot, site)) {   /* seen is read before the update */
+            server_log(DS4_LOG_KVCACHE, DS4_LOG_LVL_INFO,
+                       "ds4-server: prompt checkpoint not written reason=rung-key-not-a-render-prefix "
+                       "depth=%d rendered=%zu request_text=%zu delta=%lld suppressed=%d site=%s",
+                       depth, rendered_len, req_len,
+                       (long long)rendered_len - (long long)req_len,
+                       seen, site);
+        }
     }
     free(rendered);
     return ok;
@@ -23763,6 +23820,52 @@ static void test_prompt_tail_coverage_is_the_conversations_own(void) {
     TEST_ASSERT(!cleared);
 }
 
+/* Gap G28: the ladder re-tries on every progress callback, so one broken
+ * conversation printed 6,039 identical refusals in a day. The rule under test is
+ * what an operator sees, and both reset edges are asserted because a counter that
+ * outlives its conversation does not fail, it silences (2026-11-28). */
+static void test_rung_key_refusal_is_reported_once_per_conversation(void) {
+    server s = {0};
+    server_slot slot = {0};
+    pthread_mutex_init(&s.tool_mu, NULL);
+
+    /* First refusal for a site is a fact worth a line. */
+    TEST_ASSERT(rung_key_refuse_should_log(&slot, "continued"));
+    TEST_ASSERT(!strcmp(slot.rung_key_refuse_site, "continued"));
+    TEST_ASSERT(slot.rung_key_refuse_seen == 1);
+
+    /* The repeats are silence ... */
+    for (int i = 0; i < DS4_RUNG_KEY_REFUSE_HEARTBEAT - 1; i++) {
+        TEST_ASSERT(!rung_key_refuse_should_log(&slot, "continued"));
+    }
+    /* ... and the heartbeat proves the counter is alive, not frozen. */
+    TEST_ASSERT(rung_key_refuse_should_log(&slot, "continued"));
+    TEST_ASSERT(slot.rung_key_refuse_seen == DS4_RUNG_KEY_REFUSE_HEARTBEAT + 1);
+
+    /* A different writer refusing for its own reason is a different fact. */
+    TEST_ASSERT(rung_key_refuse_should_log(&slot, "cold"));
+    TEST_ASSERT(!strcmp(slot.rung_key_refuse_site, "cold"));
+    TEST_ASSERT(slot.rung_key_refuse_seen == 1);
+
+    /* Reset edge 1: a rung landed, so the next failure is new information. */
+    rung_key_refuse_reset(&slot);
+    TEST_ASSERT(slot.rung_key_refuse_site[0] == '\0');
+    TEST_ASSERT(slot.rung_key_refuse_seen == 0);
+    TEST_ASSERT(rung_key_refuse_should_log(&slot, "cold"));
+
+    /* Reset edge 2, the handoff: the second owner of the slot arrives while the
+     * first owner's count is still held, and must still get its own first line. */
+    for (int i = 0; i < DS4_RUNG_KEY_REFUSE_HEARTBEAT; i++) {
+        (void) rung_key_refuse_should_log(&slot, "cold");
+    }
+    TEST_ASSERT(!rung_key_refuse_should_log(&slot, "cold"));
+    request_live_state_clear(&s, &slot);
+    TEST_ASSERT(slot.rung_key_refuse_seen == 0);
+    TEST_ASSERT(rung_key_refuse_should_log(&slot, "cold"));
+
+    pthread_mutex_destroy(&s.tool_mu);
+}
+
 static void test_qwen_responses_final_replay_visible_frontier(void) {
     server s = {0};
     pthread_mutex_init(&s.tool_mu, NULL);
@@ -27546,6 +27649,7 @@ static void ds4_server_unit_tests_run(void) {
     test_responses_stateless_tool_replay_requires_reasoning();
     test_visible_checkpoint_keys_disk_by_replayed_rendering();
     test_prompt_tail_coverage_is_the_conversations_own();
+    test_rung_key_refusal_is_reported_once_per_conversation();
     test_responses_visible_suffix_matches_client_replay();
     test_qwen_responses_final_replay_visible_frontier();
     test_exact_dsml_tool_replay_can_be_disabled();

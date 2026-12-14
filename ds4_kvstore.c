@@ -734,10 +734,17 @@ static uint64_t kv_file_size_fp(FILE *fp) {
  * trusts that header -- so an inventory rebuilt from the disk resurrects the
  * state of a head whose state is gone, bytes that are no longer on disk.
  * Reconcile every state claim against the disk before the bill: a manifest
- * whose state file is absent stays in the inventory (it is still a walk
- * candidate, and a load of it misses and falls to the next head), but its
+ * whose state file is absent stays in the inventory -- it is still the record of
+ * a conversation, and eviction and the release test need to see it -- but its
  * state stops counting toward the bytes actually held.  This is what keeps
- * bytes_held honest across the rebuild that follows a retirement. */
+ * bytes_held honest across the rebuild that follows a retirement.
+ * Corrected 2026-12-13 (G21). This comment used to say the cleared head "is still
+ * a walk candidate, and a load of it misses and falls to the next head". That was
+ * written when a load miss did fall through, and it stopped being true twice over:
+ * an unreadable head ended the whole search until G20 was fixed (repo 1182894), and
+ * once it was fixed the head still cost one of the caller's four attempts. Such a
+ * head is now filtered out of the search by name at
+ * ds4_kvstore_find_text_prefix_bound, and what stays here is the billing honesty. */
 static void kv_cache_reconcile_states(ds4_kvstore *kc) {
     for (int i = 0; i < kc->len; i++) {
         ds4_kvstore_entry *e = &kc->entry[i];
@@ -3057,6 +3064,15 @@ int ds4_kvstore_find_text_prefix_bound(ds4_kvstore *kc, const char *prompt_text,
         if ((int)e->tokens < kc->opt.min_tokens) continue;
         if (e->model_id != (uint8_t)model_id) continue;
         if ((uint32_t)ctx_size < e->ctx_size) continue;
+        /* G21. A manifest whose state segment is gone can never load, and
+         * kv_cache_reconcile_states already discovers that on every refresh and erases
+         * the claim (ds4_kvstore.c:741-753) -- it clears state_sha and leaves the
+         * manifest in the inventory. Version 2 has no state segment by design, so the
+         * test is per envelope, not per entry: a v2 file is whole on its own.
+         * Offering a head that cannot load used to cost the whole search (G20), and now
+         * costs one of the caller's four attempts. The measured population in the live
+         * 512k store: 2,922 manifests, 2,810 of them in this state. */
+        if (e->version == DS4_KVSTORE_VERSION_MANIFEST && !e->state_sha[0]) continue;
         cand[n++] = (kv_text_candidate){ e->text_bytes, i };
     }
     qsort(cand, (size_t)n, sizeof(cand[0]), kv_text_candidate_cmp);

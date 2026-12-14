@@ -1399,18 +1399,18 @@ static void fork_walk_case(ds4_engine *e){
     free(short_p);free(mid_p);free(deep_p);
 }
 
-/* A candidate the store cannot read must be named back to the caller, the way an
- * identity refusal is. The field shape this reproduces: the retire rule unlinks a
- * superseded head's state segment and leaves the manifest, so the file stays in the
- * inventory and can still win the longest-prefix search -- and on the live box 2,810
- * of 2,922 manifests were in exactly that state (read-only header audit,
- * ~/.ds4/scratch/store-inventory.py, 2026-12-13). When such a head is the deepest
- * match, `kv_payload_load` fails, the old code logged `kv cache load failed` and
- * returned 0 with result->path NULL, so the server's walk could not exclude it and
- * `if (!retry_shorter) break;` ended the whole disk search. Measured cost, same day
- * 11:11:24 on the 512k profile: a fork at token 196,642 of a 317,958-token prompt,
- * the search below the fork landing on manifest dad5a02e whose state segment was
- * gone, and the turn rebuilding 318,956 tokens in 382.6 s from token zero. Twenty
+/* Two properties, one case.  (1) A candidate the store cannot read must be named back
+ * to the caller, the way an identity refusal is: the field shape is a manifest whose
+ * payload is incomplete, and here it is a row segment that is gone while the state
+ * remains.  (2) A manifest whose STATE is gone is no longer offered at all -- the retire
+ * rule unlinks that segment and leaves the manifest, the reconcile erases the claim on
+ * every refresh, and the search now refuses such a head (G21).  On the live box 2,810 of
+ * 2,922 manifests were in that state (read-only header audit,
+ * ~/.ds4/scratch/store-inventory.py, 2026-12-13), and before G20 each one that won the
+ * longest-prefix search ended the whole disk walk: the caller could not exclude a file
+ * it was not told about, so `if (!retry_shorter) break;` fired and the turn rebuilt from
+ * token zero.  Measured cost, same day 11:11:24 on the 512k profile: a fork at token
+ * 196,642 of a 317,958-token prompt and 318,956 tokens rebuilt in 382.6 s.  Twenty
  * such events in ~/ds4-router.log, every one of them followed by `ctx=0..`. */
 static void unreadable_candidate_names_itself_case(ds4_engine *e){
     mock_row_rate=8;
@@ -1440,7 +1440,14 @@ static void unreadable_candidate_names_itself_case(ds4_engine *e){
     const int di=entry_index(&k,deep_p);
     char sp[320];
     assert(k.entry[di].state_sha[0]);
-    snprintf(sp,sizeof(sp),"%s/%s.kv",dir,k.entry[di].state_sha);
+    /* G20 is proven on a ROW segment, not on the state.  A manifest whose STATE is gone
+     * is no longer offered to the search at all (G21, phase two below), so the naming
+     * guarantee has to be checked on a head the search still hands back. */
+    assert(k.entry[di].segment_count>0);
+    /* The LAST row, not the first: the three heads repeat the same token pattern, so
+     * their leading row segments are the same files (that sharing is the store's design,
+     * §10.1), and unlinking a leading one would break the shallower heads too. */
+    snprintf(sp,sizeof(sp),"%s/%s.kv",dir,k.entry[di].rows[k.entry[di].segment_count-1].name);
     assert(!unlink(sp));
     kv_cache_refresh(&k);
     const char *prompt="foo-bar-baz-qux and the turn that follows it";
@@ -1460,7 +1467,7 @@ static void unreadable_candidate_names_itself_case(ds4_engine *e){
     assert(strstr(cap_log,"kv cache segment miss"));
     char *why=strstr(cap_log,"kv cache load failed");
     assert(why);
-    assert(strstr(why,"state segment "));
+    assert(strstr(why,"row segment "));
     assert(strstr(why,"is absent"));
     /* The store must say which file it could not read, and how deep that file was,
      * or the caller has nothing to exclude and the search ends here. */
@@ -1481,6 +1488,22 @@ static void unreadable_candidate_names_itself_case(ds4_engine *e){
     assert(ds4_kvstore_try_load_text_bound(&k,e,&sink,prompt,&effective2,&lr2,NULL,true,
                                           &bound)==640);
     assert(!access(deep_p,F_OK)&&!access(mid_p,F_OK)&&!access(short_p,F_OK));
+    /* G21, phase two: a manifest whose state segment is gone is not a candidate.  The
+     * reconcile already erases the claim on every refresh (ds4_kvstore.c:741-753); the
+     * search now refuses to offer what can never load, so the caller's four attempts go
+     * to heads that can answer.  The population it removes from the live walk is
+     * measured: 2,810 of 2,922 manifests in the 512k store. */
+    assert(k.entry[di].state_sha[0]);
+    snprintf(sp,sizeof(sp),"%s/%s.kv",dir,k.entry[di].state_sha);
+    assert(!unlink(sp));
+    kv_cache_refresh(&k);
+    const int di2=entry_index(&k,deep_p);
+    assert(!k.entry[di2].state_sha[0]);        /* the reconcile cleared the claim */
+    ds4_kvstore_lookup_bound open2={0};
+    const int below=ds4_kvstore_find_text_prefix_bound(&k,prompt,0,4,262144,&open2);
+    assert(below>=0&&below!=di2);
+    assert(!strcmp(k.entry[below].path,mid_p));
+    assert(!access(deep_p,F_OK));              /* filtered out of the search, never deleted */
     ds4_kvstore_load_result_free(&lr);
     ds4_kvstore_load_result_free(&lr2);
     ds4_tokens_free(&effective2);

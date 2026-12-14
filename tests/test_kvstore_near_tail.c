@@ -1088,6 +1088,110 @@ static void retire_rule_case(ds4_engine *e) {
     mock_row_rate = 0;
     mock_pred_row = 0;
 }
+
+/* The ladder's fallback must survive the rule that used to eat it (docs §21.2, owner ruling
+ * 2026-12-14: implement the mid-prefill functionality on the new key). A rung is a shallower
+ * head of the same conversation, so the retire rule marks it superseded the moment a deeper
+ * frontier extends it, unlinks its state, and a fork lands on nothing -- measured on the live
+ * box as 197 same-key ancestors with 0 loadable and a 677.8 s rebuild. Both halves are guarded:
+ * the boot re-derive and the store's donor marking. The control is in the same flow: the
+ * frontier head, written under an ordinary reason, IS retired. */
+static int entry_superseded_at(ds4_kvstore *k, const char *path) {
+    for (int i = 0; i < k->len; i++)
+        if (!strcmp(k->entry[i].path, path)) return k->entry[i].superseded ? 1 : 0;
+    return -1;
+}
+
+static void rung_protection_case(ds4_engine *e) {
+    mock_row_rate = 8;
+    mock_pred_row = 3;
+    uint8_t id[20];
+    for (int i = 0; i < 20; i++) id[i] = (uint8_t)(0x11 + i * 3);
+    ds4_session rung = {0}, frontier = {0}, deeper = {0};
+    for (int i = 0; i < 1024; i++) ds4_tokens_push(&rung.tokens, i % 26);
+    for (int i = 0; i < 2048; i++) ds4_tokens_push(&frontier.tokens, i % 26);
+    for (int i = 0; i < 3072; i++) ds4_tokens_push(&deeper.tokens, i % 26);
+    char dir[256];
+    strcpy(dir, "/tmp/ds4-kvstore-rung-XXXXXX");
+    assert(mkdtemp(dir));
+    ds4_kvstore k = {0};
+    assert(ds4_kvstore_open(&k, dir, 1024, false, ds4_kvstore_default_options(),
+                            "kvstore-rung", NULL, NULL));
+    const ds4_kvstore_trailer_hooks hooks = {
+        .ud = (void *)id,
+        .extra_ext_flags = DS4_KVSTORE_EXT_CONVERSATION_ID,
+        .serialized_size = retire_id_size,
+        .write = retire_id_write,
+    };
+    char err[160];
+    assert(ds4_kvstore_store_live_prefix_segments(&k, e, &rung, &rung.tokens, rung.tokens.len,
+                                                  "continued", "rung",
+                                                  DS4_KVSTORE_EXT_RESPONSES_VISIBLE,
+                                                  "responses-prompt", &hooks, 128,
+                                                  err, sizeof(err)));
+    char *rung_p = key_path(&k, "rung");
+    kv_cache_refresh(&k);
+    char rung_state[41] = {0};
+    for (int i = 0; i < k.len; i++)
+        if (!strcmp(k.entry[i].path, rung_p)) memcpy(rung_state, k.entry[i].state_sha, 41);
+    assert(rung_state[0]);
+    assert(entry_superseded_at(&k, rung_p) == 0);
+
+    /* The frontier extends the rung. The store marks its donor spendable -- unless the donor is
+     * a rung, which is the guard under test. */
+    assert(ds4_kvstore_store_live_prefix_segments(&k, e, &frontier, &frontier.tokens,
+                                                  frontier.tokens.len, "near-tail",
+                                                  "rung-deeper",
+                                                  DS4_KVSTORE_EXT_RESPONSES_VISIBLE,
+                                                  "responses-prompt", &hooks, 128,
+                                                  err, sizeof(err)));
+    assert(entry_superseded_at(&k, rung_p) == 0);
+
+    /* A third head extends the frontier: the frontier is now the shallow one, and the rule
+     * still fires for it. That is the control -- the guard is about rungs, not about the rule. */
+    assert(ds4_kvstore_store_live_prefix_segments(&k, e, &deeper, &deeper.tokens,
+                                                  deeper.tokens.len, "near-tail",
+                                                  "rung-deeper-zoom",
+                                                  DS4_KVSTORE_EXT_RESPONSES_VISIBLE,
+                                                  "responses-prompt", &hooks, 128,
+                                                  err, sizeof(err)));
+    char *frontier_p = key_path(&k, "rung-deeper");
+    assert(entry_superseded_at(&k, rung_p) == 0);
+    assert(entry_superseded_at(&k, frontier_p) == 1);
+
+    /* The boot half: a fresh process re-derives the flags from the disk, and the rung still
+     * comes back unsuperseded with its state on the disk. */
+    ds4_kvstore_close(&k);
+    ds4_kvstore bk = {0};
+    assert(ds4_kvstore_open(&bk, dir, 1024, false, ds4_kvstore_default_options(),
+                            "kvstore-rung", NULL, NULL));
+    kv_cache_refresh(&bk);
+    assert(entry_superseded_at(&bk, rung_p) == 0);
+    ds4_kvstore_close(&bk);
+    char sp[400];
+    snprintf(sp, sizeof(sp), "%s/%s.kv", dir, rung_state);
+    assert(access(sp, F_OK) == 0);
+
+    free(rung_p);
+    free(frontier_p);
+    ds4_tokens_free(&rung.tokens);
+    ds4_tokens_free(&frontier.tokens);
+    ds4_tokens_free(&deeper.tokens);
+    DIR *d = opendir(dir);
+    assert(d);
+    struct dirent *de;
+    while ((de = readdir(d))) {
+        if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+        char *q = malloc(strlen(dir) + strlen(de->d_name) + 2);
+        sprintf(q, "%s/%s", dir, de->d_name);
+        assert(!unlink(q));
+        free(q);
+    }
+    closedir(d);
+    assert(!rmdir(dir));
+    mock_row_rate = 0;
+    mock_pred_row = 0;
+}
 /* M26.7 Part A (docs/KV_CHECKPOINT_FORMAT.md §18): the conversation id is a
  * fixed 52-byte footer-located section, the trailer's last.  Round trip: store
  * a manifest through a hook that writes the section, then seek file_size - 16,
@@ -2226,6 +2330,7 @@ int main(void){
     trailer_rewrite_case(&e);
     inventory_reason_case(&e);
     retire_rule_case(&e);
+    rung_protection_case(&e);
     unreadable_candidate_names_itself_case(&e);
     assert(!rmdir(fixture_dir));
     puts("KV checkpoint store fixture PASS (mock payload; no model oracle)");

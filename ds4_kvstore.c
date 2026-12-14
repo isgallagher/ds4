@@ -791,6 +791,13 @@ static void kv_cache_reconcile_states(ds4_kvstore *kc) {
  * on its own longest prefix.  A manifest without a readable id does not
  * group, and the rule never marks it. */
 static void kv_cache_derive_superseded(ds4_kvstore *kc) {
+    /* A ladder rung is never marked superseded (docs §21.2, owner ruling 2026-12-14: keep the
+     * mid-prefill recovery, on a key a restore can reach). The frontier that extends it is
+     * deeper, so the test below would mark every rung and unlink its state -- which is exactly
+     * how the ladder used to be eaten from the shallow end: 197 same-key ancestors with 0
+     * loadable, and a 677.8 s rebuild when a fork needed one. Rungs are protected from
+     * retirement, not from eviction: when the store needs room the ordinary exit order still
+     * takes them, and the standing price is the state segment each rung holds. */
     for (int i = 0; i < kc->len; i++) kc->entry[i].superseded = false;
     int n = 0;
     for (int i = 0; i < kc->len; i++)
@@ -832,11 +839,13 @@ static void kv_cache_derive_superseded(ds4_kvstore *kc) {
             const ds4_kvstore_entry *ej = &kc->entry[idx[b]];
             if (ei->tokens > ej->tokens) {
                 if (lens[b] <= lens[a] &&
-                    memcmp(texts[b], texts[a], lens[b]) == 0)
+                    memcmp(texts[b], texts[a], lens[b]) == 0 &&
+                    kc->entry[idx[b]].reason != DS4_KVSTORE_REASON_CONTINUED)
                     kc->entry[idx[b]].superseded = true;
             } else if (ej->tokens > ei->tokens) {
                 if (lens[a] <= lens[b] &&
-                    memcmp(texts[a], texts[b], lens[a]) == 0)
+                    memcmp(texts[a], texts[b], lens[a]) == 0 &&
+                    kc->entry[idx[a]].reason != DS4_KVSTORE_REASON_CONTINUED)
                     kc->entry[idx[a]].superseded = true;
             }
         }
@@ -1766,9 +1775,18 @@ int ds4_kvstore_continued_store_target(const ds4_kvstore *kc, int live_tokens) {
     const int step = kv_cache_continued_step(kc);
     if (step <= 0) return 0;
     if (live_tokens < kc->opt.min_tokens) return 0;
-    if (live_tokens % step != 0) return 0;
-    if (live_tokens <= kc->continued_last_store_tokens) return 0;
-    return live_tokens;
+    /* The deepest rung this position has passed, not the exact multiple.
+     * The old rule required `live_tokens % step == 0`, and a prefill only reports a
+     * position at its chunk boundary: with an 8,192-token chunk resuming from a
+     * checkpoint at 219,836 tokens, every reported position is congruent to 23,228
+     * modulo 65,536, so the ladder never fires for that request -- which is most of
+     * them, because resuming from a checkpoint is the normal case. Measured on the live
+     * log: 7 ladder writes across a day of deep prefills. A rung written at the last
+     * boundary already passed is the same rung one chunk later, and it always arrives. */
+    const int target = (live_tokens / step) * step;
+    if (target < kc->opt.min_tokens) return 0;
+    if (target <= kc->continued_last_store_tokens) return 0;
+    return target;
 }
 
 void ds4_kvstore_note_store(ds4_kvstore *kc, int tokens) {
@@ -2665,7 +2683,10 @@ bool ds4_kvstore_store_live_prefix_segments(ds4_kvstore *kc,
         if (donor_sha[0]) {
             for (int i = 0; i < kc->len; i++)
                 if (!strcmp(kc->entry[i].sha, donor_sha)) {
-                    kc->entry[i].superseded = true;
+                    /* A rung is not spendable by the frontier that extends it -- that is what
+                     * makes it a fallback a fork can still land on (see the boot half above). */
+                    if (kc->entry[i].reason != DS4_KVSTORE_REASON_CONTINUED)
+                        kc->entry[i].superseded = true;
                     break;
                 }
         }

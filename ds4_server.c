@@ -12335,14 +12335,6 @@ static bool kv_cache_store_live_prefix_text(server *s, server_slot *slot,
     return ok;
 }
 
-static bool kv_cache_store_live_prefix(server *s, server_slot *slot,
-                                       const ds4_tokens *tokens,
-                                       int store_len, const char *reason,
-                                       bool allow_vision) {
-    return kv_cache_store_live_prefix_text(s, slot, tokens, store_len, reason,
-                                           NULL, 0, NULL, allow_vision);
-}
-
 /* The frontier length this request may trust as already on disk.  A held frontier
  * deeper than this prompt is not coverage for it, so it is reported as cleared and
  * the caller both voids it and prints: a conversation silently left behind its last
@@ -12539,8 +12531,15 @@ static void kv_cache_store_current(server *s, server_slot *slot,
                                         false);
         free(visible_text);
     } else {
-        kv_cache_store_live_prefix(s, slot, tokens, tokens->len, reason,
-                                   allow_vision);
+        /* No visible transcript means there is no client-replay text to key by, and the retired
+         * kind is not written (docs §21). The per-turn frontier already holds this conversation
+         * at its own depth; what is not saved here is the tokens sampled after that frontier,
+         * which a replaying client cannot ask for under any key. The rung ladder covers the
+         * depth inside a turn, which is what this fallback was really for. */
+        (void)allow_vision;
+        server_log(DS4_LOG_KVCACHE, DS4_LOG_LVL_INFO,
+                   "ds4-server: prompt checkpoint not written reason=no-visible-key site=%s",
+                   reason ? reason : "unknown");
     }
 }
 
@@ -12615,15 +12614,61 @@ static void kv_cache_keep_disk_entry(server *s, server_slot *slot,
     }
 }
 
-static void kv_cache_maybe_store_continued(server *s, server_slot *slot) {
+/* One rung: a checkpoint at `depth` tokens, keyed by the request's own rendering cut at the
+ * byte length those tokens correspond to (docs §21.2, owner ruling 2026-12-14 -- the ladder
+ * comes back, on the key a restore can reach).
+ *
+ * The cut cannot be looked up: the engine keeps no token-to-byte-offset map, and the store
+ * resumes tokenizing at the key's byte length, so a key that names more bytes than the rows
+ * cover is not a miss -- it is a short payload accepted as a long one. So render the rung's
+ * tokens and take the request's text only where it is byte-identical to that render. Where
+ * they disagree (a rendering the client will not replay, an image marker with its per-request
+ * nonce) the rung is not written and the line says why.
+ *
+ * This is also what makes a rung cheap. Ranges are named by the bytes they hold, so a rung
+ * shares every complete range with the frontier -- but only when the store finds a DONOR, and
+ * a donor must have key text that is a byte prefix of the new checkpoint's
+ * (kv_cache_find_donor, ds4_kvstore.c). The retired decode key was never a prefix of a
+ * replaying client's text, so every old ladder write paid for all of its ranges: 8/8 new
+ * ranges, 8,532 MiB and 19,590.1 ms for one rung at 262,144 tokens. */
+static bool kv_cache_store_rung(server *s, server_slot *slot, const request *req,
+                                const ds4_tokens *tokens, int depth, const char *reason) {
+    if (!s || !slot || !tokens || depth <= 0 || depth > tokens->len) return false;
+    if (!req || req->image_count > 0 || !req->prompt_text || !req->prompt_text[0]) return false;
+    ds4_tokens prefix = {0};
+    ds4_kvstore_tokens_copy_prefix(&prefix, tokens, depth);
+    size_t rendered_len = 0;
+    char *rendered = ds4_kvstore_render_tokens_text(s->engine, &prefix, &rendered_len);
+    ds4_tokens_free(&prefix);
+    if (!rendered) return false;
+    const size_t req_len = strlen(req->prompt_text);
+    bool ok = false;
+    if (rendered_len > 0 && req_len >= rendered_len &&
+        memcmp(req->prompt_text, rendered, rendered_len) == 0) {
+        char *key = xstrndup(req->prompt_text, rendered_len);
+        ok = kv_cache_store_live_prefix_text(s, slot, tokens, depth, reason, key,
+                                            KV_EXT_RESPONSES_VISIBLE, "responses-prompt",
+                                            false);
+        free(key);
+    } else {
+        server_log(DS4_LOG_KVCACHE, DS4_LOG_LVL_INFO,
+                   "ds4-server: prompt checkpoint not written reason=rung-key-not-a-render-prefix "
+                   "depth=%d rendered=%zu request_text=%zu site=%s",
+                   depth, rendered_len, req_len, reason ? reason : "unknown");
+    }
+    free(rendered);
+    return ok;
+}
+
+static void kv_cache_maybe_store_continued(server *s, server_slot *slot,
+                                          const request *req) {
     if (!s || !slot) return;
     kv_disk_cache *kc = &s->kv;
     const ds4_tokens *tokens = ds4_session_tokens(slot->session);
     if (!tokens) return;
     const int target = kv_cache_slot_continued_target(s, slot, tokens->len);
     if (target == 0) return;
-    if (kv_cache_store_live_prefix(s, slot, tokens, target, "continued",
-                                   true)) {
+    if (kv_cache_store_rung(s, slot, req, tokens, target, "continued")) {
         (void)kc;
         kv_cache_slot_note_store(slot, target);
     }
@@ -14176,7 +14221,8 @@ static void server_progress_cb(void *ud, const char *event, int current, int tot
     double elapsed = now - p->t0;
     if (p->seen && current == p->last_current) {
         if (p->srv && p->slot && current > p->cached_tokens) {
-            kv_cache_maybe_store_continued(p->srv, p->slot);
+            kv_cache_maybe_store_continued(p->srv, p->slot,
+                                           p->request_job ? &p->request_job->req : NULL);
         }
         return;
     }
@@ -14219,7 +14265,8 @@ static void server_progress_cb(void *ud, const char *event, int current, int tot
                avg_tps,
                elapsed);
     if (p->srv && p->slot && current > p->cached_tokens) {
-        kv_cache_maybe_store_continued(p->srv, p->slot);
+        kv_cache_maybe_store_continued(p->srv, p->slot,
+                                       p->request_job ? &p->request_job->req : NULL);
     }
 }
 
@@ -15702,8 +15749,8 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
             send_prefill_failure_response(s, j, &progress, ctx_span, req_flags, err);
             return;
         }
-        if (kv_cache_store_live_prefix(s, slot, prompt_for_sync,
-                                       cold_store_len, "cold", false)) {
+        if (kv_cache_store_rung(s, slot, &j->req, prompt_for_sync,
+                                cold_store_len, "cold")) {
             cold_saved = true;
             kv_cache_slot_note_store(slot, cold_store_len);
             suppressed_continued_last = -1;
@@ -15760,7 +15807,7 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
     if (!thinking_live_continuation) thinking_live_clear(s, slot);
     ds4_session_set_progress(slot->session, NULL, NULL);
     ds4_session_set_display_progress(slot->session, NULL, NULL);
-    if (!multimodal) kv_cache_maybe_store_continued(s, slot);
+    if (!multimodal) kv_cache_maybe_store_continued(s, slot, &j->req);
     /* The rate the operator reads. `t0` is set at the prefill start (15551 in this
      * function), after the disk load, so this window is prefill work and not request
      * queueing: `new` is what the engine actually processed and `cached` is what came
@@ -15782,8 +15829,8 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
                    prefilled, cached);
     }
     if (cold_store_len == prompt_for_sync->len) {
-        if (!multimodal && kv_cache_store_live_prefix(s, slot, prompt_for_sync,
-                                       cold_store_len, "cold", false)) {
+        if (!multimodal && kv_cache_store_rung(s, slot, &j->req, prompt_for_sync,
+                                               cold_store_len, "cold")) {
             cold_saved = true;
             kv_cache_slot_note_store(slot, cold_store_len);
             suppressed_continued_last = -1;
@@ -15916,7 +15963,7 @@ decode_again:
             dsml_tracker.decode : DSML_DECODE_OUTSIDE;
         const bool in_tool_call = dsml_decode_state_is_tool(dsml_state);
         if (!(j->req.kind == REQ_CHAT && j->req.has_tools && (saw_tool_start || in_tool_call))) {
-            if (!multimodal) kv_cache_maybe_store_continued(s, slot);
+            if (!multimodal) kv_cache_maybe_store_continued(s, slot, &j->req);
         }
         float temperature = j->req.sampling.temperature;
         int top_k = j->req.sampling.top_k;
@@ -24961,6 +25008,24 @@ static void test_kv_cache_continued_uses_aligned_frontiers(void) {
     kc.continued_last_store_tokens = 20480;
     TEST_ASSERT(kv_cache_continued_store_target(&kc, 29999) == 0);
     TEST_ASSERT(kv_cache_continued_store_target(&kc, 30000) == 30000);
+
+    /* The rule that makes the ladder fire at all in the case that matters. A prefill reports
+     * its position at chunk boundaries, so a run that resumed from a checkpoint at 219,836
+     * tokens with an 8,192-token chunk never lands on a multiple of 65,536 -- under the old
+     * `live % step == 0` rule that request wrote no rung ever, which is most of them because
+     * resuming from a checkpoint is normal (measured on the live log: 7 ladder writes across a
+     * day of deep prefills). The rung is the deepest boundary already passed, and it is never
+     * written twice. */
+    kc.opt.continued_interval_tokens = 65536;
+    kc.opt.boundary_align_tokens = 2048;
+    kc.continued_last_store_tokens = 0;
+    TEST_ASSERT(kv_cache_continued_store_target(&kc, 219836) == 196608);
+    TEST_ASSERT(kv_cache_continued_store_target(&kc, 226000) == 196608);
+    kc.continued_last_store_tokens = 196608;
+    TEST_ASSERT(kv_cache_continued_store_target(&kc, 226000) == 0);
+    TEST_ASSERT(kv_cache_continued_store_target(&kc, 262144) == 262144);
+    kc.continued_last_store_tokens = 0;
+    TEST_ASSERT(kv_cache_continued_store_target(&kc, 65535) == 0);
 }
 
 static void test_kv_cache_cold_store_suppresses_duplicate_continued_boundary(void) {

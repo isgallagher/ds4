@@ -1244,7 +1244,7 @@ index 7ffb74f..bf666ab 100644
      return 0;
  }
 diff --git a/ds4_kvstore.c b/ds4_kvstore.c
-index d9d3311..94ff9c7 100644
+index d9d3311..1271491 100644
 --- a/ds4_kvstore.c
 +++ b/ds4_kvstore.c
 @@ -25,7 +25,7 @@
@@ -1296,7 +1296,18 @@ index d9d3311..94ff9c7 100644
      return DS4_KVSTORE_REASON_UNKNOWN;
  }
  
-@@ -327,6 +325,91 @@ void ds4_kvstore_sha1_bytes_hex(const void *ptr, size_t len, char out[41]) {
+@@ -188,6 +186,10 @@ const char *ds4_kvstore_key_kind(uint8_t ext_flags) {
+     return "token-text";
+ }
+ 
++bool ds4_kvstore_key_is_client_replay(uint8_t ext_flags) {
++    return strcmp(ds4_kvstore_key_kind(ext_flags), "token-text") != 0;
++}
++
+ void ds4_kvstore_le_put32(uint8_t *p, uint32_t v) {
+     p[0] = (uint8_t)v;
+     p[1] = (uint8_t)(v >> 8);
+@@ -327,6 +329,91 @@ void ds4_kvstore_sha1_bytes_hex(const void *ptr, size_t len, char out[41]) {
      hex20(digest, out);
  }
  
@@ -1388,7 +1399,7 @@ index d9d3311..94ff9c7 100644
  bool ds4_kvstore_sha_hex_name(const char *name, char sha[41]) {
      if (strlen(name) != 43 || strcmp(name + 40, ".kv")) return false;
      for (int i = 0; i < 40; i++) {
-@@ -371,6 +454,7 @@ static bool kv_mkdir_p(const char *path) {
+@@ -371,6 +458,7 @@ static bool kv_mkdir_p(const char *path) {
  
  void ds4_kvstore_entry_free(ds4_kvstore_entry *e) {
      free(e->path);
@@ -1396,7 +1407,7 @@ index d9d3311..94ff9c7 100644
      memset(e, 0, sizeof(*e));
  }
  
-@@ -414,22 +498,550 @@ void ds4_kvstore_fill_header(uint8_t h[DS4_KVSTORE_FIXED_HEADER],
+@@ -414,22 +502,550 @@ void ds4_kvstore_fill_header(uint8_t h[DS4_KVSTORE_FIXED_HEADER],
      kv_le_put64(h + 40, payload_bytes);
  }
  
@@ -1949,7 +1960,7 @@ index d9d3311..94ff9c7 100644
      e->ext_flags = h[6];
      e->model_id = h[7];
      e->tokens = ds4_kvstore_le_get32(h + 8);
-@@ -442,6 +1054,19 @@ bool ds4_kvstore_read_header(FILE *fp, ds4_kvstore_entry *e,
+@@ -442,6 +1058,19 @@ bool ds4_kvstore_read_header(FILE *fp, ds4_kvstore_entry *e,
      if (fread(tb, 1, sizeof(tb), fp) != sizeof(tb)) return false;
      *text_bytes = ds4_kvstore_le_get32(tb);
      e->text_bytes = *text_bytes;
@@ -1969,7 +1980,7 @@ index d9d3311..94ff9c7 100644
      return e->tokens != 0 && ds4_kvstore_quant_bits_supported(e->quant_bits);
  }
  
-@@ -455,7 +1080,9 @@ bool ds4_kvstore_read_entry_file(const char *path, const char sha[41],
+@@ -455,7 +1084,9 @@ bool ds4_kvstore_read_entry_file(const char *path, const char sha[41],
      if (!fp) return false;
      ds4_kvstore_entry e = {0};
      uint32_t text_bytes = 0;
@@ -1980,7 +1991,7 @@ index d9d3311..94ff9c7 100644
      fclose(fp);
      if (!ok) return false;
      const uint64_t fixed = DS4_KVSTORE_FIXED_HEADER + 4ull;
-@@ -466,16 +1093,51 @@ bool ds4_kvstore_read_entry_file(const char *path, const char sha[41],
+@@ -466,16 +1097,51 @@ bool ds4_kvstore_read_entry_file(const char *path, const char sha[41],
      if ((uint64_t)st.st_size < expected) return false;
      memcpy(e.sha, sha, 41);
      e.path = kv_xstrdup(path);
@@ -2034,7 +2045,7 @@ index d9d3311..94ff9c7 100644
      struct dirent *de;
      while ((de = readdir(d)) != NULL) {
          char sha[41];
-@@ -486,9 +1148,21 @@ static void kv_cache_refresh(ds4_kvstore *kc) {
+@@ -486,9 +1152,21 @@ static void kv_cache_refresh(ds4_kvstore *kc) {
          free(path);
      }
      closedir(d);
@@ -2056,7 +2067,7 @@ index d9d3311..94ff9c7 100644
      FILE *fp = fopen(path, "r+b");
      if (!fp) return false;
      ds4_kvstore_entry e = {0};
-@@ -500,6 +1174,13 @@ bool ds4_kvstore_touch_file(const char *path, uint32_t hits) {
+@@ -500,6 +1178,13 @@ bool ds4_kvstore_touch_file(const char *path, uint32_t hits) {
          ds4_kvstore_fill_header(h, e.model_id, e.quant_bits, e.reason, e.ext_flags,
                                  e.tokens, hits, e.ctx_size,
                                  e.created_at, now, e.payload_bytes);
@@ -2070,7 +2081,7 @@ index d9d3311..94ff9c7 100644
          ok = fseek(fp, 0, SEEK_SET) == 0 &&
               fwrite(h, 1, sizeof(h), fp) == sizeof(h);
      }
-@@ -507,113 +1188,335 @@ bool ds4_kvstore_touch_file(const char *path, uint32_t hits) {
+@@ -507,113 +1192,345 @@ bool ds4_kvstore_touch_file(const char *path, uint32_t hits) {
      return ok;
  }
  
@@ -2325,7 +2336,7 @@ index d9d3311..94ff9c7 100644
 +    if (!d) return 0;
 +    int removed = 0, kept = 0, would = 0;
 +    int n_short = 0, n_magic = 0, n_version = 0, n_abi = 0, n_frame = 0, n_index = 0;
-+    int n_segment = 0, n_orphan = 0;
++    int n_segment = 0, n_orphan = 0, n_kind = 0;
 +    struct dirent *de;
 +    uint8_t h[DS4_KVSTORE_FIXED_HEADER];
 +
@@ -2374,6 +2385,16 @@ index d9d3311..94ff9c7 100644
 +        else if (h[20] != (uint8_t)KV_CACHE_PAYLOAD_ABI) { why = "payload-abi"; n_abi++; }
 +        else if (((uint32_t)h[21] | ((uint32_t)h[22] << 8) | ((uint32_t)h[23] << 16)) !=
 +                 (kc->frame_id & 0xffffffu)) { why = "frame"; n_frame++; }
++        /* The single-kind rule, removal half (docs §21, owner ruling 2026-12-14: the old
++         * kind is decommissioned, not merely ignored).  A checkpoint keyed by the server's
++         * own decode cannot serve a restore -- the search does not offer it -- and it holds
++         * bytes the one kind needs: measured on the live 512k store, 66 such manifests held
++         * 84 row ranges and 66 state segments nothing else named, 13.54 GiB of a 240 GiB
++         * store.  Deciding it here, at startup, is the same rule that already removes a
++         * header this build can never load, and pass two below is what frees its segments: a
++         * manifest judged here contributes no names, so a segment no surviving checkpoint
++         * names is unlinked by the orphan rule and a segment a frontier also names stays. */
++        else if (!ds4_kvstore_key_is_client_replay(h[6])) { why = "retired-key-kind"; n_kind++; }
 +        ds4_kvstore_entry e = {0};
 +        /* Only a manifest is read further: it is the one envelope that names other
 +         * files, and pass two needs those names.  A version-2 checkpoint's body is
@@ -2456,14 +2477,14 @@ index d9d3311..94ff9c7 100644
 +    free(segs);
 +    free(names);
 +    kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
-+            "%s: kv cache sweep dir=%s mode=%s version=%u payload_abi=%u frame=%06x removed=%d would_remove=%d kept=%d segments=%d orphan_segments=%d freed=%llu bytes (%.2f GiB) (unreadable=%d bad-magic=%d version=%d payload-abi=%d frame=%d index=%d)",
++            "%s: kv cache sweep dir=%s mode=%s version=%u payload_abi=%u frame=%06x removed=%d would_remove=%d kept=%d segments=%d orphan_segments=%d freed=%llu bytes (%.2f GiB) (unreadable=%d bad-magic=%d version=%d payload-abi=%d frame=%d index=%d retired-key-kind=%d)",
 +            kv_log_name(kc), kc->dir, kc->sweep_enforce ? "enforce" : "report-only",
 +            (unsigned)DS4_KVSTORE_VERSION_MANIFEST,
 +            (unsigned)KV_CACHE_PAYLOAD_ABI, (unsigned)(kc->frame_id & 0xffffffu), removed, would, kept,
 +            n_segment, n_orphan,
 +            (unsigned long long)*freed,
 +            (double)*freed / (1024.0 * 1024.0 * 1024.0),
-+            n_short, n_magic, n_version, n_abi, n_frame, n_index);
++            n_short, n_magic, n_version, n_abi, n_frame, n_index, n_kind);
 +    return removed;
  }
  
@@ -2473,7 +2494,7 @@ index d9d3311..94ff9c7 100644
                        const char *log_name,
                        void (*log)(void *ud, ds4_kvstore_log_type type, const char *msg),
                        void *log_ud) {
-@@ -632,21 +1535,30 @@ bool ds4_kvstore_open(ds4_kvstore *kc, const char *dir, uint64_t budget_mb,
+@@ -632,21 +1549,30 @@ bool ds4_kvstore_open(ds4_kvstore *kc, const char *dir, uint64_t budget_mb,
      kc->dir = kv_xstrdup(dir);
      if (budget_mb == 0) budget_mb = DS4_KVSTORE_DEFAULT_MB;
      kc->budget_bytes = budget_mb * 1024ull * 1024ull;
@@ -2508,7 +2529,7 @@ index d9d3311..94ff9c7 100644
      return true;
  }
  
-@@ -676,6 +1588,25 @@ bool ds4_kvstore_byte_prefix_match(const char *text, size_t text_len,
+@@ -676,6 +1602,25 @@ bool ds4_kvstore_byte_prefix_match(const char *text, size_t text_len,
             (prefix_len == 0 || memcmp(text, prefix, prefix_len) == 0);
  }
  
@@ -2534,7 +2555,7 @@ index d9d3311..94ff9c7 100644
  void ds4_kvstore_tokens_copy_prefix(ds4_tokens *dst, const ds4_tokens *src, int n) {
      dst->len = 0;
      if (!src) return;
-@@ -703,6 +1634,79 @@ void ds4_kvstore_build_prompt_from_exact_prefix_and_text_suffix(
+@@ -703,6 +1648,79 @@ void ds4_kvstore_build_prompt_from_exact_prefix_and_text_suffix(
      ds4_tokens_free(&suffix);
  }
  
@@ -2614,7 +2635,7 @@ index d9d3311..94ff9c7 100644
  int ds4_kvstore_store_len(const ds4_kvstore *kc, int tokens) {
      const int trim = kc->opt.boundary_trim_tokens;
      const int align = kc->opt.boundary_align_tokens;
-@@ -850,12 +1854,14 @@ static bool kv_cache_existing_compatible(ds4_kvstore *kc, const char *path,
+@@ -850,12 +1868,14 @@ static bool kv_cache_existing_compatible(ds4_kvstore *kc, const char *path,
                                           const char sha[41],
                                           const char *text, size_t text_len,
                                           int model_id, int quant_bits, int ctx_size) {
@@ -2631,7 +2652,7 @@ index d9d3311..94ff9c7 100644
                        e.ctx_size <= (uint32_t)ctx_size &&
                        kv_cache_file_text_matches(path, sha, text, text_len);
      ds4_kvstore_entry_free(&e);
-@@ -913,9 +1919,22 @@ static void kv_cache_rewrite_trailer(ds4_kvstore *kc, const char *path,
+@@ -913,9 +1933,22 @@ static void kv_cache_rewrite_trailer(ds4_kvstore *kc, const char *path,
              uint8_t h[DS4_KVSTORE_FIXED_HEADER];
              uint64_t now = (uint64_t)time(NULL);
              ds4_kvstore_fill_header(h, hdr.model_id, hdr.quant_bits, hdr.reason,
@@ -2655,7 +2676,7 @@ index d9d3311..94ff9c7 100644
              ok = fseeko(fp, 0, SEEK_SET) == 0 &&
                   fwrite(h, 1, sizeof(h), fp) == sizeof(h) &&
                   fflush(fp) == 0;
-@@ -926,36 +1945,746 @@ static void kv_cache_rewrite_trailer(ds4_kvstore *kc, const char *path,
+@@ -926,34 +1959,772 @@ static void kv_cache_rewrite_trailer(ds4_kvstore *kc, const char *path,
      (void)ok;
  }
  
@@ -2782,8 +2803,6 @@ index d9d3311..94ff9c7 100644
  
 -    char save_err[160] = {0};
 -    const ds4_tokens *live_tokens = ds4_session_tokens(session);
--    if (!live_tokens ||
--        live_tokens->len != store_tokens.len ||
 +/* Sessions, not servers: a checkpoint is a frontier for one conversation, so a
 + * box that serves N resident sessions needs room for N of them. Read 0 as 1 so
 + * a store opened without the field keeps the single-session figures exactly. */
@@ -3039,6 +3058,23 @@ index d9d3311..94ff9c7 100644
 +                                            size_t err_len) {
 +    if (!kc->enabled) return false;
 +    if (!tokens || store_len < kc->opt.min_tokens) return false;
++    /* The single-kind rule, write half (docs §21): a checkpoint is keyed by the text
++     * the client replays.  A caller that supplies no key text is asking to store the
++     * retired kind -- the server's own decode of the tokens in memory -- and that key
++     * is what the two-kind failure came from: an aligned head written every
++     * `--kv-cache-continued-interval-tokens` cost 19.6 s and 8.5 GiB to write (measured
++     * 2026-12-13 21:53:25, tokens=262144), shared no range with the frontier of the
++     * same conversation, and was the first thing the retire rule deleted.  Refusing
++     * here stops every writer of that kind at once -- the continued ladder, the cold
++     * first-prompt save, and the evict/shutdown fallback -- and names the one that
++     * still asks. */
++    if (!(cache_text_override && cache_text_override[0])) {
++        kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
++                "%s: kv cache store refused tokens=%d reason=%s key=token-text "
++                "because the retired key kind is not written (docs §21)",
++                kv_log_name(kc), store_len, reason ? reason : "unknown");
++        return false;
++    }
 +    if (segment_tokens == 0u) segment_tokens = DS4_KVSTORE_SEGMENT_TOKENS;
 +    if (segment_tokens % 4u != 0u) {
 +        if (err_len) snprintf(err, err_len, "segment size %u is not on the 4-token block",
@@ -3411,6 +3447,17 @@ index d9d3311..94ff9c7 100644
 +                                        size_t err_len) {
 +    if (!kc->enabled) return false;
 +    if (!tokens || store_len < kc->opt.min_tokens) return false;
++    /* The same write half of the single-kind rule as ds4_kvstore_store_live_prefix_segments
++     * (docs §21): no key text means the retired kind, and the retired kind is not written.
++     * This is also what makes ds4_kvstore_maybe_store_continued above unable to produce a
++     * checkpoint, whatever its caller does. */
++    if (!(cache_text_override && cache_text_override[0])) {
++        kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
++                "%s: kv cache store refused tokens=%d reason=%s key=token-text "
++                "because the retired key kind is not written (docs §21)",
++                kv_log_name(kc), store_len, reason ? reason : "unknown");
++        return false;
++    }
 +    const int original_len = tokens->len;
 +
 +    ds4_tokens store_tokens = {0};
@@ -3425,12 +3472,10 @@ index d9d3311..94ff9c7 100644
 +
 +    char save_err[160] = {0};
 +    const ds4_tokens *live_tokens = ds4_session_tokens(session);
-+    if (!live_tokens ||
-+        live_tokens->len != store_tokens.len ||
+     if (!live_tokens ||
+         live_tokens->len != store_tokens.len ||
          !ds4_tokens_starts_with(live_tokens, &store_tokens))
-     {
-         kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
-@@ -1000,9 +2729,32 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
+@@ -1000,9 +2771,32 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
      char *path = ds4_kvstore_path_for_sha(kc, sha);
      const uint8_t reason_code = ds4_kvstore_reason_code(reason);
  
@@ -3464,7 +3509,7 @@ index d9d3311..94ff9c7 100644
          kv_cache_rewrite_trailer(kc, path, text, hooks);
          free(text);
          free(path);
-@@ -1010,6 +2762,30 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
+@@ -1010,6 +2804,30 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
          return true;
      }
  
@@ -3495,7 +3540,7 @@ index d9d3311..94ff9c7 100644
      ds4_session_payload_file staged = {0};
      if (ds4_session_stage_payload(session, &staged,
                                    save_err, sizeof(save_err)) != 0) {
-@@ -1053,9 +2829,47 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
+@@ -1053,9 +2871,47 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
          .model_id = (uint8_t)model_id,
          .quant_bits = (uint8_t)quant_bits,
          .ctx_size = (uint32_t)ds4_session_ctx(session),
@@ -3545,7 +3590,7 @@ index d9d3311..94ff9c7 100644
  
      kv_buf tmpb = {0};
      kv_buf_printf(&tmpb, "%s.tmp.%ld", path, (long)getpid());
-@@ -1078,12 +2892,14 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
+@@ -1078,12 +2934,14 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
      const uint64_t now = (uint64_t)time(NULL);
      uint8_t h[DS4_KVSTORE_FIXED_HEADER];
      uint8_t ext_flags = trailer_est_bytes > 0 && hooks ? hooks->ext_flag : 0;
@@ -3560,7 +3605,7 @@ index d9d3311..94ff9c7 100644
      uint8_t tb[4];
      ds4_kvstore_le_put32(tb, (uint32_t)text_len);
      uint64_t trailer_bytes = 0;
-@@ -1110,6 +2926,9 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
+@@ -1110,6 +2968,9 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
          final_size_over_budget = true;
          ok = false;
      }
@@ -3570,7 +3615,7 @@ index d9d3311..94ff9c7 100644
      if (ok && rename(tmp, path) != 0) {
          saved_errno = errno;
          ok = false;
-@@ -1193,31 +3012,102 @@ bool ds4_kvstore_maybe_store_continued(ds4_kvstore *kc,
+@@ -1193,31 +3054,113 @@ bool ds4_kvstore_maybe_store_continued(ds4_kvstore *kc,
      return false;
  }
  
@@ -3644,6 +3689,17 @@ index d9d3311..94ff9c7 100644
 +         * costs one of the caller's four attempts. The measured population in the live
 +         * 512k store: 2,922 manifests, 2,810 of them in this state. */
 +        if (e->version == DS4_KVSTORE_VERSION_MANIFEST && !e->state_sha[0]) continue;
++        /* The single-kind rule, read half (docs §21, owner ruling 2026-12-14): a restore
++         * is served only by a checkpoint keyed by the text the client replays.  The
++         * search is a byte-prefix match on the stored key text, so it never asked which
++         * kind it was hitting -- which is how a retired-kind head could win a restore and
++         * hand back a shallower resume than the conversation's own frontier.  Measured on
++         * the live 512k store 2026-12-14: 66 of 2,731 manifests are of the retired kind
++         * and they hold 13.54 GiB nothing else names (84 ranges + 66 state segments),
++         * while sharing 106 GiB of ranges with the frontier of the same conversations.
++         * Those 66 files stay on disk (C11: a request never destroys a checkpoint) and
++         * leave through the budget like anything else nothing asks for. */
++        if (!ds4_kvstore_key_is_client_replay(e->ext_flags)) continue;
 +        cand[n++] = (kv_text_candidate){ e->text_bytes, i };
 +    }
 +    qsort(cand, (size_t)n, sizeof(cand[0]), kv_text_candidate_cmp);
@@ -3685,7 +3741,7 @@ index d9d3311..94ff9c7 100644
  int ds4_kvstore_try_load_text(ds4_kvstore *kc,
                                ds4_engine *engine,
                                ds4_session *session,
-@@ -1226,6 +3116,94 @@ int ds4_kvstore_try_load_text(ds4_kvstore *kc,
+@@ -1226,6 +3169,94 @@ int ds4_kvstore_try_load_text(ds4_kvstore *kc,
                                ds4_kvstore_load_result *result,
                                const ds4_kvstore_trailer_hooks *hooks,
                                bool responses_protocol) {
@@ -3780,7 +3836,7 @@ index d9d3311..94ff9c7 100644
      if (result) memset(result, 0, sizeof(*result));
      if (effective_prompt) effective_prompt->len = 0;
      if (!kc->enabled || !prompt_text) return 0;
-@@ -1233,8 +3211,9 @@ int ds4_kvstore_try_load_text(ds4_kvstore *kc,
+@@ -1233,8 +3264,9 @@ int ds4_kvstore_try_load_text(ds4_kvstore *kc,
      if (!ds4_kvstore_quant_bits_supported(quant_bits)) return 0;
      const int model_id = ds4_engine_model_id(engine);
      const size_t prompt_bytes = strlen(prompt_text);
@@ -3792,7 +3848,7 @@ index d9d3311..94ff9c7 100644
      if (idx < 0) return 0;
  
      ds4_kvstore_entry e = kc->entry[idx];
-@@ -1242,13 +3221,30 @@ int ds4_kvstore_try_load_text(ds4_kvstore *kc,
+@@ -1242,13 +3274,30 @@ int ds4_kvstore_try_load_text(ds4_kvstore *kc,
      const double load_t0 = kv_now_sec();
      FILE *fp = fopen(path, "rb");
      if (!fp) {
@@ -3825,7 +3881,7 @@ index d9d3311..94ff9c7 100644
      char *cached_text = NULL;
      if (header_ok) {
          if (hdr.model_id != (uint8_t)model_id) {
-@@ -1259,7 +3255,10 @@ int ds4_kvstore_try_load_text(ds4_kvstore *kc,
+@@ -1259,7 +3308,10 @@ int ds4_kvstore_try_load_text(ds4_kvstore *kc,
              fail_reason = "cached text is longer than prompt";
          } else {
              cached_text = kv_xmalloc((size_t)text_bytes + 1);
@@ -3837,7 +3893,7 @@ index d9d3311..94ff9c7 100644
                  header_ok = false;
                  fail_reason = "truncated cached text";
              } else {
-@@ -1279,8 +3278,54 @@ int ds4_kvstore_try_load_text(ds4_kvstore *kc,
+@@ -1279,8 +3331,54 @@ int ds4_kvstore_try_load_text(ds4_kvstore *kc,
      }
      char err[160] = {0};
      int loaded = 0;
@@ -3894,7 +3950,7 @@ index d9d3311..94ff9c7 100644
      {
          const ds4_tokens *loaded_tokens = ds4_session_tokens(session);
          if (loaded_tokens && loaded_tokens->len == (int)hdr.tokens) {
-@@ -1290,16 +3335,57 @@ int ds4_kvstore_try_load_text(ds4_kvstore *kc,
+@@ -1290,16 +3388,57 @@ int ds4_kvstore_try_load_text(ds4_kvstore *kc,
                   * the exact token history stored in the payload.  Build the
                   * prompt from that exact history and tokenize only the text
                   * suffix after the byte prefix. */
@@ -3956,7 +4012,7 @@ index d9d3311..94ff9c7 100644
              kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
                      "%s: kv cache discarded corrupt text-prefix payload%s%s %s",
                      kv_log_name(kc),
-@@ -1340,8 +3426,30 @@ int ds4_kvstore_try_load_text(ds4_kvstore *kc,
+@@ -1340,8 +3479,30 @@ int ds4_kvstore_try_load_text(ds4_kvstore *kc,
              result->path = kv_xstrdup(path);
          }
      }
@@ -3988,7 +4044,7 @@ index d9d3311..94ff9c7 100644
  }
  
 diff --git a/ds4_kvstore.h b/ds4_kvstore.h
-index a80e45b..c32b6e0 100644
+index a80e45b..111b0ca 100644
 --- a/ds4_kvstore.h
 +++ b/ds4_kvstore.h
 @@ -9,13 +9,43 @@
@@ -4261,7 +4317,7 @@ index a80e45b..c32b6e0 100644
  } ds4_kvstore_trailer_hooks;
  
  typedef struct {
-@@ -104,6 +288,10 @@ typedef struct {
+@@ -104,14 +288,25 @@ typedef struct {
      uint8_t ext_flags;
      double load_ms;
      char *path;
@@ -4272,8 +4328,15 @@ index a80e45b..c32b6e0 100644
  } ds4_kvstore_load_result;
  
  ds4_kvstore_options ds4_kvstore_default_options(void);
-@@ -111,7 +299,7 @@ uint8_t ds4_kvstore_reason_code(const char *reason);
+ uint8_t ds4_kvstore_reason_code(const char *reason);
  const char *ds4_kvstore_key_kind(uint8_t ext_flags);
++/* The single-kind rule (docs/KV_CHECKPOINT_FORMAT.md §21, owner ruling 2026-12-14):
++ * a checkpoint is keyed by the text the client replays, and that is what its header
++ * says.  True for the visible-transcript and thinking-visible keys, false for the
++ * retired kind (the server's own decode of the tokens it holds, logged as
++ * `key=token-text`).  The store refuses to write the retired kind and the disk
++ * search refuses to return it, so a restore can only ever land on the one kind. */
++bool ds4_kvstore_key_is_client_replay(uint8_t ext_flags);
  
  bool ds4_kvstore_open(ds4_kvstore *kc, const char *dir, uint64_t budget_mb,
 -                      bool reject_different_quant, ds4_kvstore_options opt,
@@ -4281,7 +4344,7 @@ index a80e45b..c32b6e0 100644
                        const char *log_name,
                        void (*log)(void *ud, ds4_kvstore_log_type type, const char *msg),
                        void *log_ud);
-@@ -124,12 +312,30 @@ char *ds4_kvstore_render_tokens_text(ds4_engine *engine,
+@@ -124,12 +319,30 @@ char *ds4_kvstore_render_tokens_text(ds4_engine *engine,
                                       size_t *out_len);
  bool ds4_kvstore_byte_prefix_match(const char *text, size_t text_len,
                                     const char *prefix, size_t prefix_len);
@@ -4312,7 +4375,7 @@ index a80e45b..c32b6e0 100644
  
  int ds4_kvstore_store_len(const ds4_kvstore *kc, int tokens);
  int ds4_kvstore_chat_anchor_pos(const ds4_kvstore *kc,
-@@ -158,6 +364,31 @@ void ds4_kvstore_evict(ds4_kvstore *kc, const ds4_tokens *live,
+@@ -158,6 +371,31 @@ void ds4_kvstore_evict(ds4_kvstore *kc, const ds4_tokens *live,
                         const ds4_kvstore_eviction_context *incoming);
  int ds4_kvstore_find_text_prefix(ds4_kvstore *kc, const char *prompt_text,
                                   int model_id, int quant_bits, int ctx_size);
@@ -4344,7 +4407,7 @@ index a80e45b..c32b6e0 100644
  
  bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
                                          ds4_engine *engine,
-@@ -194,6 +425,17 @@ int ds4_kvstore_try_load_text(ds4_kvstore *kc,
+@@ -194,6 +432,17 @@ int ds4_kvstore_try_load_text(ds4_kvstore *kc,
                                ds4_kvstore_load_result *result,
                                const ds4_kvstore_trailer_hooks *hooks,
                                bool responses_protocol);
@@ -4362,7 +4425,7 @@ index a80e45b..c32b6e0 100644
  void ds4_kvstore_load_result_free(ds4_kvstore_load_result *result);
  
  bool ds4_kvstore_read_header(FILE *fp, ds4_kvstore_entry *e,
-@@ -209,6 +451,22 @@ void ds4_kvstore_fill_header(uint8_t h[DS4_KVSTORE_FIXED_HEADER],
+@@ -209,6 +458,22 @@ void ds4_kvstore_fill_header(uint8_t h[DS4_KVSTORE_FIXED_HEADER],
  bool ds4_kvstore_touch_file(const char *path, uint32_t hits);
  bool ds4_kvstore_sha_hex_name(const char *name, char sha[41]);
  void ds4_kvstore_sha1_bytes_hex(const void *ptr, size_t len, char out[41]);
@@ -4459,7 +4522,7 @@ index a2161dc..5014ea6 100644
          id<MTLLibrary> library = [g_device newLibraryWithSource:source options:options error:&error];
          if (!library) {
 diff --git a/ds4_server.c b/ds4_server.c
-index 9f5d0b6..06fcab3 100644
+index 9f5d0b6..2c4cb17 100644
 --- a/ds4_server.c
 +++ b/ds4_server.c
 @@ -3,6 +3,7 @@
@@ -10620,7 +10683,21 @@ index 9f5d0b6..06fcab3 100644
  static void test_exact_dsml_tool_replay_can_be_disabled(void) {
      const char *dsml =
          "\n\n<｜DSML｜tool_calls>\n"
-@@ -21858,8 +25068,14 @@ static void test_kv_cache_lookup_uses_longest_text_prefix(void) {
+@@ -21830,7 +25040,12 @@ static void test_kv_text_stub_file_model(const char *dir, const char *text,
+     }
+ 
+     uint8_t h[KV_CACHE_FIXED_HEADER];
+-    ds4_kvstore_fill_header(h, model_id, 2, reason, 0, tokens, 0,
++    /* The visible bit is not decoration: since the single-kind ruling (docs §21, 2026-12-14)
++     * it is what makes a checkpoint findable by a restore, and a stub without it would model
++     * the retired kind -- which the search now passes over. The retired kind is proven where
++     * it belongs, in the store fixture (test_kvstore_near_tail: the fork walk, the sweep). */
++    ds4_kvstore_fill_header(h, model_id, 2, reason, DS4_KVSTORE_EXT_RESPONSES_VISIBLE,
++                            tokens, 0,
+                             32768, 100, 100, payload_bytes);
+     uint8_t text_len[4];
+     le_put32(text_len, (uint32_t)strlen(text));
+@@ -21858,8 +25073,14 @@ static void test_kv_cache_lookup_uses_longest_text_prefix(void) {
  
      const char *short_text = "transcript prefix";
      const char *long_text = "transcript prefix with sampled token bytes";
@@ -10635,7 +10712,7 @@ index 9f5d0b6..06fcab3 100644
  
      kv_disk_cache kc = {0};
      kc.enabled = true;
-@@ -21873,20 +25089,19 @@ static void test_kv_cache_lookup_uses_longest_text_prefix(void) {
+@@ -21873,20 +25094,19 @@ static void test_kv_cache_lookup_uses_longest_text_prefix(void) {
      TEST_ASSERT(idx >= 0 && kc.entry[idx].tokens == 768);
      TEST_ASSERT(idx >= 0 && kc.entry[idx].text_bytes == strlen(long_text));
      TEST_ASSERT(kv_cache_find_text_prefix(&kc, "transcript prefiX", 2, 32768) < 0);
@@ -10667,7 +10744,7 @@ index 9f5d0b6..06fcab3 100644
      rmdir(dir);
  }
  
-@@ -22098,6 +25313,433 @@ static void test_kv_tool_map_restores_before_prompt_render(void) {
+@@ -22098,6 +25318,433 @@ static void test_kv_tool_map_restores_before_prompt_render(void) {
      rmdir(dir);
  }
  
@@ -11101,7 +11178,7 @@ index 9f5d0b6..06fcab3 100644
  static void test_kv_cache_eviction_values_fresh_snapshots(void) {
      char tmpl[] = "/tmp/ds4-kv-evict-test.XXXXXX";
      char *dir = mkdtemp(tmpl);
-@@ -22134,7 +25776,12 @@ static void test_kv_cache_eviction_values_fresh_snapshots(void) {
+@@ -22134,7 +25781,12 @@ static void test_kv_cache_eviction_values_fresh_snapshots(void) {
      rmdir(dir);
  }
  
@@ -11115,7 +11192,7 @@ index 9f5d0b6..06fcab3 100644
      char tmpl[] = "/tmp/ds4-kv-anchor-reason-test.XXXXXX";
      char *dir = mkdtemp(tmpl);
      TEST_ASSERT(dir != NULL);
-@@ -22143,7 +25790,7 @@ static void test_kv_cache_eviction_prefers_anchor_reason(void) {
+@@ -22143,7 +25795,7 @@ static void test_kv_cache_eviction_prefers_anchor_reason(void) {
      const char *anchor_sha = "1111111111111111111111111111111111111111";
      const char *continued_sha = "2222222222222222222222222222222222222222";
      uint64_t now = (uint64_t)time(NULL);
@@ -11124,7 +11201,7 @@ index 9f5d0b6..06fcab3 100644
      test_kv_stub_file(dir, continued_sha, KV_REASON_CONTINUED, 2048, 0, now, 2048);
  
      char anchor_name[44], continued_name[44];
-@@ -22159,8 +25806,8 @@ static void test_kv_cache_eviction_prefers_anchor_reason(void) {
+@@ -22159,8 +25811,8 @@ static void test_kv_cache_eviction_prefers_anchor_reason(void) {
      kc.budget_bytes = (KV_CACHE_FIXED_HEADER + 4u + 2048u) + 16u;
      kv_cache_evict(&kc, NULL, 0, NULL);
  
@@ -11135,7 +11212,7 @@ index 9f5d0b6..06fcab3 100644
  
      kv_cache_close(&kc);
      unlink(anchor_path);
-@@ -22228,7 +25875,12 @@ static void test_kv_cache_eviction_ignores_oversize_incoming(void) {
+@@ -22228,7 +25880,12 @@ static void test_kv_cache_eviction_ignores_oversize_incoming(void) {
      rmdir(dir);
  }
  
@@ -11149,7 +11226,7 @@ index 9f5d0b6..06fcab3 100644
      char tmpl[] = "/tmp/ds4-kv-prefix-evict-test.XXXXXX";
      char *dir = mkdtemp(tmpl);
      TEST_ASSERT(dir != NULL);
-@@ -22263,12 +25915,11 @@ static void test_kv_cache_eviction_prefers_superseded_continued_prefix(void) {
+@@ -22263,12 +25920,11 @@ static void test_kv_cache_eviction_prefers_superseded_continued_prefix(void) {
          .model_id = 0,
          .quant_bits = 2,
          .ctx_size = 32768,
@@ -11164,7 +11241,7 @@ index 9f5d0b6..06fcab3 100644
  
      kv_cache_close(&kc);
      unlink(continued_path);
-@@ -22278,7 +25929,11 @@ static void test_kv_cache_eviction_prefers_superseded_continued_prefix(void) {
+@@ -22278,7 +25934,11 @@ static void test_kv_cache_eviction_prefers_superseded_continued_prefix(void) {
      rmdir(dir);
  }
  
@@ -11177,7 +11254,7 @@ index 9f5d0b6..06fcab3 100644
      char tmpl[] = "/tmp/ds4-kv-prefix-ctx-test.XXXXXX";
      char *dir = mkdtemp(tmpl);
      TEST_ASSERT(dir != NULL);
-@@ -22313,7 +25968,6 @@ static void test_kv_cache_eviction_keeps_smaller_context_prefix(void) {
+@@ -22313,7 +25973,6 @@ static void test_kv_cache_eviction_keeps_smaller_context_prefix(void) {
          .model_id = 0,
          .quant_bits = 2,
          .ctx_size = 65536,
@@ -11185,7 +11262,7 @@ index 9f5d0b6..06fcab3 100644
      };
      kv_cache_evict(&kc, NULL, incoming_bytes, &incoming);
  
-@@ -22328,25 +25982,38 @@ static void test_kv_cache_eviction_keeps_smaller_context_prefix(void) {
+@@ -22328,25 +25987,38 @@ static void test_kv_cache_eviction_keeps_smaller_context_prefix(void) {
      rmdir(dir);
  }
  
@@ -11237,7 +11314,7 @@ index 9f5d0b6..06fcab3 100644
      char tmpl[] = "/tmp/ds4-kv-stale-hit-evict-test.XXXXXX";
      char *dir = mkdtemp(tmpl);
      TEST_ASSERT(dir != NULL);
-@@ -22355,8 +26022,8 @@ static void test_kv_cache_eviction_decayed_hits_tie_break_by_age(void) {
+@@ -22355,8 +26027,8 @@ static void test_kv_cache_eviction_decayed_hits_tie_break_by_age(void) {
      const char *old_sha = "1111111111111111111111111111111111111111";
      const char *new_sha = "2222222222222222222222222222222222222222";
      uint64_t now = (uint64_t)time(NULL);
@@ -11248,7 +11325,7 @@ index 9f5d0b6..06fcab3 100644
          : 1;
      test_kv_stub_file(dir, old_sha, KV_REASON_COLD, 2048, 15, stale, 2048);
      test_kv_stub_file(dir, new_sha, KV_REASON_COLD, 2048, 0, now, 2048);
-@@ -22758,6 +26425,47 @@ static void test_responses_inline_image_content(void) {
+@@ -22758,6 +26430,47 @@ static void test_responses_inline_image_content(void) {
      buf_free(&json);
  }
  
@@ -11296,7 +11373,7 @@ index 9f5d0b6..06fcab3 100644
  static void test_visible_image_key(void) {
      char markers[2][SERVER_IMAGE_MARKER_BYTES] = {"nonce_A", "nonce_B"};
      request req = {.image_count = 1, .image_markers = markers};
-@@ -22784,6 +26492,47 @@ static void test_visible_image_key(void) {
+@@ -22784,6 +26497,47 @@ static void test_visible_image_key(void) {
      free(a);
      TEST_ASSERT(visible_prompt_key(&req, "marker missing", &next) == NULL);
  
@@ -11344,7 +11421,7 @@ index 9f5d0b6..06fcab3 100644
      request glm = {.model_syntax = SERVER_MODEL_SYNTAX_GLM, .think_mode = DS4_THINK_HIGH,
                     .prompt_text = "<|user|>hello<|assistant|><think>"};
      char *visible = build_thinking_visible_text(&glm, " hello ");
-@@ -22848,48 +26597,61 @@ static void test_responses_tool_image_output(void) {
+@@ -22848,48 +26602,61 @@ static void test_responses_tool_image_output(void) {
  
  static void test_server_image_embedding_cache(void) {
      server_image_cache cache = {0};
@@ -11430,7 +11507,7 @@ index 9f5d0b6..06fcab3 100644
      TEST_ASSERT(cache.bytes == 0);
  
      /* V4.1 image rows are wider than the older 4096-dimensional encoders. */
-@@ -22897,9 +26659,10 @@ static void test_server_image_embedding_cache(void) {
+@@ -22897,9 +26664,10 @@ static void test_server_image_embedding_cache(void) {
      for (size_t i = 0; i < sizeof(wide) / sizeof(*wide); i++) wide[i] = (float)i;
      src.data = wide;
      src.token_count = 2;
@@ -11444,7 +11521,7 @@ index 9f5d0b6..06fcab3 100644
      TEST_ASSERT(found);
      if (found) {
          TEST_ASSERT(out.token_count == 2 && !memcmp(out.data, wide, sizeof(wide)));
-@@ -22908,6 +26671,115 @@ static void test_server_image_embedding_cache(void) {
+@@ -22908,6 +26676,115 @@ static void test_server_image_embedding_cache(void) {
      server_image_cache_clear(&cache);
  }
  
@@ -11560,7 +11637,7 @@ index 9f5d0b6..06fcab3 100644
  static void test_deepseek41_server_stream(void) {
      const char *raw = "Plan.</think>\n\n" DS41_TOOL_CALLS_START "\n"
          DS41_INVOKE_START " name=\"write\">\n"
-@@ -22995,7 +26867,10 @@ static void test_deepseek41_server_tools(void) {
+@@ -22995,7 +26872,10 @@ static void test_deepseek41_server_tools(void) {
      TEST_ASSERT(parse_messages(&json, &msgs));
      char *full = render_deepseek41_chat(&msgs, 0, NULL, DS4_THINK_HIGH, false);
      char *tail = render_deepseek41_chat(&msgs, 2, NULL, DS4_THINK_HIGH, true);
@@ -11571,7 +11648,7 @@ index 9f5d0b6..06fcab3 100644
      TEST_ASSERT(boundary && !strcmp(boundary, tail));
      TEST_ASSERT(strstr(tail, "</tool_result>\n\n<tool_result>"));
      TEST_ASSERT(strstr(tail, "<｜System｜>Continue<｜Assistant｜><think>"));
-@@ -23021,14 +26896,16 @@ static void test_deepseek41_anthropic_results(void) {
+@@ -23021,14 +26901,16 @@ static void test_deepseek41_anthropic_results(void) {
      char *old = render_deepseek_chat_prompt_text(&msgs, NULL, NULL, DS4_THINK_HIGH);
      char *full = render_deepseek41_chat(&msgs, 0, NULL, DS4_THINK_HIGH, false);
      char *tail = render_deepseek41_chat(&msgs, 2, NULL, DS4_THINK_HIGH, true);
@@ -11589,7 +11666,7 @@ index 9f5d0b6..06fcab3 100644
      TEST_ASSERT(!strcmp(source, msgs.v[2].content));
      char *unchanged = render_deepseek_chat_prompt_text(&msgs, NULL, NULL, DS4_THINK_HIGH);
      TEST_ASSERT(!strcmp(old, unchanged));
-@@ -23063,11 +26940,11 @@ static void test_deepseek41_live_result_order(void) {
+@@ -23063,11 +26945,11 @@ static void test_deepseek41_live_result_order(void) {
              "{\"role\":\"tool\",\"tool_call_id\":\"a\",\"content\":\"FIRST\"}]";
          chat_msgs msgs = {0};
          TEST_ASSERT(anthropic ? parse_anthropic_messages(&json, &msgs) : parse_messages(&json, &msgs));
@@ -11604,7 +11681,7 @@ index 9f5d0b6..06fcab3 100644
              "<tool_result>SECOND</tool_result><｜Assistant｜><think>"));
          live_tool_state_clear_locked(live);
          /* Rendered requests own their bytes even if the slot is replaced. */
-@@ -23080,7 +26957,358 @@ static void test_deepseek41_live_result_order(void) {
+@@ -23080,7 +26962,358 @@ static void test_deepseek41_live_result_order(void) {
      pthread_mutex_destroy(&s.tool_mu);
  }
  
@@ -11963,7 +12040,7 @@ index 9f5d0b6..06fcab3 100644
      test_deepseek41_server_stream();
      test_deepseek41_server_tools();
      test_deepseek41_anthropic_results();
-@@ -23089,20 +27317,29 @@ static void ds4_server_unit_tests_run(void) {
+@@ -23089,20 +27322,29 @@ static void ds4_server_unit_tests_run(void) {
      test_anthropic_tool_image_output();
      test_responses_tool_image_output();
      test_server_image_embedding_cache();
@@ -11994,7 +12071,7 @@ index 9f5d0b6..06fcab3 100644
      test_api_thinking_controls_parse();
      test_render_think_max_prompt_prefix();
      test_render_non_thinking_prompt_closes_think();
-@@ -23114,6 +27351,7 @@ static void ds4_server_unit_tests_run(void) {
+@@ -23114,6 +27356,7 @@ static void ds4_server_unit_tests_run(void) {
      test_render_qwen_chat_prompt_text();
      test_render_qwen_tool_round_trip();
      test_qwen_tool_visible_checkpoint_boundary();
@@ -12002,7 +12079,7 @@ index 9f5d0b6..06fcab3 100644
      test_qwen_decode_tracker_markers();
      test_parse_qwen_tool_call_message();
      test_qwen_literal_tool_end_in_argument();
-@@ -23189,7 +27427,10 @@ static void ds4_server_unit_tests_run(void) {
+@@ -23189,7 +27432,10 @@ static void ds4_server_unit_tests_run(void) {
      test_responses_live_tail_renders_tool_outputs_only();
      test_responses_tool_output_id_validation();
      test_responses_stateless_tool_replay_requires_reasoning();
@@ -12013,7 +12090,7 @@ index 9f5d0b6..06fcab3 100644
      test_exact_dsml_tool_replay_can_be_disabled();
      test_dsml_decode_state_separates_structure_and_payload();
      test_decode_tracker_split_parameter_close();
-@@ -23199,6 +27440,11 @@ static void ds4_server_unit_tests_run(void) {
+@@ -23199,6 +27445,11 @@ static void ds4_server_unit_tests_run(void) {
      test_tool_memory_max_ids_prunes_oldest();
      test_kv_tool_map_filters_by_dsml_text();
      test_kv_tool_map_restores_before_prompt_render();
@@ -12025,7 +12102,7 @@ index 9f5d0b6..06fcab3 100644
      test_thinking_checkpoint_canonical_matches_future_prompt();
      test_thinking_canonical_empty_content();
      test_thinking_canonical_multi_turn();
-@@ -23208,6 +27454,7 @@ static void ds4_server_unit_tests_run(void) {
+@@ -23208,6 +27459,7 @@ static void ds4_server_unit_tests_run(void) {
      test_http_image_paths_and_urls_are_rejected();
      test_anthropic_inline_image_content();
      test_responses_inline_image_content();
@@ -12033,7 +12110,7 @@ index 9f5d0b6..06fcab3 100644
      test_tool_separator_whitespace_is_not_content();
      test_dsml_prompt_escapes_tool_supplied_text();
      test_stop_list_parses_all_sequences();
-@@ -23244,13 +27491,13 @@ static void ds4_server_unit_tests_run(void) {
+@@ -23244,13 +27496,13 @@ static void ds4_server_unit_tests_run(void) {
      test_kv_cache_lookup_rejects_wrong_model();
      test_kv_cache_lookup_rejects_stale_payload_abi();
      test_kv_cache_eviction_values_fresh_snapshots();
@@ -12109,10 +12186,10 @@ index 2c2400b..5abb951 100644
  void raxStart(raxIterator *it, rax *rt);
 diff --git a/tests/test_kvstore_near_tail.c b/tests/test_kvstore_near_tail.c
 new file mode 100644
-index 0000000..a407329
+index 0000000..d00b27d
 --- /dev/null
 +++ b/tests/test_kvstore_near_tail.c
-@@ -0,0 +1,2112 @@
+@@ -0,0 +1,2233 @@
 +/* Actual supplementary kvstore regression. Tiny mock session payloads
 + * exercise file publication, eligibility and ownership, not model arithmetic. */
 +#include "ds4.h"
@@ -12650,6 +12727,19 @@ index 0000000..a407329
 +    assert(store_seg(&k, e, &shallow, "foo", 128));
 +    assert(save_rows_calls == 4 && save_state_calls == 1);
 +    assert(kv_file_count(dir) == 6);
++    /* The write half of the single-kind rule (docs §21), on the writer the server calls and
++     * immediately beside the call above that succeeds: the same session and depth with NO key
++     * text is the retired kind -- the server's own decode -- and it publishes nothing, no
++     * manifest and no segment. Owner ruling 2026-12-14: one checkpoint type. */
++    {
++        const int f0 = kv_file_count(dir);
++        char werr[160];
++        assert(!ds4_kvstore_store_live_prefix_segments(&k, e, &shallow, &shallow.tokens,
++                                                      shallow.tokens.len, "continued",
++                                                      NULL, 0, NULL, NULL, 128u,
++                                                      werr, sizeof(werr)));
++        assert(kv_file_count(dir) == f0);
++    }
 +    char *shallow_p = key_path(&k, "foo");
 +    kv_cache_refresh(&k);
 +    int si = entry_index(&k, shallow_p);
@@ -12805,7 +12895,82 @@ index 0000000..a407329
 +     * fixture removed: the store does not stat every segment on every scan, so it
 +     * charges what the index says and errs on the side of holding less, not more. */
 +    assert(sw.len == 2 && sw.bytes_held == dir_bytes(dir) + tail_bytes);
++
++    /* The single-kind rule, removal half (docs §21, owner ruling 2026-12-14: the old kind is
++     * decommissioned, not merely ignored). The startup sweep is what takes it out of the
++     * system: a manifest keyed by the server's own decode is judged the way a header this
++     * build can never load is judged, and pass two below reaps the segments no surviving
++     * manifest names -- while a range the frontier also names stays. Flip the shallower
++     * survivor's two key bits, because no writer can produce that kind any more. */
++    int flip = -1;
++    for (int i = 0; i < sw.len; i++)
++        if (flip < 0 || sw.entry[i].tokens < sw.entry[flip].tokens) flip = i;
++    assert(flip >= 0);
++    char flip_path[400];
++    snprintf(flip_path, sizeof(flip_path), "%s", sw.entry[flip].path);
++    const uint32_t flip_tokens = sw.entry[flip].tokens;
++    const ds4_kvstore_entry *keep_e = &sw.entry[flip == 0 ? 1 : 0];
++    /* Snapshot the survivor's names before the close: ds4_kvstore_close frees the inventory
++     * these pointers live in, and the check below runs after the next boot. */
++    int keep_row_count = keep_e->segment_count;
++    char keep_rows[64][DS4_KVSTORE_SEGMENT_NAME];
++    if (keep_row_count > 64) keep_row_count = 64;
++    for (int i = 0; i < keep_row_count; i++)
++        snprintf(keep_rows[i], DS4_KVSTORE_SEGMENT_NAME, "%s", keep_e->rows[i].name);
++    /* What the sweep owes the survivor: a segment the retired manifest named alone goes with
++     * it, and a segment the survivor also names stays. Counted against the files that exist
++     * now, because this fixture deliberately unlinks one range above (the billing case). */
++    int expect_gone = 1;                       /* the manifest itself */
++    {
++        const ds4_kvstore_entry *f = &sw.entry[flip];
++        char probe[400];
++        int named_by_keeper = 0;
++        if (f->state_sha[0]) {
++            for (int i = 0; i < keep_e->segment_count + 1; i++) {
++                const char *n = i < keep_e->segment_count ? keep_e->rows[i].name : keep_e->state_sha;
++                if (!strcmp(n, f->state_sha)) { named_by_keeper = 1; break; }
++            }
++            snprintf(probe, sizeof(probe), "%s/%s.kv", dir, f->state_sha);
++            if (!named_by_keeper && access(probe, F_OK) == 0) expect_gone++;
++        }
++        for (int j = 0; j < f->segment_count; j++) {
++            named_by_keeper = 0;
++            for (int i = 0; i < keep_e->segment_count; i++)
++                if (!strcmp(keep_e->rows[i].name, f->rows[j].name)) { named_by_keeper = 1; break; }
++            snprintf(probe, sizeof(probe), "%s/%s.kv", dir, f->rows[j].name);
++            if (!named_by_keeper && access(probe, F_OK) == 0) expect_gone++;
++        }
++    }
++    const int files_before = kv_file_count(dir);
++    {
++        FILE *rf = fopen(flip_path, "r+b");
++        assert(rf);
++        uint8_t hb = 0;
++        assert(fseek(rf, 6, SEEK_SET) == 0 && fread(&hb, 1, 1, rf) == 1);
++        hb = (uint8_t)(hb & ~(DS4_KVSTORE_EXT_RESPONSES_VISIBLE |
++                              DS4_KVSTORE_EXT_THINKING_VISIBLE));
++        assert(fseek(rf, 6, SEEK_SET) == 0 && fwrite(&hb, 1, 1, rf) == 1);
++        assert(!fclose(rf));
++    }
 +    ds4_kvstore_close(&sw);
++    sweep_log_reset();
++    ds4_kvstore kf = {0};
++    assert(ds4_kvstore_open(&kf, dir, 1024, true, o, "kvstore-seg", sweep_log, NULL));
++    assert(strstr(sweep_log_buf, "reason=retired-key-kind"));
++    assert(strstr(sweep_log_buf, "retired-key-kind=1"));
++    assert(access(flip_path, F_OK) != 0);
++    assert(kv_file_count(dir) == files_before - expect_gone);
++    kv_cache_refresh(&kf);
++    assert(kf.len == 1 && kf.entry[0].tokens != flip_tokens);
++    /* The frontier that stays is still whole: every segment it names that was on the disk
++     * before this boot is still there, so the removal took the retired head's own bytes and
++     * nothing else. */
++    for (int i = 0; i < keep_row_count; i++) {
++        char seg[400];
++        snprintf(seg, sizeof(seg), "%s/%s.kv", dir, keep_rows[i]);
++        assert(access(seg, F_OK) == 0 || !strcmp(seg, tail_path));   /* tail_path: the hole this fixture dug above */
++    }
++    ds4_kvstore_close(&kf);
 +
 +    /* A different frame is a different server, and the wipe reaches the segments.
 +     * The manifest goes on the frame rule; every file it named is then unclaimed,
@@ -13411,6 +13576,17 @@ index 0000000..a407329
 +    assert(strstr(r2, "unclaimed"));
 +    assert(!strstr(r2, "Inappropriate ioctl"));
 +    assert(!strstr(r2, "(Success)"));
++    /* Now the retired kind, on the writer that the continued ladder and the cold
++     * first-prompt save used to call: no key text means the server's own decode, and
++     * the store refuses it on both writers with a line that names the kind and the
++     * section (docs §21, owner ruling 2026-12-14 -- one checkpoint type). */
++    cap_log_n = 0;
++    cap_log[0] = '\0';
++    char err3[160];
++    assert(!ds4_kvstore_store_live_prefix_text(&k, e, &s, &s.tokens, s.tokens.len,
++               "continued", NULL, 0, NULL, NULL, err3, sizeof(err3)));
++    assert(strstr(cap_log, "kv cache store refused"));
++    assert(strstr(cap_log, "key=token-text"));
 +    ds4_kvstore_close(&k);
 +    DIR *d = opendir(dir);
 +    assert(d);
@@ -13505,6 +13681,28 @@ index 0000000..a407329
 +    kv_cache_refresh(&k);
 +    assert(k.len==3);
 +    for(int i=0;i<k.len;i++)assert(!access(k.entry[i].path,F_OK));
++    /* The single-kind rule, read half (docs §21, owner ruling 2026-12-14: the old kind is
++     * decommissioned). A checkpoint keyed by the server's own decode carries neither visible
++     * bit in header byte 6, and it is not a candidate even when its text is the longest byte
++     * prefix of the prompt -- the shape that made the aligned ladder cost 8,532 MiB and
++     * 19,590.1 ms for a resume no fork could use (measured 2026-12-13 21:53:25). The writer
++     * cannot produce that kind any more, so the fixture stands one up by clearing the two key
++     * bits and leaving the conversation-id bit alone. */
++    {
++        FILE *rf = fopen(deep_p, "r+b");
++        assert(rf);
++        uint8_t hb = 0;
++        assert(fseek(rf, 6, SEEK_SET) == 0 && fread(&hb, 1, 1, rf) == 1);
++        hb = (uint8_t)(hb & ~(DS4_KVSTORE_EXT_RESPONSES_VISIBLE |
++                              DS4_KVSTORE_EXT_THINKING_VISIBLE));
++        assert(fseek(rf, 6, SEEK_SET) == 0 && fwrite(&hb, 1, 1, rf) == 1);
++        assert(!fclose(rf));
++    }
++    bound.frontier_max_tokens=0;   /* no ceiling: the pass-over must be about the kind */
++    assert(ds4_kvstore_find_text_prefix_bound(&k,prompt,0,4,262144,&bound)
++           ==entry_index(&k,mid_p));
++    /* Passing it over does not destroy it -- C11 still holds on a miss. */
++    assert(!access(deep_p,F_OK));
 +    for(int i=0;i<k.len;i++)assert(!unlink(k.entry[i].path));
 +    ds4_kvstore_close(&k);
 +    assert(!rmdir(dir));

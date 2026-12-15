@@ -77,7 +77,11 @@ else
 fi
 
 # both argv word lists are compared with the router-assigned port normalised away
-norm_words() { awk '{ if (prev == "--port") print "<port>"; else print $0; prev = $0 }'; }
+# --port is normalised because the router assigns it per spawn, and argv[0] because a
+# reference produced by `BIN=/bin/echo` names the echo, not the engine — the engine path is
+# asserted on its own line above ([ -x "$bin" ]), so comparing it here would only compare
+# which stub the reference came from.
+norm_words() { awk 'NR==1 { print "<argv0>"; prev = $0; next } { if (prev == "--port") print "<port>"; else print $0; prev = $0 }'; }
 
 # the lock holder: flock a private file, then write a sentinel AFTER flock returns so the
 # gate knows the refusal it gets is real and not a race the candidate won.
@@ -124,10 +128,24 @@ for name in "${names[@]}"; do
     [ -x "$bin" ] || { bad "argv[0] is not executable: $bin"; continue; }
     ok "engine row resolves to an executable: $bin"
 
-    ref="$(grep -a "exec: $bin " "$REF_LOG" 2>/dev/null | tail -1)"
-    [ -n "$ref" ] || ref="$(grep -a "exec: .*$(basename "$model") " "$REF_LOG" 2>/dev/null | tail -1)"
+    # The reference must be the SAME context. A line from an older ctx is not a comparison,
+    # it is a diff of two different questions — measured 2026-12-15 when the V4.1 section moved
+    # from 262144 to 786432 and the old line made the equality check "fail" correctly about
+    # nothing. Two sources, in order: the router log, then the launcher itself run with
+    # BIN=/bin/echo (the script prints `exec:` then execs, so this yields its real argv for
+    # the same env without a process ever reading a weight).
+    ref="$(grep -a "exec: .*$(basename "$model") " "$REF_LOG" 2>/dev/null | grep -a -- "--ctx $ctx " | tail -1)"
+    ref_src="router log"
+    if [ -z "$ref" ] && [ -x "$HOME/repos/ds4/start-model.sh" ]; then
+      rowenv="$(printf '%s\n' "$row" | awk '{for (i=3;i<=NF;i++) printf "%s ", $i}')"
+      svcenv="$(awk '!/^\s*#/ && $1=="[*]" {for (i=2;i<=NF;i++) printf "%s ", $i}' "$TABLE")"
+      ref="$(cd "$HOME/repos/ds4" && env $svcenv $rowenv MODEL="$model" CTX="$ctx" \
+              ${mmproj:+VISION_FILE="$mmproj"} PORT=19099 HOST=127.0.0.1 BIN=/bin/echo \
+              ./start-model.sh 2>/dev/null | grep -a '^exec: ' | tail -1)"
+      ref_src="start-model.sh with BIN=/bin/echo"
+    fi
     if [ -z "$ref" ]; then
-      note "no launcher exec: reference for $(basename "$model") in $REF_LOG — argv equality not checked"
+      note "no launcher exec: reference for $(basename "$model") at ctx $ctx — argv equality not checked"
     else
       # the reference line is "... exec: <bin> <argv...>". No path on this box contains a
       # space, so a plain split is faithful; --port is normalised because the router picks
@@ -135,9 +153,9 @@ for name in "${names[@]}"; do
       printf '%s\n' "$ref" | sed 's/.*exec: //' | tr ' ' '\n' | sed '/^$/d' | norm_words > "$EVID/$name.ref.words"
       printf '%s\n' "$argv_line" | tr ' ' '\n' | sed '/^$/d' | norm_words > "$EVID/$name.new.words"
       if diff -u "$EVID/$name.ref.words" "$EVID/$name.new.words" > "$EVID/$name.argv.diff" 2>&1; then
-        ok "argv is identical to the launcher's own exec: line ($(wc -l < "$EVID/$name.new.words" | tr -d ' ') words, --port normalised)"
+        ok "argv is identical to the launcher's own exec: line at ctx $ctx ($ref_src; $(wc -l < "$EVID/$name.new.words" | tr -d ' ') words, --port normalised)"
       else
-        bad "argv differs from the launcher's exec: line — see $EVID/$name.argv.diff"
+        bad "argv differs from the launcher's exec: line at ctx $ctx ($ref_src) — see $EVID/$name.argv.diff"
         sed 's/^/        /' "$EVID/$name.argv.diff" | head -16
       fi
     fi

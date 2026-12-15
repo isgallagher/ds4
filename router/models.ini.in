@@ -110,13 +110,40 @@ alias = qwen4-35b-a3b-chat, qwen4-35b-a3b-reasoner, qwen4-35b-a3b-no-think, qwen
 # this file with ignore_unknown_keys = false (common/preset.h:64), so a ds4 knob here stops
 # the door from starting at all. KV_GB, SESSIONS, IDLE_UNLOAD_MIN, WEIGHTS_MIN_GB and
 # VISION_FILE therefore live in models.table, which the shim setenv's for the child.
-# ctx 262144, not upstream's 32768 example: V4.1 carries 6.26 KiB of KV per token measured
-# on this box 2026-11-26, so 262,144 tokens costs 1.64 GiB and an agent conversation
-# actually fits, while the 152 GiB of main weights stream and the expert cache stays
-# automatic (docs/MODELS.md, "On one 128 GB Mac, use SSD streaming").
+# ctx 786432 (768k) — the value the owner asked for on 2026-12-15, chosen against decode
+# speed rather than against the ceiling: "If we are going to have worse performance at 1M due
+# to experts cache, let's drop the context to the maximum context that supports best
+# performace… Is it possible to keep 18 tps decode and increase context to 768k?"
+#
+# WHY THE COST IS SMALL BUT NOT ZERO, in the engine's own units. V4.1 carries 6.26 KiB of KV
+# per token (measured 2026-11-26; `raw_kv_rows=128` fixed, the compressed rows carry the
+# depth), so the KV pool grows linearly and the AUTOMATIC expert cache absorbs it:
+#
+#   ctx       KV pool   expert cache the engine must find   decode
+#   262,144   1.57 GiB  73.51 GiB (measured 2026-12-14 23:43)  ~18 t/s (his reading)
+#   524,288   3.13 GiB  ~70.4 GiB                            measured below
+#   786,432   4.69 GiB  ~68.8 GiB                            measured below
+# 1,048,576   6.26 GiB  ~67.2 GiB                            not taken
+#
+# The plan total stays ~100.5 GiB against the 118,784 MB wired limit either way, because the
+# expert budget is automatic (`docs/MODELS.md`: "Leave the expert cache budget automatic").
+# 768k costs 4.2 % of the expert cache against 262k and 8.6 % against 1M — a few hundred
+# experts' worth of popularity window, which is the thing that decides whether a decode step
+# reads the SSD. Whether that shows up as 18 t/s or 15 t/s is a measurement, so this value is
+# the largest of these that the field log says still decodes at the same rate.
+#
+# What the file supports: `deepseek41.max_position_embeddings = 1048576` with
+# `rope_scaling = {yarn, factor 16, original_max_position_embeddings 65536}` (65,536 × 16 =
+# 1M), so 768k is inside the model's own extended range and the scaling travels in the GGUF,
+# not in a flag we invent. pi's entry declares contextWindow 1048576 / maxTokens 524288; the
+# server's ctx is the binding limit, and the client's number is the ask, not the allocation.
+#
+# The store directory name carries the context, so this opens
+# `~/.ds4/kv/DeepSeek-V4.1-Flash-1214-…-786432-native`; the 262144 directory holds 0 files
+# (measured 2026-12-15) so nothing is orphaned by moving.
 [deepseek-v4.1-flash]
 model = @HOME@/repos/ds4/gguf/DeepSeek-V4.1-Flash-1214-IQ2_XXS-Q2_K-imatrix.gguf
-ctx-size = 262144
+ctx-size = 786432
 # not the resident one, and this is the residency decision he was asked about, made here
 # rather than at runtime: V4.1 decodes 14.7-17.3 t/s on this box against Qwen3.8's 50.6 t/s
 # (measured 2026-12-14, same log), so holding it overnight would slow every agent turn to

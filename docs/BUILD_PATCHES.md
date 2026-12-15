@@ -9,7 +9,41 @@ deterministic for a given (upstream commit + patch set).
 This file is the runbook for changing that contract. Read it before editing
 `build.sh`, `patches/`, or swapping the running server.
 
-## The contract on pin 68112aa (2026-12-11) — one generated patch
+## The contract on pin 9954874 (2026-12-14) — one commit, taken by merge, nothing to resolve
+
+The pin moved `68112aa → 9954874`: **one upstream commit**, "Download DeepSeek V4.1
+Flash 1214 for Q2 and MXFP4", touching `docs/MODELS.md`, `download_model.sh` and
+`tests/test_model_download.py`. **None of those three is in the 18 paths the contract
+carries, and `git log 68112aa..HEAD -- <those three>` is empty — we never edited them —
+so `git merge-tree --write-tree` reported a clean tree and the merge (`64f2ab4`) agreed.**
+The patch is regenerated as **`patches/0021-contract-on-9954874.patch`, 16,599 lines,
+18 files** (the same size as the previous pin's, because the base moved no line the
+patch carries), and the superseded file is kept at `patches/archive/68112aa/`.
+
+**Why the same day.** The commit is what names the December weights, and the owner had
+already downloaded them: `gguf/DeepSeek-V4.1-Flash-1214-IQ2_XXS-Q2_K-imatrix.gguf`,
+365,713,686,528 bytes (340.6 GiB), plus `gguf/DeepSeek-V4.1-Flash-Vision.gguf`,
+970,555,552 bytes. Both moved from `~/repos/ds4-upstream/gguf/` into this repo's `gguf/`
+— **a rename on one volume, not a copy**, so it cost no space and no minutes. `/gguf` is
+gitignored (`.gitignore:12`), so weights can never dirty the tree or be committed.
+
+**§Verification, run on the new pin (2026-12-14 21:53).** 1 `./build.sh` → exit 0,
+`applied (clean)`, "built from upstream 9954874… + 1 contract patch (16599 lines)",
+binary `c6e3f890b5ab7c55`, `codesign -v` silent. 2 **byte-identity 18/18** in a
+throwaway worktree at `9954874` + the new patch, compared against the tested tree.
+3 `./ds4_test --server` → `server: OK`, `ds4 tests: ok`; `test-kvstore-near-tail` →
+`PASS`; `test-qwen-tool-disk-key` → the documented red at `read_published:232`,
+unchanged. Standing strings: `kv cache discarded reason` **0**, `entry kept` **1**.
+`CHECK=1 ./start-qwen38-512k.sh` → `SEAM OK`. **The branch carries the pin, so the move
+made `contract/9954874`; `contract/68112aa` is kept as the previous pin.**
+
+**What is NOT done by this move:** the model is on disk and named the way the engine
+expects, but nothing loads it yet. Serving it through the router needs a `models.ini`
+section, a `models.table` row, and a launcher — and with `--models-max 1` it competes
+for the one resident slot against the model this agent runs on. **No load was attempted:
+opening a 340.6 GiB GGUF beside a server holding ~90 GiB on a 128 GiB box is the outage
+this project has already had.**
+
 
 The pin moved `b3f5018 → 68112aa` (48 upstream commits, 55 files, +7,664/−883) and the
 patch set changed shape with it: **`patches/0021-contract-on-68112aa.patch`, 15,303
@@ -260,13 +294,13 @@ tracker order does not contain them both.
 | Artifact | Path | Notes |
 |---|---|---|
 | Build script | `~/repos/ds4/build.sh` | resolve → patch → build → install → re-sign |
-| **Contract commit** | `CONTRACT_REF` in `build.sh` (today **`b3f5018`**, moved 2026-11-10 from `c97964b` per §C: pr1175 adapted to the #1245 `SERVER_MAX_IMAGES` rename, pr1200 `.gitignore` union, pr1169/pr1212 3-way context merges; all 21 re-applied clean, §Verification 1–3 passed) | the upstream commit the whole patch set is verified on; it is the **default**, so a plain `./build.sh` never builds an unverified tree |
+| **Contract commit** | `CONTRACT_REF` in `build.sh` (today **`9954874`**, moved 2026-12-14 from `68112aa` — one commit, "Download DeepSeek V4.1 Flash 1214 for Q2 and MXFP4", taken by merge `64f2ab4` and touched by no conflict; before that `68112aa` on 2026-12-11, before that `b3f5018`) | the upstream commit the whole patch set is verified on; it is the **default**, so a plain `./build.sh` never builds an unverified tree |
 | Upstream PR patches | `patches/upstream/` | stored verbatim diffs, pinned by the SHAs above |
 | Our patches | `patches/` | `0001`…`0004`, `0006`…`0020` (0005 is archived), numbered; next free is `0021` — and the standing rule (owner, 2026-11-26) is to **extend the patch whose concern it belongs to rather than mint a new number for every discrete change** |
 | Archived patch | `patches/archive/` | kept for the record, never applied |
 | Upstream repo | `origin` = `git@github.com:antirez/ds4` (SSH — unusable on this box, see §Fetch) | upstream branch is **`main`**, not `master` |
 | Fix branch | `fix/responses-replay-status-tolerance` (**local only** — removed from the fork 2026-11-11: its commit metadata carried machine-default emails and the fork is public) | carries `build.sh` + `patches/` + docs; the local branch is the record/fallback; never push it again. **This class recurred 2026-12-11 on the PR branch below — the lesson is that the scan has to cover commit *metadata*, not only file content** |
-| **Live contract branch** | `contract/68112aa` (fork `isgallagher/ds4`) | the current pin; the running server builds from this branch. `contract/b3f5018` is the previous pin, kept for the record |
+| **Live contract branch** | `contract/9954874` (fork `isgallagher/ds4`) | the current pin; the running server builds from this branch. **The branch name carries the pin, so a pin move makes a branch** — `contract/68112aa` is the previous pin and `contract/b3f5018` the one before, both kept for the record |
 | ~~PR branch (clean artifact)~~ | `pr/responses-fork-heal` — **RETIRED 2026-12-11**: PR #1194 closed, branch deleted from the fork | Its head commit carried `committer <user>@<machine-hostname>` (a git default, from before `user.email` was set in this repo). Sequence used, in order: rebuild the commit object with **only** the `committer` line replaced (tree, parents, author, message bytes verified identical), force-push so the PR's commit list went clean, then close and delete. **Residual, measured:** the old commit is still served by direct SHA (HTTP 200 on both repos) because GitHub keeps a closed PR's object snapshot, but the PR page renders no old SHA and no hostname, so it is reachable only by someone who already has the 40 characters. **The rule that follows: check `git log --format='%ae %ce'` for the machine hostname before any branch goes to the fork, and set `user.email` in a fresh clone on day one.** |
 | Running server | `pgrep -f "ds4-server --ctx"` | one server at a time on this box |
 | Debug launcher | `~/.ds4/fc-debug/start-probe-trace.sh` | probe env + `--trace`, capture home `~/.ds4/fc-debug/` |

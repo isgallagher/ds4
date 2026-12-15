@@ -14,15 +14,15 @@
 # live server. Read it before changing patches/ or this script.
 #
 # ---------------------------------------------------------------------------
-# THE CONTRACT ON THIS PIN (68112aa) — one file, generated
+# THE CONTRACT ON THIS PIN (9954874) — one file, generated
 #
-#   patches/0021-contract-on-68112aa.patch   15,303 lines, 18 files
+#   patches/0021-contract-on-9954874.patch   16,599 lines, 18 files
 #
 # It is the whole local contract as ONE diff against the pin, and it is never
 # hand-edited. Regenerate it from the contract branch:
 #
-#   git diff "$(git rev-parse 68112aa)" <the code commit> \
-#       > patches/0021-contract-on-68112aa.patch        # no file list (T-7)
+#   git diff "$(git rev-parse 9954874)" <the code commit> \
+#       > patches/0021-contract-on-9954874.patch        # no file list (T-7)
 #
 # The code commit holds code only: launch scripts, docs, this script and the
 # patch directory are tracked artifacts and must stay out of the diff, or the
@@ -365,14 +365,23 @@ cd "$(dirname "$0")"
 # forward-apply every patch on the new commit, build both model-free targets,
 # then swap the pin in the same commit (docs/BUILD_PATCHES.md §C.3).
 #
-# 68112aa (2026-12-09) is the current pin. The re-verification of 2026-12-11 was
+# 9954874 (2026-12-14) is the current pin: "Download DeepSeek V4.1 Flash 1214 for Q2
+# and MXFP4", one commit past 68112aa, taken by MERGE (64f2ab4). It touches
+# docs/MODELS.md, download_model.sh and tests/test_model_download.py — none of them in
+# the 18 paths the contract carries, and we have never edited those three, so the merge
+# was clean and the patch is byte-identical in size across the move (16,599 lines both
+# sides). The reason to take it the same day: it is the commit that names the December
+# 1214 weights, and the 340.6 GiB Q2 file the owner downloaded is named exactly as that
+# commit expects. The previous pin's patch is kept in patches/archive/68112aa/.
+#
+# 68112aa (2026-12-09) is the previous pin. The re-verification of 2026-12-11 was
 # done by MERGE and not by replay: the 27 patches were replayed onto b3f5018, that
 # one state was committed, and upstream was merged into it with the real base.
 # One file conflicted, in two hunks. The result is this single patch, and the 27
 # are history in patches/archive/b3f5018/. Replay measures whether patch text fits;
 # a merge answers whether our change coexists with upstream's, and that is the
 # question a pin move has to answer (docs/BUILD_PATCHES.md §The 68112aa landing).
-CONTRACT_REF="68112aa"
+CONTRACT_REF="9954874"
 REF="${REF:-${CONTRACT_REF}}"
 UPSTREAM="https://github.com/antirez/ds4.git"
 
@@ -456,13 +465,13 @@ apply() {
 }
 
 # One patch carries the whole contract on this pin. It is generated, never edited:
-#   git diff <CONTRACT_REF> <the code commit> > patches/0021-contract-on-68112aa.patch
+#   git diff <CONTRACT_REF> <the code commit> > patches/0021-contract-on-9954874.patch
 # from the contract branch, with no file list (T-7 in docs/KV_CHECKPOINT_FORMAT.md:
 # a diff narrowed by pathspec silently drops whatever the next change adds). The
 # previous 27 patches live in patches/archive/b3f5018/ and are NOT applied here;
 # they were the same contract on the previous pin.
 echo "applying the contract patch ..."
-apply patches/0021-contract-on-68112aa.patch
+apply patches/0021-contract-on-9954874.patch
 
 # --- 3. Build in the worktree ---
 # CC must be /usr/bin/clang: the default `cc` on this box is a nix LLVM shim
@@ -499,7 +508,7 @@ codesign --force -s - ./ds4-server
 # (it read "8 upstream PR patches + 11 local patches" while the sequence was 21).
 # On this pin there is one patch, so the line names it and its size instead.
 N_PATCH=$(grep -c '^apply patches/' "$0" || true)
-N_LINES=$(wc -l < patches/0021-contract-on-68112aa.patch | tr -d ' ')
+N_LINES=$(wc -l < patches/0021-contract-on-9954874.patch | tr -d ' ')
 echo "done: ./ds4-server built from upstream ${FRESH} + ${N_PATCH} contract patch (${N_LINES} lines)"
 echo "run:  ./start-qwen38-512k.sh  |  ./start-qwen38-1m.sh  |  ./start-qwen4-35b-1m.sh"
 echo "      lifecycle: ./ds4srv [JOB=<profile>] status|start|stop|restart|logs|install|doctor"

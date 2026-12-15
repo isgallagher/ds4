@@ -113,26 +113,31 @@ alias = qwen4-35b-a3b-chat, qwen4-35b-a3b-reasoner, qwen4-35b-a3b-no-think, qwen
 # ctx 1048576 — his call of 2026-12-15, made AFTER the cost was measured: "OK so back to
 # original plan of 1M context. I'll adjust it if needed."
 #
-# THE MEASUREMENT HE IS SPENDING, from the field log at 786432 the same morning (two 400-token
-# generations, engine's own `decode=` lines): **12.35 t/s and 12.68 t/s**, against his ~18 t/s
-# at 262,144 and my own 14.7-17.3 t/s there on 2026-12-14. So the depth is not free, and the
-# reason is bigger than the KV pool alone:
+# THE MEASUREMENT, same prompt at both settings, four runs at 262k and two at 1M (12,196-token
+# prompt, 400 tokens out, engine's own `decode=` lines, 2026-12-15):
 #
-#   ctx        KV pool   buffers   expert cache (automatic)   plan total   decode
-#   262,144    1.57 GiB   8.96 GiB  73.51 GiB                  100.53 GiB   ~18 t/s (his)
-#   786,432    4.70 GiB  11.84 GiB  67.50 GiB                  100.53 GiB   12.4-12.7 t/s
-#  1,048,576   ~6.3 GiB  ~13 GiB    ~66 GiB (the engine's pick) 100.53 GiB   measured below
+#   ctx        KV     buffers  expert cache   prefill t/s      decode t/s
+#   262,144    1.57   8.96     73.51          174-205          15.42 13.72 16.25 14.21
+#   786,432    4.70  11.84     67.50          —                12.35 12.68   (74-token prompt, see below)
+#  1,048,576   6.26  13.29     64.51          181              14.61 13.62
 #
-# The plan total is pinned by the wired limit (118,784 MB) and the expert budget is automatic
-# (docs/MODELS.md: "Leave the expert cache budget automatic"), so every extra GiB of KV and
-# context buffer comes straight out of cached experts — 6.01 GiB of them at 768k, which is
-# 8.2 % of the cache and about a third of the decode rate. 1M gives up roughly 1.6 GiB more
-# KV and ~1 GiB more buffer, so expect the rate to sit at or below the 768k figure rather
-# than between it and 18. If it matters later, the knobs are: ctx (this line), an explicit
-# `--ssd-streaming-cache-experts` to trade the prefill reserve for cache, and the model
-# choice itself for latency-sensitive work.
+# **1M costs about 0.8 t/s against 262k — roughly 5 %, and less than the run-to-run spread at
+# one setting (13.7-16.3 at 262k).** The plan total is pinned at ~100.5 GiB either way, because
+# the expert budget is automatic and the wired limit is 118,784 MB: 1M takes 4.69 GiB more KV
+# and 4.33 GiB more buffer, and gives up 9.00 GiB of cached experts.
 #
-# What the file supports: deepseek41.max_position_embeddings = 1048576 with rope_scaling
+# Two things this measurement does NOT settle, said plainly:
+#   * the earlier 768k/1M pair (12.4 vs 19.3 t/s) was taken with a 74-token prompt. It was
+#     noise plus conditions, not a ctx effect — the same prompt at 262k and 1M now lands within
+#     one spread of each other. Do not quote those two numbers.
+#   * every run here drove `/v1/chat/completions` and answered `cached_tokens=0`: the store
+#     does not checkpoint that path (the single-kind rule needs the client-replay key, design
+#     §11), so **the disk KV tier was never exercised.** A real agent turn restores the
+#     frontier instead of re-prefilling, and at 1M the restore is over a bigger pool. That
+#     number needs the Responses-protocol harness (`router-interleave.sh`), and it is the one
+#     that decides whether 1M is cheap in the case that matters.
+#
+# What the file supports:# What the file supports: deepseek41.max_position_embeddings = 1048576 with rope_scaling
 # {yarn, factor 16, original_max_position_embeddings 65536} — 65,536 × 16 = 1M, so 1M is the
 # checkpoint's own designed depth and the scaling travels in the GGUF, not in a flag we
 # invent. Read from the header only; the 340.6 GiB was never mapped beside the serving box.

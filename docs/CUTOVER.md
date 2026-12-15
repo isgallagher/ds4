@@ -1,5 +1,8 @@
 # Cutover — prod, candidate, and the deterministic revert
 
+> The rules that must hold on the running box, and which gate proves each one, are in
+> [SERVING_SPEC.md](SERVING_SPEC.md). This file is the procedure; that file is the contract.
+
 One job per profile, one binary pointer, one decision rule. The agent that would
 otherwise be asked to decide is served by the server being swapped, so the decision
 lives in `ds4srv` and a human reads the receipt afterwards.

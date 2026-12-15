@@ -1,17 +1,24 @@
 #!/bin/bash
-# start-model.sh — the ONE flag owner for a model the router's table names.
+# start-model.sh — the HAND-RUN flag owner for one model. The serving path does not use it.
+#
+# Status 2026-12-14 (step 3 of the C + B ruling): router/models.table now names
+# `ds4-server` for deepseek-v4.1-flash, so the shim builds the engine's argv from its own
+# family table (ds4_shim.cpp's FAMILIES) and this file is what a person runs by hand — to
+# see the banner, to run the CHECK=1 seam gate, to start a model outside the router.
+# ./router-shim-seam.sh is what keeps the two honest: it diffs the shim's argv against the
+# `exec:` line this script prints and feeds the result to the real binary. If you change a
+# flag here, that gate goes red, and it should.
 #
 # Why this exists as a generic file instead of a per-model script: the shim's table row
-# must name a script (ds4_shim.cpp:350 execs it), and the shim's own header says the
+# must name something to exec, and until 2026-12-14 the shim's own header said the
 # launcher is the single owner of the flags. So the row carries the model and the knobs —
 # MODEL, CTX, KV_GB, SESSIONS, STREAMING — and this file turns them into an argv with the
-# guards. A new model is then data, the way start-qwen38-1m.sh already hands off to
-# start-qwen38-512k.sh instead of repeating it. The owner's ruling of 2026-12-14:
+# guards. The owner's ruling of 2026-12-14:
 # "we don't need launchers, we have the router and the service."
 #
-#   MODEL=… CTX=… ./start-model.sh             serve whatever the row names
-#   CHECK=1 ./start-model.sh                   seam gate only: prove the argv parses
-#   KV_PATH=1 ./start-model.sh                 print this run's store directory and exit
+#   MODEL=… CTX=… ./start-model.sh             serve whatever you name
+#   CHECK=1 MODEL=… ./start-model.sh           seam gate only: prove the argv parses
+#   KV_PATH=1 MODEL=… CTX=… ./start-model.sh   print this run's store directory and exit
 #
 # Defaults are DeepSeek V4.1 Flash 1214 on ONE 128 GB Mac, which is the model that
 # motivated this file. Every default is an env override, so the row is the only place
@@ -56,7 +63,8 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 # The router supplies both of these from the INI entry — the shim exports MODEL= and CTX=
-# (ds4_shim.cpp:317-318) — so a model's path and context live in ONE place. Run by hand,
+# (child_mode exports MODEL= and CTX= from the --model/--ctx-size the router rendered) —
+# so a model's path and context live in ONE place. Run by hand,
 # name them:  MODEL=… CTX=… ./start-model.sh   or   CHECK=1 MODEL=… ./start-model.sh
 MODEL="${MODEL-}"
 VISION_FILE="${VISION_FILE-}"
@@ -115,7 +123,7 @@ BIN="${BIN:-$HOME/repos/ds4/ds4-server}"
 
 # --- guards, each one a failure this box has already had -------------------------------
 [ -n "$MODEL" ] || { echo "refusing: MODEL is not set. Behind the router the shim exports it" >&2
-  echo "        from the INI entry (ds4_shim.cpp:317); by hand, pass MODEL= and CTX=." >&2; exit 1; }
+  echo "        from the INI entry (child_mode exports it); by hand, pass MODEL= and CTX=." >&2; exit 1; }
 [ -n "$CTX" ] || { echo "refusing: CTX is not set — the INI's ctx-size is the source, and the" >&2
   echo "        store directory name carries the context, so there is no safe default." >&2; exit 1; }
 

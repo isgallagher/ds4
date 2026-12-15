@@ -9,12 +9,19 @@
 //                 launcher understands, run that launcher as our child, answer the
 //                 router's state channel on stdout, and exit on its stdin command.
 //
-// Why it wraps the launcher instead of building argv here: the launcher owns every
-// guard this box has learned (wired-limit warning, the KV-directory/frame check,
-// the binary-verification and the CHECK=1 seam gate) and it builds argv in one
-// place. Duplicating that argv in C is a second owner of the same facts, which is
-// the defect class this project has already paid for twice. (REQ-12: our machinery
-// goes in new files; the launcher stays the single owner of the flags.)
+// Until 2026-12-14 this file wrapped a launcher instead of building argv, and the reason
+// written here was right at the time: the launcher owned every guard this box has learned
+// (wired-limit warning, the KV-directory/frame check, the binary verification, the CHECK=1
+// seam gate) and duplicating argv in C would have been a second owner of the same facts.
+// That premise expired when start-model.sh made the row the only place a per-model value
+// lives — at which point the script held no facts a family needs, only flags, and the owner
+// ruled it out of the serving path ("we don't need launchers, we have the router and the
+// service"). So: a row that names `ds4-server` is served by the FAMILIES table below and
+// the guards came with it; a row that names a script still runs the script. What keeps the
+// two from diverging is not care, it is ./router-shim-seam.sh — it diffs this file's argv
+// against the `exec:` line the launcher printed on this box and hands the result to the
+// real binary. (REQ-12: our machinery goes in new files; the flags now have ONE owner per
+// model, and for a script-served model that owner is still the script.)
 //
 // Build: see build-router.sh. It needs the pinned llama.cpp checkout for
 // server-common.h — the state names and the command prefixes are read from that

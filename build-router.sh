@@ -104,10 +104,26 @@ fi
   -DDS4_SHIM_STATE_DIR="\"$STATE_DIR\"" \
   -I "$LLAMA_SRC/tools/server" -I "$LLAMA_SRC/common" -I "$LLAMA_SRC/include" \
   -I "$LLAMA_SRC/ggml/include" -I "$LLAMA_SRC/tools/chat" -I "$LLAMA_SRC/tools/mtmd" \
-  "$REPO/ds4_shim.cpp" -o "$OUT" \
+  "$REPO/ds4_shim.cpp" -o "$OUT.staging" \
   -L "$BUILD_DIR/bin" -lllama-server-impl -lllama-common -lggml-base \
   -Wl,-rpath,"$BUILD_DIR/bin"
-say "our shim      : ok ($OUT)"
+say "our shim      : built ($OUT.staging)"
+
+# The binary being replaced is the one the router is EXECUTING RIGHT NOW (the router and
+# the shim are one file — the router spawns its own executable). Linker output straight to
+# $OUT truncates that inode in place, which on macOS is how a healthy server dies on a
+# page fault mid-build. So: build beside it, prove the new file can exec, then rename.
+# A rename swaps the directory entry and leaves the running process on its own inode.
+DS4_ROUTER_TABLE=/nonexistent/table DS4_SHIM_DRY_RUN=1 "$OUT.staging" --alias probe --port 1 >"$OUT.staging.probe" 2>&1 || true
+if ! grep -q "no model table at /nonexistent/table" "$OUT.staging.probe"; then
+  echo "the freshly built shim did not answer the dry-run probe. Its output:"
+  cat "$OUT.staging.probe"
+  rm -f "$OUT.staging.probe"
+  die "the new shim is not runnable — $OUT left untouched"
+fi
+rm -f "$OUT.staging.probe"
+mv -f "$OUT.staging" "$OUT"
+say "our shim      : ok ($OUT, renamed into place so the running router keeps its inode)"
 
 codesign -v "$OUT" 2>&1 | head -3 || true
 DIRTY_AFTER="$(git -C "$LLAMA_SRC" status --porcelain | wc -l | tr -d ' ')"

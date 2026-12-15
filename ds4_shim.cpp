@@ -27,6 +27,7 @@
 
 #include <atomic>
 #include <cstdarg>
+#include <cctype>
 #include <cerrno>
 #include <csignal>
 #include <cstdio>
@@ -40,6 +41,8 @@
 #include <sys/wait.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/mount.h>
+#include <sys/sysctl.h>
 #include <netdb.h>
 #include <unistd.h>
 
@@ -78,6 +81,32 @@ void tell_router(const std::string & state, const json & payload) {
 std::string env_value(const char * name) {
     const char * v = std::getenv(name);
     return v == nullptr ? std::string() : std::string(v);
+}
+
+// KEY=VALUE -> the process env, in order, last write wins. Two callers, and the ORDER
+// between them is the rule: the row first (so the shim's own guards and the argv builder
+// see the row), the router-derived values second (so PORT/HOST cannot be overridden).
+void apply_env(const std::vector<std::string> & kv) {
+    for (const auto & e : kv) {
+        size_t eq = e.find('=');
+        if (eq == std::string::npos) continue;
+        setenv(e.substr(0, eq).c_str(), e.c_str() + eq + 1, 1);
+    }
+}
+
+// single-quote a word for the shell, for the dry run's argv line. macOS printf has no %q
+// (that is a glibc extension), and the gate that consumes this line round-trips it through
+// bash, so the quoting has to be ours.
+std::string shell_quote(const std::string & s) {
+    if (s.empty()) return "''";
+    bool safe = true;
+    for (char c : s) {
+        if (!(isalnum((unsigned char)c) || strchr("@%+=:,./-_", c))) { safe = false; break; }
+    }
+    if (safe) return s;
+    std::string out = "'";
+    for (char c : s) { if (c == '\'') out += "'\\''"; else out += c; }
+    return out + "'";
 }
 
 int env_int(const char * name, int def) {
@@ -203,6 +232,224 @@ std::string flag_value(const std::vector<std::string> & argv, const std::string 
     return "";
 }
 
+// ---------------------------------------------------------------------------
+// Step 3 (owner ruling 2026-12-14: "we don't need launchers, we have the router and the
+// service"). A row whose launcher is `ds4-server` is served WITHOUT a script: this file
+// builds the engine's argv and execs the engine. A row that names a shell script keeps
+// the old behaviour, which is how the two older models stay on the launchers that are
+// proven for them until this path is proven on theirs (his order: "get v4.1 working first
+// then port the other two over after it's proven").
+//
+// What the table below holds is only what a family needs and the INI cannot say:
+//   * the rope frame — it is part of the store directory name, and the startup sweep
+//     deletes every checkpoint whose frame is not the runner's (ds4_kvstore.c), so a
+//     wrong default here destroys data rather than degrading a run;
+//   * the flags that follow from the architecture (streamed vs resident, MTP, the rung
+//     ladder) rather than from this box.
+// Everything per-box — the store budget, the weights floor, the idle timer, the log
+// level — stays on the row, where the shim already setenv's it (design §9.2).
+//
+// Only families proven on this box are listed. A `ds4-server` row whose model matches
+// nothing here is a REFUSAL with the name of the missing family, never a guess: the
+// launcher this replaces refused on the same rule (start-model.sh's family case).
+// ---------------------------------------------------------------------------
+struct family {
+    const char * needle;    // substring of the model file name that selects the family
+    const char * name;
+    const char * frame;     // rope frame — part of the store directory name (R1, §9.4)
+    bool         streaming; // --ssd-streaming: the main weights do not fit the wired limit
+    bool         mtp;       // --mtp
+    int          continued; // --kv-cache-continued-interval-tokens, 0 = the ladder is off
+};
+
+const family FAMILIES[] = {
+    // docs/MODELS.md for one 128 GB Mac: "use SSD streaming" — 152 GiB of main weights
+    // against an 118,784 MB wired limit. The expert cache stays AUTOMATIC (no
+    // --ssd-streaming-cache-experts): the engine sizes it from the model, the graph and
+    // the backend working set, and measured 2026-12-14 23:08 that plan chose 73.51 GiB of
+    // dynamic cache and 100.53 GiB total against the wired limit. No MTP, no ladder: a
+    // rung on a streamed model writes the whole payload while the frontier checkpoint
+    // already carries it.
+    { "DeepSeek-V4.1-Flash", "DeepSeek V4.1 Flash", "native", true, false, 0 },
+};
+
+const family * find_family(const std::string & model) {
+    for (const auto & f : FAMILIES) {
+        if (model.find(f.needle) != std::string::npos) return &f;
+    }
+    return nullptr;
+}
+
+// for the refusal message: a name with no row cannot be guessed, and it must say what IS
+// supported so the next person adds the right thing
+std::string family_list() {
+    std::string out;
+    for (const auto & f : FAMILIES) { if (!out.empty()) out += ", "; out += f.name; }
+    return out;
+}
+
+std::string basename_of(const std::string & path) {
+    size_t slash = path.find_last_of('/');
+    return slash == std::string::npos ? path : path.substr(slash + 1);
+}
+
+const char * home_or_empty() {
+    const char * h = std::getenv("HOME");
+    return h == nullptr ? "" : h;
+}
+
+// the engine to exec. The order is the launcher's own (start-qwen38-512k.sh:431,
+// start-qwen4-35b-1m.sh:194) and it is not cosmetic: the profile's prod pointer is what
+// ./router-redeploy.sh cuts over, and measured 2026-12-12 a router child that resolved
+// ./ds4-server instead of the pointer made the box serve the repo build while the pointer
+// said something else (docs/CUTOVER.md, fixed in c3a3862). A row that names no profile
+// has no pointer yet, and the fallback line below is loud on purpose.
+std::string resolve_engine(const std::string & home) {
+    std::string bin = env_value("DS4_BIN");
+    if (!bin.empty()) return bin;
+    const std::string profile = env_value("PROFILE");
+    if (!profile.empty()) {
+        std::string ptr = home + "/.ds4/serve/" + profile + "/prod";
+        if (access(ptr.c_str(), X_OK) == 0) return ptr;
+        logmsg("PROFILE=%s has no usable pointer at %s — falling back to the repo build. "
+               "The cutover tool governs the pointer, so a model served this way is NOT "
+               "the binary LAST.json names. Seed it with: ./ds4srv install", profile.c_str(), ptr.c_str());
+    }
+    return home + "/repos/ds4/ds4-server";
+}
+
+// the store directory: per model, context and rope frame. Byte-identical to the
+// launcher's derivation (start-model.sh's KV_DIR_DEFAULT), because a store directory is
+// not a name you can change casually — the frame is checked against every file in it.
+std::string derive_kv_dir(const std::string & home, const std::string & model,
+                          const std::string & ctx, const family & fam) {
+    std::string slug = basename_of(model);
+    const std::string gguf = ".gguf";
+    if (slug.size() > gguf.size() && slug.compare(slug.size() - gguf.size(), gguf.size(), gguf) == 0)
+        slug = slug.substr(0, slug.size() - gguf.size());
+    return home + "/.ds4/kv/" + slug + "-" + ctx + "-" + fam.frame;
+}
+
+// the argv the engine runs with, in the launcher's own order. The gate for this function
+// is ./router-shim-seam.sh, which diffs it against the `exec:` line the launcher printed
+// on the live box and then feeds it to the real binary behind a held lock.
+std::vector<std::string> build_engine_argv(const std::string & bin, const std::string & model,
+                                           const std::string & ctx, const std::string & port,
+                                           const std::string & host, std::string vision,
+                                           const family & fam, const std::string & kv_dir) {
+    const int sessions   = env_int("SESSIONS", 1);
+    const int kv_gb      = env_int("KV_GB", 32);
+    const int min_tokens = env_int("KV_MIN_TOKENS", 4096);
+    const int cold_max   = env_int("KV_COLD_MAX", ctx.empty() ? 0 : std::atoi(ctx.c_str()));
+    const int chunk      = env_int("PREFILL_CHUNK", 8192);
+    const int tool_ids   = env_int("TOOL_IDS", 32768);
+    const int sessions_n = sessions >= 1 ? sessions : 1;
+    const std::string log_level  = env_value("LOG_LEVEL").empty() ? std::string("info") : env_value("LOG_LEVEL");
+    const std::string evict      = env_value("EVICT").empty() ? std::string("read") : env_value("EVICT");
+
+    std::vector<std::string> a;
+    a.push_back(bin);
+    a.push_back("--ctx");            a.push_back(ctx);
+    a.push_back("-m");               a.push_back(model);
+    a.push_back("--port");           a.push_back(port);
+    if (!host.empty()) { a.push_back("--host"); a.push_back(host); }
+    a.push_back("--cors");
+    a.push_back("--batched-session"); a.push_back(std::to_string(sessions_n));
+    if (fam.mtp)       a.push_back("--mtp");
+    if (fam.streaming) a.push_back("--ssd-streaming");
+    const std::string cache_experts = env_value("CACHE_EXPERTS");
+    if (!cache_experts.empty()) { a.push_back("--ssd-streaming-cache-experts"); a.push_back(cache_experts); }
+    if (!env_value("WARM").empty()) a.push_back("--warm-weights");
+    if (!vision.empty()) { a.push_back("--vision"); a.push_back(vision); }
+    const std::string think = env_value("THINK");
+    if (!think.empty()) { a.push_back("--think-level"); a.push_back(think); }
+    a.push_back("--prefill-chunk");          a.push_back(std::to_string(chunk));
+    a.push_back("--tool-memory-max-ids");    a.push_back(std::to_string(tool_ids));
+    a.push_back("--log-level");              a.push_back(log_level);
+    a.push_back("--kv-disk-dir");            a.push_back(kv_dir);
+    a.push_back("--kv-disk-space-mb");       a.push_back(std::to_string(kv_gb * 1024));
+    a.push_back("--kv-cache-min-tokens");    a.push_back(std::to_string(min_tokens));
+    a.push_back("--kv-cache-cold-max-tokens"); a.push_back(std::to_string(cold_max));
+    a.push_back("--kv-cache-continued-interval-tokens"); a.push_back(std::to_string(fam.continued));
+    a.push_back("--kv-cache-reject-different-quant");
+    a.push_back("--kv-cache-evict-order=" + evict);
+    return a;
+}
+
+// The guards the launcher owned, ported, each one a failure this box has already had.
+// They run AFTER the dry run and BEFORE the fork, so a refusal is a refusal to start a
+// process and never a half-started child.
+bool engine_guards(const std::vector<std::string> & argv, const std::string & bin,
+                   const std::string & model, const std::string & kv_dir,
+                   const std::string & kv_dir_default, long long kv_gb) {
+    struct stat st;
+    if (stat(bin.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) {
+        logmsg("refusing: no engine at %s — run ./build.sh, or point the row at the profile "
+               "pointer with PROFILE=<job>", bin.c_str());
+        return false;
+    }
+    // an ad-hoc signature that went invalid makes the kernel kill the child on exec, so
+    // the launcher checked this and the router only reported the child as failed (build
+    // contract: codesign -v silent). /usr/bin/codesign, by absolute path: the child runs
+    // with an inherited PATH we do not control.
+    pid_t cs = fork();
+    if (cs == 0) {
+        const char * prog = "/usr/bin/codesign";
+        std::vector<char *> cargv = { (char *)prog, (char *)"-v", (char *)bin.c_str(),
+                                      (char *)"--verbose=2", (char *)nullptr };
+        int devnull = open("/dev/null", O_WRONLY);
+        if (devnull >= 0) { dup2(devnull, STDERR_FILENO); close(devnull); }
+        execv(prog, cargv.data());
+        _exit(127);
+    }
+    int cst = 0;
+    if (cs < 0 || waitpid(cs, &cst, 0) < 0 || !WIFEXITED(cst) || WEXITSTATUS(cst) != 0) {
+        logmsg("refusing: %s does not verify (codesign -v is not silent)", bin.c_str());
+        return false;
+    }
+    // iogpu.wired_limit_mb resets on every reboot, and a streamed load under the default
+    // limit fails deep in the load rather than at the door.
+    const int wired_min = env_int("WIRED_MIN_MB", 110000);
+    if (wired_min > 0) {
+        long long mb = 0; size_t len = sizeof(mb);
+        if (sysctlbyname("iogpu.wired_limit_mb", &mb, &len, nullptr, 0) == 0) {
+            if (mb < (long long)wired_min) {
+                logmsg("refusing: iogpu.wired_limit_mb is %lld, below the %d this model needs. "
+                       "It resets on every reboot: sudo sysctl iogpu.wired_limit_mb=118784", mb, wired_min);
+                return false;
+            }
+        } else {
+            logmsg("note: iogpu.wired_limit_mb is not readable here (%s) — the wired guard is skipped",
+                   std::strerror(errno));
+        }
+    }
+    // A model over 250 GiB streams from the same volume as the store, so the store must
+    // not take the space the file's page cache needs (start-model.sh's free-disk gate).
+    if (stat(model.c_str(), &st) == 0 && st.st_size > 250LL * 1024 * 1024 * 1024) {
+        struct statfs sf;
+        const char * home = std::getenv("HOME");
+        if (home != nullptr && statfs(home, &sf) == 0) {
+            const long long free_gb = (long long)sf.f_bavail * sf.f_bsize / (1024LL * 1024 * 1024);
+            const long long want_gb = kv_gb + 60;
+            if (free_gb < want_gb) {
+                logmsg("refusing: KV_GB=%lld and only %lld GiB free at $HOME — this model streams "
+                       "from that same volume and wants %lld GiB of room", kv_gb, free_gb, want_gb);
+                return false;
+            }
+        }
+    }
+    // A KV_DIR that is not this run's directory means two frames in one directory, and the
+    // startup sweep then deletes the other frame's checkpoints (ds4_kvstore.c).
+    if (kv_dir != kv_dir_default && kv_dir.rfind(std::string(home_or_empty()) + "/.ds4/kv/", 0) == 0) {
+        logmsg("refusing: KV_DIR=%s is not this run's store directory (%s). Leave KV_DIR unset, "
+               "or point it outside ~/.ds4/kv for a deliberate experiment.",
+               kv_dir.c_str(), basename_of(kv_dir_default).c_str());
+        return false;
+    }
+    if (argv.empty()) { logmsg("internal: empty argv built"); return false; }
+    return true;
+}
+
 void on_signal(int sig) {
     (void)sig;
     g_stop_requested = true;
@@ -235,7 +482,7 @@ int child_mode(int argc, char ** argv, const char * router_port) {
     // same channel that already delivers --ctx-size above. ds4 calls the same file
     // --vision, so the translation lives here rather than in a per-model script, and the
     // model's encoder path exists in exactly one place: the INI entry.
-    const std::string mmproj = flag_value(args, "--mmproj");
+    std::string mmproj = flag_value(args, "--mmproj");
 
     if (alias.empty() || port.empty()) {
         logmsg("the router gave us no --alias/--port (alias='%s' port='%s')", alias.c_str(), port.c_str());
@@ -248,10 +495,57 @@ int child_mode(int argc, char ** argv, const char * router_port) {
         logmsg("no ds4 row for model name='%s' — add it to the model table", alias.c_str());
         return 1;
     }
-    logmsg("child mode: router_port=%s name=%s port=%s host=%s ctx=%s vision=%s launcher=%s",
+    // The row's knobs go into THIS process first, and the order is a fix, not a style
+    // choice. Measured 2026-12-14 with a row of WEIGHTS_MIN_GB=999999 against a 25 KB file:
+    // the shipped shim went straight to the fork, because the weights gate read
+    // WEIGHTS_MIN_GB out of the process env and nothing had applied the row yet — so R6's
+    // floor was inert for every router child since 2026-12-12, and FETCH=1/FETCH_TARGET
+    // with it (the SELFTEST armed them by exporting them, which is the stub that proves the
+    // argument list and not that the row works). The same reading happens below in
+    // build_engine_argv (KV_GB, SESSIONS), so a late apply would have given every model the
+    // default 32 GiB store.
+    apply_env(row.env);
+
+    // Step 3: does this row name the engine, or a script? A basename of ds4-server means
+    // the shim owns the argv; anything else keeps today's behaviour of running the script.
+    const bool engine_mode = basename_of(row.launcher) == "ds4-server";
+    std::string engine_bin, kv_dir, kv_dir_default, family_name;
+    const family * fam = nullptr;
+    std::vector<std::string> engine_argv;
+    if (engine_mode) {
+        fam = find_family(model);
+        if (fam == nullptr) {
+            logmsg("refusing: name=%s has a ds4-server row but model=%s matches no family this "
+                   "build has flags for (%s). Name the family in ds4_shim.cpp's FAMILIES, or "
+                   "point the row at a launcher script.",
+                   alias.c_str(), model.c_str(), family_list().c_str());
+            return 1;
+        }
+        family_name = fam->name;
+        engine_bin  = row.launcher.find('/') != std::string::npos
+                        ? row.launcher                     // an absolute path from the row
+                        : resolve_engine(std::string(home_or_empty()));
+        kv_dir_default = derive_kv_dir(std::string(home_or_empty()), model, ctx, *fam);
+        const std::string kv_override = env_value("KV_DIR");
+        kv_dir = kv_override.empty() ? kv_dir_default : kv_override;
+        if (ctx.empty()) {
+            logmsg("refusing: name=%s has no --ctx-size from the INI, and the store directory "
+                   "name carries the context — there is no safe default", alias.c_str());
+            return 1;
+        }
+        if (mmproj.empty() == false && access(mmproj.c_str(), R_OK) != 0) {
+            logmsg("note: vision file %s is not readable — serving text only", mmproj.c_str());
+            mmproj.clear();
+        }
+        engine_argv = build_engine_argv(engine_bin, model, ctx, port, host, mmproj, *fam, kv_dir);
+    }
+
+    logmsg("child mode: router_port=%s name=%s port=%s host=%s ctx=%s vision=%s %s",
            router_port, alias.c_str(), port.c_str(), host.c_str(),
            ctx.empty() ? "(launcher default)" : ctx.c_str(),
-           mmproj.empty() ? "(none)" : mmproj.c_str(), row.launcher.c_str());
+           mmproj.empty() ? "(none)" : mmproj.c_str(),
+           engine_mode ? ("engine=" + engine_bin + " family=" + family_name).c_str()
+                       : ("launcher=" + row.launcher).c_str());
 
     // The shim's seam gate. Everything the router needs to know about a model is decided
     // in the twenty lines below — which launcher, which env, which weights floor — and
@@ -262,7 +556,21 @@ int child_mode(int argc, char ** argv, const char * router_port) {
     // fork: read-only, no fetch, no child, no model touched.
     if (std::getenv("DS4_SHIM_DRY_RUN") != nullptr) {
         printf("shim dry run: name=%s\n", alias.c_str());
+        printf("  mode       %s\n", engine_mode ? "engine (no script)" : "launcher");
         printf("  launcher   %s\n", row.launcher.c_str());
+        if (engine_mode) {
+            printf("  family     %s (frame %s, streaming %d, mtp %d, ladder %d)\n",
+                   family_name.c_str(), fam->frame, (int)fam->streaming, (int)fam->mtp, fam->continued);
+            printf("  engine     %s\n", engine_bin.c_str());
+            printf("  kv store   %s\n", kv_dir.c_str());
+            // ONE line, shell-quoted, in exec order: ./router-shim-seam.sh captures it,
+            // diffs it against the `exec:` line the launcher printed on the live box, and
+            // feeds it to the real binary behind a held lock. Quoted so a path with a space
+            // survives the round trip.
+            printf("  argv       ");
+            for (const auto & a : engine_argv) printf("%s ", shell_quote(a).c_str());
+            printf("\n");
+        }
         printf("  model      %s\n", model.empty() ? "(unset)" : model.c_str());
         printf("  ctx        %s\n", ctx.empty() ? "(launcher default)" : ctx.c_str());
         printf("  mmproj     %s -> VISION_FILE\n", mmproj.empty() ? "(none)" : mmproj.c_str());
@@ -343,10 +651,11 @@ int child_mode(int argc, char ** argv, const char * router_port) {
         }
     }
 
-    // the env the launcher reads. PORT/HOST come from the router (it forces the child to
+    // the env the child runs with. PORT/HOST come from the router (it forces the child to
     // bind loopback and picks an ephemeral port), so the child is unreachable except
-    // through the router — gap G6. Everything else is the table's.
-    std::vector<std::string> env = row.env;
+    // through the router — gap G6. The row's own knobs were applied above, before the
+    // guards and the argv build, so only the router-derived values are pushed here.
+    std::vector<std::string> env;
     env.push_back("PORT=" + port);
     if (!host.empty()) env.push_back("HOST=" + host);
     if (!model.empty() && model != "unknown") env.push_back("MODEL=" + model);
@@ -357,10 +666,14 @@ int child_mode(int argc, char ** argv, const char * router_port) {
     // so the INI entry beats a stale VISION_FILE= left in the table row. The model
     // definition is the INI; the row is per-box knobs (budgets, idle timer, weights floor).
     if (!mmproj.empty()) env.push_back("VISION_FILE=" + mmproj);
-    for (const auto & kv : env) {
-        size_t eq = kv.find('=');
-        if (eq == std::string::npos) continue;
-        setenv(kv.substr(0, eq).c_str(), kv.c_str() + eq + 1, 1);
+    apply_env(env);
+
+    // The engine path: the guards the launcher owned, then exec the engine. A refusal here
+    // is before the fork, so the router sees a child that never started rather than one
+    // that died after mapping weights.
+    if (engine_mode && !engine_guards(engine_argv, engine_bin, model, kv_dir, kv_dir_default,
+                                      env_int("KV_GB", 32))) {
+        return 1;
     }
 
     int pipefd[2];
@@ -384,6 +697,16 @@ int child_mode(int argc, char ** argv, const char * router_port) {
         dup2(pipefd[1], STDERR_FILENO);
         if (devnull >= 0) dup2(devnull, STDIN_FILENO);
         close(pipefd[1]);
+        if (engine_mode) {
+            std::vector<char *> cargv;
+            for (auto & a : engine_argv) cargv.push_back(const_cast<char *>(a.c_str()));
+            cargv.push_back(nullptr);
+            // no execvpe: PATH is not ours to trust, and engine_bin is an absolute path by
+            // construction (the row, the pointer, or $HOME/repos/ds4/ds4-server)
+            execv(engine_argv[0].c_str(), cargv.data());
+            std::fprintf(stderr, "[shim] exec %s failed: %s\n", engine_argv[0].c_str(), std::strerror(errno));
+            _exit(127);
+        }
         execl("/bin/sh", "sh", row.launcher.c_str(), (char *)nullptr);
         std::fprintf(stderr, "[shim] exec %s failed: %s\n", row.launcher.c_str(), std::strerror(errno));
         _exit(127);

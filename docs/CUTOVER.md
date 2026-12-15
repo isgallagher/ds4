@@ -116,6 +116,47 @@ process can be older than the file — `serve-router.sh:113` prints the digest a
 (`serving router a69c3713945f2397`), and that is the line to compare against `shasum -a 256
 ds4-router | cut -c1-16` when it matters which bytes are serving.
 
+## A table row that names `ds4-server` — the shim owns the argv
+
+`router/models.table`'s launcher column decides who builds the engine's command line:
+
+| the row names | what the shim does | who owns the flags |
+|---|---|---|
+| a script (`start-qwen38-512k.sh`) | `/bin/sh <script>`, env as set by the row | the script |
+| `ds4-server` (basename match) | builds the argv from its family table and `execv`s the engine | `ds4_shim.cpp` |
+
+The second row is the owner's ruling of 2026-12-14 ("we don't need launchers, we have the
+router and the service"). What moved into the shim is only what a family needs and the INI
+cannot say — the rope frame (part of the store directory name, so a wrong one deletes the
+other frame's checkpoints at the startup sweep) and the architecture flags (streamed vs
+resident, MTP, the rung ladder). Budgets, the weights floor and the idle timer stay on the
+row. **A `ds4-server` row whose model matches no family in `FAMILIES` is a refusal, not a
+guess** — only families proven on this box are listed.
+
+The engine path resolves the pointer the same way the launchers do, in this order:
+`DS4_BIN`, then `~/.ds4/serve/<PROFILE>/prod` when the row carries `PROFILE=` and the
+pointer is executable, then `$HOME/repos/ds4/ds4-server` with a loud line saying the
+cutover tool does not govern that binary. That order is not cosmetic — see the trap in the
+section above.
+
+The gate for this path is `./router-shim-seam.sh`, and it is the one that has to exist
+because the shim is now a producer of argv for a consumer it does not control:
+
+```sh
+./router-shim-seam.sh                      # every row in the rendered table
+./router-shim-seam.sh deepseek-v4.1-flash  # one name
+```
+
+It asserts three things per engine row: the dry run resolves to an executable, the argv
+equals the `exec:` line the launcher script printed on this box (`--port` normalised,
+because the router assigns it per spawn), and the **real** `ds4-server` accepts every flag
+— proven by the single-instance refusal behind a lock this script holds, never by a stub.
+A candidate still alive 5 s after it starts is killed, because a lock refusal lands in
+milliseconds and anything still running is mapping weights beside the serving box. Both
+assertions go red on their own mutation: a bogus flag trips the legality check and both
+diffs, and a wrong frame in the family table trips only the equality check — which is the
+reason that check exists.
+
 ## The pass checks
 
 `JOB=512k ./ds4srv probes` runs the same set against whatever is live, and changes

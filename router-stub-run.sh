@@ -151,17 +151,28 @@ $B_ALIAS_LINE
 [stub-gamma]
 model = $WORK/gamma.gguf
 ctx-size = 4096
+
+# R6, the half gamma does not prove: a file that EXISTS but is SHORT. The shim refuses a
+# zero-byte file on its own rule (a truncated download is exactly that), so gamma's refusal
+# happens with WEIGHTS_MIN_GB reading 0 — measured 2026-12-15, `want >= 0` on a missing file.
+# delta is the case where the row's floor is the only thing that refuses, which is the case
+# the knob needs a test for. Added with the fix that made the row reach the guard at all.
+[stub-delta]
+model = $WORK/delta.gguf
+ctx-size = 4096
 EOF
 # The stub weight files are 4 bytes of text, not empty: the R6 guard refuses a zero-byte
 # model file on purpose (a truncated download is exactly that), so a stub that models
 # "weights present" has to put something in the file. The stub launcher never reads it.
 printf 'stub' > "$WORK/alpha.gguf"; printf 'stub' > "$WORK/beta.gguf"
+printf 'stub' > "$WORK/delta.gguf"   # exists, 4 bytes: only the row's floor can refuse it
 # gamma.gguf is deliberately NOT created — that is the R6 test
 
 cat > "$WORK/models.table" <<EOF
 stub-alpha  $WORK/stub/serve.sh  KV_DIR=$WORK/kv-alpha $A_ALIAS_ENV $A_IDLE_ENV STUB_STATUS_FILE=$WORK/status-alpha.json
 stub-beta   $WORK/stub/serve.sh  KV_DIR=$WORK/kv-beta $B_ALIAS_ENV $B_IDLE_ENV
 stub-gamma  $WORK/stub/serve.sh  KV_DIR=$WORK/kv-gamma WEIGHTS_MIN_GB=1
+stub-delta  $WORK/stub/serve.sh  KV_DIR=$WORK/kv-delta WEIGHTS_MIN_GB=2
 EOF
 # R4: the idle signal the shim polls. This file is the only variable between the two arms
 # of IDLETEST: requests_in_flight=0 must unload the model, =1 must not. `connections` is
@@ -259,6 +270,23 @@ if [ "${IDLETEST:-0}" = 1 ]; then
         && ok "alpha (IDLE_UNLOAD_MIN=1) did arm — the table is what turns it on" \
         || bad "arm C: alpha never armed, so the table value is not reaching the shim"
 
+    echo "=== 6. R6, the case gamma cannot prove: the file EXISTS but is short, and only the"
+    echo "       row's WEIGHTS_MIN_GB can refuse it ==="
+    ask "stub-delta"
+    [ "$code" != 200 ] \
+        && ok "model=stub-delta -> HTTP $code (not served): $(printf '%s' "$body" | head -c 90)" \
+        || bad "model=stub-delta was SERVED on a 4-byte model file — the row's floor did not reach the guard"
+    # The number is the assertion, and it is scoped to THIS name: the first version grepped
+    # the whole log for `want >= 1073741824`, matched gamma's refusal (which carries the same
+    # floor), and printed gamma's line as proof about delta — a green about the wrong model,
+    # caught by reading its own output. delta therefore asks for 2 GiB and the check names
+    # the model whose line it read. `want >= 0` would mean the guard ran with no floor at
+    # all, which is how this knob stayed inert for two days (measured 2026-12-15).
+    delta_line=$(grep -a "name=stub-delta" "$WORK/router.log" | grep -a 'weights missing or short' | head -1)
+    printf '%s\n' "$delta_line" | grep -q 'want >= 2147483648' \
+        && ok "and it refused against the ROW's floor: $(printf '%s' "$delta_line" | sed 's/.*\[shim\] //' | cut -c1-104)..." \
+        || bad "delta's own refusal line does not cite 2147483648 (got: '${delta_line:-none}') — the row's WEIGHTS_MIN_GB never reached the guard. That is the 2026-12-12 defect, back."
+
     echo ""
     kill -TERM "$ROUTER_PID" 2>/dev/null
     for _ in $(seq 1 30); do kill -0 "$ROUTER_PID" 2>/dev/null || break; sleep 1; done
@@ -312,9 +340,9 @@ if [ "${SELFTEST:-0}" = 1 ]; then
 
     echo "=== 1. the router's own view of the names ==="
     models=$(curl -s -m 10 "http://127.0.0.1:$PORT/v1/models" | jq -r '[.data[].id] | join(",")')
-    [ "$models" = "stub-alpha,stub-beta,stub-gamma" ] \
+    [ "$models" = "stub-alpha,stub-beta,stub-delta,stub-gamma" ] \
         && ok "GET /v1/models lists one entry per declared instance: $models" \
-        || bad "GET /v1/models -> '$models', expected 'stub-alpha,stub-beta,stub-gamma'"
+        || bad "GET /v1/models -> '$models', expected the four names sorted"
     # The card question is DISCOVERABILITY, not entry count. Measured 2026-12-12 against a
     # live router on the real INI: each entry carries an `aliases` array (server-models.cpp
     # :2520 {"aliases", meta.aliases}), so a client that reads the card DOES see the
@@ -394,6 +422,23 @@ if [ "${SELFTEST:-0}" = 1 ]; then
     grep -q 'weights missing or short' "$WORK/router.log" \
         && ok "and it named the file and the gate it failed" \
         || bad "no 'weights missing or short' line in the log"
+
+    echo "=== 6. R6, the case gamma cannot prove: the file EXISTS but is short, and only the"
+    echo "       row's WEIGHTS_MIN_GB can refuse it ==="
+    ask "stub-delta"
+    [ "$code" != 200 ] \
+        && ok "model=stub-delta -> HTTP $code (not served): $(printf '%s' "$body" | head -c 90)" \
+        || bad "model=stub-delta was SERVED on a 4-byte model file — the row's floor did not reach the guard"
+    # The number is the assertion, and it is scoped to THIS name: the first version grepped
+    # the whole log for `want >= 1073741824`, matched gamma's refusal (which carries the same
+    # floor), and printed gamma's line as proof about delta — a green about the wrong model,
+    # caught by reading its own output. delta therefore asks for 2 GiB and the check names
+    # the model whose line it read. `want >= 0` would mean the guard ran with no floor at
+    # all, which is how this knob stayed inert for two days (measured 2026-12-15).
+    delta_line=$(grep -a "name=stub-delta" "$WORK/router.log" | grep -a 'weights missing or short' | head -1)
+    printf '%s\n' "$delta_line" | grep -q 'want >= 2147483648' \
+        && ok "and it refused against the ROW's floor: $(printf '%s' "$delta_line" | sed 's/.*\[shim\] //' | cut -c1-104)..." \
+        || bad "delta's own refusal line does not cite 2147483648 (got: '${delta_line:-none}') — the row's WEIGHTS_MIN_GB never reached the guard. That is the 2026-12-12 defect, back."
 
     echo ""
     kill -TERM "$ROUTER_PID" 2>/dev/null

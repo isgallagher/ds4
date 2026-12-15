@@ -1993,6 +1993,18 @@ static void kv_cache_rewrite_trailer(ds4_kvstore *kc, const char *path,
  * write, a file from a store that never published, a foreign tool's leftover --
  * is a byte the budget cannot see, and the answer is to refuse the write rather
  * than publish over an inventory that lies. */
+/* Recreate the store's own directory after someone removed it underneath a running
+ * server.  Called only where the inventory walk failed with ENOENT -- see the call
+ * site in kv_cache_refresh_checked.  ds4_kvstore_open makes this directory once
+ * (:1551), so before this helper the only way back was a restart. */
+static bool kv_cache_recreate_dir(ds4_kvstore *kc) {
+    if (!kv_mkdir_p(kc->dir)) return false;
+    kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
+            "%s: kv cache store directory %s was missing; recreated empty",
+            kv_log_name(kc), kc->dir);
+    return true;
+}
+
 static bool kv_cache_refresh_checked(ds4_kvstore *kc) {
     kc->inventory_error[0] = '\0';
     #define KV_INV_FAIL(fmt, ...) do { \
@@ -2002,6 +2014,22 @@ static bool kv_cache_refresh_checked(ds4_kvstore *kc) {
     char *kept = kv_superseded_take(kc, &marked);
     ds4_kvstore_clear(kc);
     DIR *dir = opendir(kc->dir);
+    /* The directory is the store's own, and only ds4_kvstore_open made it, once, at
+     * :1551.  Clearing the cache from outside -- the operator's `rm -rf
+     * ~/.ds4/kv/<profile>` -- therefore stopped every checkpoint for the life of the
+     * process: this opendir failure is the one inventory error the write path treats as
+     * fatal (both writers refuse on it), and nothing but a restart put the path back.
+     * Field receipt, 2026-12-14 from 20:40:21: `kv cache skipped … because the store
+     * inventory could not be read (opendir …: No such file or directory)` on every
+     * reason, and `prompt checkpoint not written reason=store-refused` under each one.
+     *
+     * Recreate on ENOENT only.  EACCES, EROFS and a stale mount are not this failure,
+     * and answering them with mkdir would put a cache directory somewhere its owner did
+     * not intend -- the existing fixture asserts the EACCES refusal for exactly that
+     * reason.  The line prints rather than passing silently: an operator who deleted
+     * the cache should see the store come back, and one who did not should see a
+     * directory appear that nobody made. */
+    if (!dir && errno == ENOENT && kv_cache_recreate_dir(kc)) dir = opendir(kc->dir);
     if (!dir) { KV_INV_FAIL("opendir %s: %s", kc->dir, strerror(errno)); return false; }
     bool ok = true;
     struct dirent *de;

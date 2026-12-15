@@ -1409,6 +1409,77 @@ static void trailer_rewrite_case(ds4_engine *e) {
  * was the `segment unclaimed` line above it, and `evicted … size=` reported the
  * manifest's billed total -- bytes that stayed on disk because a survivor named them.
  * The refusal must name the reason; the eviction must add up. */
+/* The operator clears the cache from outside: the directory the store opened at boot is
+ * gone while the server is still running. Before the recreate at ds4_kvstore.c's
+ * inventory walk, this stopped every checkpoint for the life of the process and only a
+ * restart healed it (field receipt 2026-12-14 20:40:21, `the store inventory could not
+ * be read (opendir …: No such file or directory)`). The mutation that turns this red is
+ * dropping the ENOENT retry -- the store then refuses and the directory stays gone. */
+static void cleared_directory_case(ds4_engine *e) {
+    mock_row_rate = 8;
+    mock_pred_row = 3;
+    ds4_session s = {0};
+    for (int i = 0; i < 512; i++) ds4_tokens_push(&s.tokens, i % 26);
+    uint32_t state[4] = {1, 2, 3, 4};
+    memcpy(s.state, state, sizeof(state));
+    char dir[256];
+    strcpy(dir, "/tmp/ds4-kvstore-cleared-XXXXXX");
+    assert(mkdtemp(dir));
+    cap_log_n = 0;
+    cap_log[0] = '\0';
+    ds4_kvstore k = {0};
+    assert(ds4_kvstore_open(&k, dir, 1024, false, ds4_kvstore_default_options(),
+                            "kvstore-cleared", cap_log_add, NULL));
+    assert(store_seg(&k, e, &s, "cleared-before", 128));
+    assert(kv_file_count(dir) > 0);
+    /* Remove what the store published, then the directory itself. */
+    DIR *d = opendir(dir);
+    assert(d);
+    struct dirent *de;
+    while ((de = readdir(d))) {
+        if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+        char *q = malloc(strlen(dir) + strlen(de->d_name) + 2);
+        sprintf(q, "%s/%s", dir, de->d_name);
+        assert(!unlink(q));
+        free(q);
+    }
+    closedir(d);
+    assert(!rmdir(dir));
+    assert(access(dir, F_OK) != 0);
+    /* The turn that used to be lost: the next checkpoint must write, and the path must
+     * come back with it. */
+    cap_log_n = 0;
+    cap_log[0] = '\0';
+    assert(store_seg(&k, e, &s, "cleared-after", 128));
+    struct stat st;
+    assert(!stat(dir, &st) && S_ISDIR(st.st_mode));
+    assert(kv_file_count(dir) > 0);
+    assert(strstr(cap_log, "was missing; recreated empty"));
+    /* And the scoping that keeps this honest: a directory that exists but cannot be
+     * opened is NOT this failure, and the store must not mkdir its way past it. */
+    fail_dir = 1;
+    cap_log_n = 0;
+    cap_log[0] = '\0';
+    assert(!store_seg(&k, e, &s, "cleared-denied", 128));
+    fail_dir = 0;
+    assert(!strstr(cap_log, "was missing; recreated empty"));
+    ds4_kvstore_close(&k);
+    d = opendir(dir);
+    assert(d);
+    while ((de = readdir(d))) {
+        if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+        char *q = malloc(strlen(dir) + strlen(de->d_name) + 2);
+        sprintf(q, "%s/%s", dir, de->d_name);
+        assert(!unlink(q));
+        free(q);
+    }
+    closedir(d);
+    assert(!rmdir(dir));
+    mock_row_rate = 0;
+    mock_pred_row = 0;
+    ds4_tokens_free(&s.tokens);
+}
+
 static void inventory_reason_case(ds4_engine *e) {
     mock_row_rate = 8;
     mock_pred_row = 3;
@@ -2329,6 +2400,7 @@ int main(void){
     conv_id_case(&e);
     trailer_rewrite_case(&e);
     inventory_reason_case(&e);
+    cleared_directory_case(&e);
     retire_rule_case(&e);
     rung_protection_case(&e);
     unreadable_candidate_names_itself_case(&e);

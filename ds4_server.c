@@ -17782,6 +17782,76 @@ static ds4_backend default_server_backend(void) {
 #endif
 }
 
+/* ---------------------------------------------------------------------------
+ * Per-model config by environment — the reason the router's ds4 table row can BE
+ * the store config, with no script translating it into flags (owner ruling
+ * 2026-12-14: "we don't need launchers, we have the router and the service", and
+ * the C + B ruling of the same evening).
+ *
+ * The channel already exists: the shim setenv's every KEY=VALUE of the table row
+ * for the child (ds4_shim.cpp:315-326), so a row that says KV_GB=32 can hand the
+ * engine DS4_KV_DISK_SPACE_MB=32768 directly.
+ *
+ * **Env is the default and argv still wins.** This runs before the argv loop, so
+ * every flag on the command line overwrites what it sets, and test_cfg_env_defaults
+ * asserts both halves. A malformed value is a REFUSAL that names the variable, not
+ * a silent zero: a store that opens with a 0 MiB budget writes nothing and, before
+ * I-11, said nothing either — that is the failure shape this file keeps being
+ * taught about. G33 is the gap this helper exists to close.
+ */
+static bool cfg_env_u64(const char *name, uint64_t max, uint64_t *out,
+                        char *err, size_t errlen) {
+    const char *v = getenv(name);
+    if (!v || !v[0]) return true;
+    uint64_t n = 0;
+    for (const char *q = v; *q; q++) {
+        if (*q < '0' || *q > '9') {
+            if (errlen) snprintf(err, errlen, "%s=\"%s\" is not a non-negative integer", name, v);
+            return false;
+        }
+        if (n > (UINT64_MAX - (uint64_t)(*q - '0')) / 10ull) {
+            if (errlen) snprintf(err, errlen, "%s=\"%s\" overflows", name, v);
+            return false;
+        }
+        n = n * 10ull + (uint64_t)(*q - '0');
+    }
+    if (n > max) {
+        if (errlen) snprintf(err, errlen, "%s=%llu is above %llu, the most this field holds",
+                             name, (unsigned long long)n, (unsigned long long)max);
+        return false;
+    }
+    *out = n;
+    return true;
+}
+
+static bool cfg_apply_env_defaults(server_config *c, char *err, size_t errlen) {
+    const uint64_t MAX_INT = (uint64_t)0x7fffffffull;   /* the token knobs are `int` */
+    uint64_t n = 0;
+    const char *s = getenv("DS4_KV_DISK_DIR");
+    if (s && s[0]) c->kv_disk_dir = s;   /* the environment outlives the process, like argv */
+#define DS4_ENV_INT(NAME, DST)                                                          \
+    do {                                                                                \
+        n = 0;                                                                          \
+        if (!cfg_env_u64(NAME, MAX_INT, &n, err, errlen)) return false;                  \
+        if (getenv(NAME) && getenv(NAME)[0]) (DST) = (int)n;                             \
+    } while (0)
+    DS4_ENV_INT("DS4_KV_CACHE_MIN_TOKENS",      c->kv_cache.min_tokens);
+    DS4_ENV_INT("DS4_KV_CACHE_COLD_MAX_TOKENS", c->kv_cache.cold_max_tokens);
+    DS4_ENV_INT("DS4_KV_CACHE_CONTINUED_TOKENS", c->kv_cache.continued_interval_tokens);
+    DS4_ENV_INT("DS4_KV_CACHE_TRIM_TOKENS",     c->kv_cache.boundary_trim_tokens);
+    DS4_ENV_INT("DS4_KV_CACHE_ALIGN_TOKENS",    c->kv_cache.boundary_align_tokens);
+#undef DS4_ENV_INT
+    n = 0;
+    if (!cfg_env_u64("DS4_KV_DISK_SPACE_MB", UINT64_MAX, &n, err, errlen)) return false;
+    if (getenv("DS4_KV_DISK_SPACE_MB") && getenv("DS4_KV_DISK_SPACE_MB")[0])
+        c->kv_disk_space_mb = n;
+    n = 0;
+    if (!cfg_env_u64("DS4_KV_CACHE_EVICT_WRITE_OLDEST", 1, &n, err, errlen)) return false;
+    if (getenv("DS4_KV_CACHE_EVICT_WRITE_OLDEST") && getenv("DS4_KV_CACHE_EVICT_WRITE_OLDEST")[0])
+        c->kv_cache.evict_write_oldest = (int)n;
+    return true;
+}
+
 static server_config parse_options(int argc, char **argv) {
     server_config c = {
         .engine = {
@@ -17798,6 +17868,14 @@ static server_config parse_options(int argc, char **argv) {
         .mixed_prefill_quantum = 0,
         .vision_cache_mb = (int)SERVER_IMAGE_CACHE_DEFAULT_MB,
     };
+    /* Before the argv loop, on purpose: the environment is the default and a flag
+     * on the command line still wins. */
+    char env_err[192] = {0};
+    if (!cfg_apply_env_defaults(&c, env_err, sizeof(env_err))) {
+        server_log(DS4_LOG_DEFAULT, DS4_LOG_LVL_INFO,
+                   "ds4-server: refusing to start, %s", env_err);
+        exit(2);
+    }
     c.kv_cache = kv_cache_default_options();
 
     bool directional_steering_scale_set = false;
@@ -23824,6 +23902,46 @@ static void test_prompt_tail_coverage_is_the_conversations_own(void) {
  * conversation printed 6,039 identical refusals in a day. The rule under test is
  * what an operator sees, and both reset edges are asserted because a counter that
  * outlives its conversation does not fail, it silences (2026-11-28). */
+/* G33's assertion: the env channel works, argv still beats it, and a bad value is a
+ * refusal that names the variable. The argv half is the one that matters — it is what
+ * lets a launcher or a hand run override the router's row without editing the row. */
+static void test_cfg_env_defaults(void) {
+    static const char *names[] = { "DS4_KV_DISK_DIR", "DS4_KV_DISK_SPACE_MB",
+        "DS4_KV_CACHE_MIN_TOKENS", "DS4_KV_CACHE_COLD_MAX_TOKENS",
+        "DS4_KV_CACHE_CONTINUED_TOKENS", "DS4_KV_CACHE_TRIM_TOKENS",
+        "DS4_KV_CACHE_ALIGN_TOKENS", "DS4_KV_CACHE_EVICT_WRITE_OLDEST" };
+    for (size_t i = 0; i < sizeof(names)/sizeof(names[0]); i++) unsetenv(names[i]);
+    char err[192] = {0};
+    server_config c = {0};
+    setenv("DS4_KV_DISK_SPACE_MB", "32768", 1);
+    setenv("DS4_KV_DISK_DIR", "/tmp/ds4-env-store", 1);
+    setenv("DS4_KV_CACHE_MIN_TOKENS", "8192", 1);
+    TEST_ASSERT(cfg_apply_env_defaults(&c, err, sizeof(err)));
+    TEST_ASSERT(c.kv_disk_space_mb == 32768);
+    TEST_ASSERT(c.kv_disk_dir && !strcmp(c.kv_disk_dir, "/tmp/ds4-env-store"));
+    TEST_ASSERT(c.kv_cache.min_tokens == 8192);
+    TEST_ASSERT(c.kv_cache.cold_max_tokens == 0);          /* untouched, not zeroed by the others */
+
+    /* A bad value refuses and names the variable — it does not become a 0 budget. */
+    setenv("DS4_KV_CACHE_MIN_TOKENS", "banana", 1);
+    TEST_ASSERT(!cfg_apply_env_defaults(&c, err, sizeof(err)));
+    TEST_ASSERT(strstr(err, "DS4_KV_CACHE_MIN_TOKENS") != NULL);
+    TEST_ASSERT(strstr(err, "banana") != NULL);
+    setenv("DS4_KV_CACHE_MIN_TOKENS", "8192", 1);
+    setenv("DS4_KV_CACHE_EVICT_WRITE_OLDEST", "2", 1);     /* the one bounded field */
+    TEST_ASSERT(!cfg_apply_env_defaults(&c, err, sizeof(err)));
+    TEST_ASSERT(strstr(err, "DS4_KV_CACHE_EVICT_WRITE_OLDEST") != NULL);
+    unsetenv("DS4_KV_CACHE_EVICT_WRITE_OLDEST");
+
+    /* argv wins over env: the same variable set, the flag present, the flag's value kept. */
+    for (size_t i = 0; i < sizeof(names)/sizeof(names[0]); i++) unsetenv(names[i]);
+    setenv("DS4_KV_DISK_SPACE_MB", "32768", 1);
+    char *argv[] = { (char *)"ds4-server", (char *)"--kv-disk-space-mb", (char *)"7" };
+    server_config a = parse_options(3, argv);
+    TEST_ASSERT(a.kv_disk_space_mb == 7);
+    for (size_t i = 0; i < sizeof(names)/sizeof(names[0]); i++) unsetenv(names[i]);
+}
+
 static void test_rung_key_refusal_is_reported_once_per_conversation(void) {
     server s = {0};
     server_slot slot = {0};
@@ -27649,6 +27767,7 @@ static void ds4_server_unit_tests_run(void) {
     test_responses_stateless_tool_replay_requires_reasoning();
     test_visible_checkpoint_keys_disk_by_replayed_rendering();
     test_prompt_tail_coverage_is_the_conversations_own();
+    test_cfg_env_defaults();
     test_rung_key_refusal_is_reported_once_per_conversation();
     test_responses_visible_suffix_matches_client_replay();
     test_qwen_responses_final_replay_visible_frontier();

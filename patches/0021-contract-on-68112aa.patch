@@ -1244,7 +1244,7 @@ index 7ffb74f..bf666ab 100644
      return 0;
  }
 diff --git a/ds4_kvstore.c b/ds4_kvstore.c
-index d9d3311..26eca0b 100644
+index d9d3311..2aff17f 100644
 --- a/ds4_kvstore.c
 +++ b/ds4_kvstore.c
 @@ -25,7 +25,7 @@
@@ -2709,7 +2709,7 @@ index d9d3311..26eca0b 100644
              ok = fseeko(fp, 0, SEEK_SET) == 0 &&
                   fwrite(h, 1, sizeof(h), fp) == sizeof(h) &&
                   fflush(fp) == 0;
-@@ -926,34 +1981,775 @@ static void kv_cache_rewrite_trailer(ds4_kvstore *kc, const char *path,
+@@ -926,31 +1981,800 @@ static void kv_cache_rewrite_trailer(ds4_kvstore *kc, const char *path,
      (void)ok;
  }
  
@@ -2731,11 +2731,6 @@ index d9d3311..26eca0b 100644
 -
 -    ds4_tokens store_tokens = {0};
 -    ds4_kvstore_tokens_copy_prefix(&store_tokens, tokens, store_len);
--
--    const int quant_bits = ds4_engine_routed_quant_bits(engine);
--    if (!ds4_kvstore_quant_bits_supported(quant_bits)) {
--        ds4_tokens_free(&store_tokens);
--        return false;
 +/* Supplementary storage: no ordinary entry is removed to
 + * admit a tail. Published tails use at most one eighth of budget, capped at
 + * 16 GiB per resident session, and at most two per session. Existing atomic
@@ -2748,6 +2743,22 @@ index d9d3311..26eca0b 100644
 + * write, a file from a store that never published, a foreign tool's leftover --
 + * is a byte the budget cannot see, and the answer is to refuse the write rather
 + * than publish over an inventory that lies. */
++/* Recreate the store's own directory after someone removed it underneath a running
++ * server.  Called only where the inventory walk failed with ENOENT -- see the call
++ * site in kv_cache_refresh_checked.  ds4_kvstore_open makes this directory once
++ * (:1551), so before this helper the only way back was a restart. */
++static bool kv_cache_recreate_dir(ds4_kvstore *kc) {
++    if (!kv_mkdir_p(kc->dir)) return false;
++    kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
++            "%s: kv cache store directory %s was missing; recreated empty",
++            kv_log_name(kc), kc->dir);
++    return true;
++}
+ 
+-    const int quant_bits = ds4_engine_routed_quant_bits(engine);
+-    if (!ds4_kvstore_quant_bits_supported(quant_bits)) {
+-        ds4_tokens_free(&store_tokens);
+-        return false;
 +static bool kv_cache_refresh_checked(ds4_kvstore *kc) {
 +    kc->inventory_error[0] = '\0';
 +    #define KV_INV_FAIL(fmt, ...) do { \
@@ -2757,6 +2768,22 @@ index d9d3311..26eca0b 100644
 +    char *kept = kv_superseded_take(kc, &marked);
 +    ds4_kvstore_clear(kc);
 +    DIR *dir = opendir(kc->dir);
++    /* The directory is the store's own, and only ds4_kvstore_open made it, once, at
++     * :1551.  Clearing the cache from outside -- the operator's `rm -rf
++     * ~/.ds4/kv/<profile>` -- therefore stopped every checkpoint for the life of the
++     * process: this opendir failure is the one inventory error the write path treats as
++     * fatal (both writers refuse on it), and nothing but a restart put the path back.
++     * Field receipt, 2026-12-14 from 20:40:21: `kv cache skipped … because the store
++     * inventory could not be read (opendir …: No such file or directory)` on every
++     * reason, and `prompt checkpoint not written reason=store-refused` under each one.
++     *
++     * Recreate on ENOENT only.  EACCES, EROFS and a stale mount are not this failure,
++     * and answering them with mkdir would put a cache directory somewhere its owner did
++     * not intend -- the existing fixture asserts the EACCES refusal for exactly that
++     * reason.  The line prints rather than passing silently: an operator who deleted
++     * the cache should see the store come back, and one who did not should see a
++     * directory appear that nobody made. */
++    if (!dir && errno == ENOENT && kv_cache_recreate_dir(kc)) dir = opendir(kc->dir);
 +    if (!dir) { KV_INV_FAIL("opendir %s: %s", kc->dir, strerror(errno)); return false; }
 +    bool ok = true;
 +    struct dirent *de;
@@ -2787,8 +2814,7 @@ index d9d3311..26eca0b 100644
 +        }
 +        free(path);
 +        if (!ok) break;
-     }
--    const int model_id = ds4_engine_model_id(engine);
++    }
 +    if (closedir(dir) != 0) { KV_INV_FAIL("closedir %s: %s", kc->dir, strerror(errno)); ok = false; }
 +    if (ok) kv_superseded_give(kc, kept, marked);
 +    else free(kept);
@@ -2833,9 +2859,7 @@ index d9d3311..26eca0b 100644
 +    }
 +    return ok;
 +}
- 
--    char save_err[160] = {0};
--    const ds4_tokens *live_tokens = ds4_session_tokens(session);
++
 +/* Sessions, not servers: a checkpoint is a frontier for one conversation, so a
 + * box that serves N resident sessions needs room for N of them. Read 0 as 1 so
 + * a store opened without the field keeps the single-session figures exactly. */
@@ -3326,7 +3350,8 @@ index d9d3311..26eca0b 100644
 +        free(plan.rows);
 +        free(text); free(path); ds4_tokens_free(&store_tokens);
 +        return false;
-+    }
+     }
+-    const int model_id = ds4_engine_model_id(engine);
 +
 +    char save_err[160] = {0};
 +    const double save_t0 = kv_now_sec();
@@ -3505,13 +3530,10 @@ index d9d3311..26eca0b 100644
 +        return false;
 +    }
 +    const int model_id = ds4_engine_model_id(engine);
-+
-+    char save_err[160] = {0};
-+    const ds4_tokens *live_tokens = ds4_session_tokens(session);
-     if (!live_tokens ||
-         live_tokens->len != store_tokens.len ||
-         !ds4_tokens_starts_with(live_tokens, &store_tokens))
-@@ -1000,9 +2796,32 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
+ 
+     char save_err[160] = {0};
+     const ds4_tokens *live_tokens = ds4_session_tokens(session);
+@@ -1000,9 +2824,32 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
      char *path = ds4_kvstore_path_for_sha(kc, sha);
      const uint8_t reason_code = ds4_kvstore_reason_code(reason);
  
@@ -3545,7 +3567,7 @@ index d9d3311..26eca0b 100644
          kv_cache_rewrite_trailer(kc, path, text, hooks);
          free(text);
          free(path);
-@@ -1010,6 +2829,30 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
+@@ -1010,6 +2857,30 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
          return true;
      }
  
@@ -3576,7 +3598,7 @@ index d9d3311..26eca0b 100644
      ds4_session_payload_file staged = {0};
      if (ds4_session_stage_payload(session, &staged,
                                    save_err, sizeof(save_err)) != 0) {
-@@ -1053,9 +2896,47 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
+@@ -1053,9 +2924,47 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
          .model_id = (uint8_t)model_id,
          .quant_bits = (uint8_t)quant_bits,
          .ctx_size = (uint32_t)ds4_session_ctx(session),
@@ -3626,7 +3648,7 @@ index d9d3311..26eca0b 100644
  
      kv_buf tmpb = {0};
      kv_buf_printf(&tmpb, "%s.tmp.%ld", path, (long)getpid());
-@@ -1078,12 +2959,14 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
+@@ -1078,12 +2987,14 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
      const uint64_t now = (uint64_t)time(NULL);
      uint8_t h[DS4_KVSTORE_FIXED_HEADER];
      uint8_t ext_flags = trailer_est_bytes > 0 && hooks ? hooks->ext_flag : 0;
@@ -3641,7 +3663,7 @@ index d9d3311..26eca0b 100644
      uint8_t tb[4];
      ds4_kvstore_le_put32(tb, (uint32_t)text_len);
      uint64_t trailer_bytes = 0;
-@@ -1110,6 +2993,9 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
+@@ -1110,6 +3021,9 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
          final_size_over_budget = true;
          ok = false;
      }
@@ -3651,7 +3673,7 @@ index d9d3311..26eca0b 100644
      if (ok && rename(tmp, path) != 0) {
          saved_errno = errno;
          ok = false;
-@@ -1193,31 +3079,113 @@ bool ds4_kvstore_maybe_store_continued(ds4_kvstore *kc,
+@@ -1193,31 +3107,113 @@ bool ds4_kvstore_maybe_store_continued(ds4_kvstore *kc,
      return false;
  }
  
@@ -3777,7 +3799,7 @@ index d9d3311..26eca0b 100644
  int ds4_kvstore_try_load_text(ds4_kvstore *kc,
                                ds4_engine *engine,
                                ds4_session *session,
-@@ -1226,6 +3194,94 @@ int ds4_kvstore_try_load_text(ds4_kvstore *kc,
+@@ -1226,6 +3222,94 @@ int ds4_kvstore_try_load_text(ds4_kvstore *kc,
                                ds4_kvstore_load_result *result,
                                const ds4_kvstore_trailer_hooks *hooks,
                                bool responses_protocol) {
@@ -3872,7 +3894,7 @@ index d9d3311..26eca0b 100644
      if (result) memset(result, 0, sizeof(*result));
      if (effective_prompt) effective_prompt->len = 0;
      if (!kc->enabled || !prompt_text) return 0;
-@@ -1233,8 +3289,9 @@ int ds4_kvstore_try_load_text(ds4_kvstore *kc,
+@@ -1233,8 +3317,9 @@ int ds4_kvstore_try_load_text(ds4_kvstore *kc,
      if (!ds4_kvstore_quant_bits_supported(quant_bits)) return 0;
      const int model_id = ds4_engine_model_id(engine);
      const size_t prompt_bytes = strlen(prompt_text);
@@ -3884,7 +3906,7 @@ index d9d3311..26eca0b 100644
      if (idx < 0) return 0;
  
      ds4_kvstore_entry e = kc->entry[idx];
-@@ -1242,13 +3299,30 @@ int ds4_kvstore_try_load_text(ds4_kvstore *kc,
+@@ -1242,13 +3327,30 @@ int ds4_kvstore_try_load_text(ds4_kvstore *kc,
      const double load_t0 = kv_now_sec();
      FILE *fp = fopen(path, "rb");
      if (!fp) {
@@ -3917,7 +3939,7 @@ index d9d3311..26eca0b 100644
      char *cached_text = NULL;
      if (header_ok) {
          if (hdr.model_id != (uint8_t)model_id) {
-@@ -1259,7 +3333,10 @@ int ds4_kvstore_try_load_text(ds4_kvstore *kc,
+@@ -1259,7 +3361,10 @@ int ds4_kvstore_try_load_text(ds4_kvstore *kc,
              fail_reason = "cached text is longer than prompt";
          } else {
              cached_text = kv_xmalloc((size_t)text_bytes + 1);
@@ -3929,7 +3951,7 @@ index d9d3311..26eca0b 100644
                  header_ok = false;
                  fail_reason = "truncated cached text";
              } else {
-@@ -1279,8 +3356,54 @@ int ds4_kvstore_try_load_text(ds4_kvstore *kc,
+@@ -1279,8 +3384,54 @@ int ds4_kvstore_try_load_text(ds4_kvstore *kc,
      }
      char err[160] = {0};
      int loaded = 0;
@@ -3986,7 +4008,7 @@ index d9d3311..26eca0b 100644
      {
          const ds4_tokens *loaded_tokens = ds4_session_tokens(session);
          if (loaded_tokens && loaded_tokens->len == (int)hdr.tokens) {
-@@ -1290,16 +3413,57 @@ int ds4_kvstore_try_load_text(ds4_kvstore *kc,
+@@ -1290,16 +3441,57 @@ int ds4_kvstore_try_load_text(ds4_kvstore *kc,
                   * the exact token history stored in the payload.  Build the
                   * prompt from that exact history and tokenize only the text
                   * suffix after the byte prefix. */
@@ -4048,7 +4070,7 @@ index d9d3311..26eca0b 100644
              kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
                      "%s: kv cache discarded corrupt text-prefix payload%s%s %s",
                      kv_log_name(kc),
-@@ -1340,8 +3504,30 @@ int ds4_kvstore_try_load_text(ds4_kvstore *kc,
+@@ -1340,8 +3532,30 @@ int ds4_kvstore_try_load_text(ds4_kvstore *kc,
              result->path = kv_xstrdup(path);
          }
      }
@@ -12466,10 +12488,10 @@ index 2c2400b..5abb951 100644
  void raxStart(raxIterator *it, rax *rt);
 diff --git a/tests/test_kvstore_near_tail.c b/tests/test_kvstore_near_tail.c
 new file mode 100644
-index 0000000..d13bc52
+index 0000000..58bb76b
 --- /dev/null
 +++ b/tests/test_kvstore_near_tail.c
-@@ -0,0 +1,2338 @@
+@@ -0,0 +1,2410 @@
 +/* Actual supplementary kvstore regression. Tiny mock session payloads
 + * exercise file publication, eligibility and ownership, not model arithmetic. */
 +#include "ds4.h"
@@ -13881,6 +13903,77 @@ index 0000000..d13bc52
 + * was the `segment unclaimed` line above it, and `evicted … size=` reported the
 + * manifest's billed total -- bytes that stayed on disk because a survivor named them.
 + * The refusal must name the reason; the eviction must add up. */
++/* The operator clears the cache from outside: the directory the store opened at boot is
++ * gone while the server is still running. Before the recreate at ds4_kvstore.c's
++ * inventory walk, this stopped every checkpoint for the life of the process and only a
++ * restart healed it (field receipt 2026-12-14 20:40:21, `the store inventory could not
++ * be read (opendir …: No such file or directory)`). The mutation that turns this red is
++ * dropping the ENOENT retry -- the store then refuses and the directory stays gone. */
++static void cleared_directory_case(ds4_engine *e) {
++    mock_row_rate = 8;
++    mock_pred_row = 3;
++    ds4_session s = {0};
++    for (int i = 0; i < 512; i++) ds4_tokens_push(&s.tokens, i % 26);
++    uint32_t state[4] = {1, 2, 3, 4};
++    memcpy(s.state, state, sizeof(state));
++    char dir[256];
++    strcpy(dir, "/tmp/ds4-kvstore-cleared-XXXXXX");
++    assert(mkdtemp(dir));
++    cap_log_n = 0;
++    cap_log[0] = '\0';
++    ds4_kvstore k = {0};
++    assert(ds4_kvstore_open(&k, dir, 1024, false, ds4_kvstore_default_options(),
++                            "kvstore-cleared", cap_log_add, NULL));
++    assert(store_seg(&k, e, &s, "cleared-before", 128));
++    assert(kv_file_count(dir) > 0);
++    /* Remove what the store published, then the directory itself. */
++    DIR *d = opendir(dir);
++    assert(d);
++    struct dirent *de;
++    while ((de = readdir(d))) {
++        if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
++        char *q = malloc(strlen(dir) + strlen(de->d_name) + 2);
++        sprintf(q, "%s/%s", dir, de->d_name);
++        assert(!unlink(q));
++        free(q);
++    }
++    closedir(d);
++    assert(!rmdir(dir));
++    assert(access(dir, F_OK) != 0);
++    /* The turn that used to be lost: the next checkpoint must write, and the path must
++     * come back with it. */
++    cap_log_n = 0;
++    cap_log[0] = '\0';
++    assert(store_seg(&k, e, &s, "cleared-after", 128));
++    struct stat st;
++    assert(!stat(dir, &st) && S_ISDIR(st.st_mode));
++    assert(kv_file_count(dir) > 0);
++    assert(strstr(cap_log, "was missing; recreated empty"));
++    /* And the scoping that keeps this honest: a directory that exists but cannot be
++     * opened is NOT this failure, and the store must not mkdir its way past it. */
++    fail_dir = 1;
++    cap_log_n = 0;
++    cap_log[0] = '\0';
++    assert(!store_seg(&k, e, &s, "cleared-denied", 128));
++    fail_dir = 0;
++    assert(!strstr(cap_log, "was missing; recreated empty"));
++    ds4_kvstore_close(&k);
++    d = opendir(dir);
++    assert(d);
++    while ((de = readdir(d))) {
++        if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
++        char *q = malloc(strlen(dir) + strlen(de->d_name) + 2);
++        sprintf(q, "%s/%s", dir, de->d_name);
++        assert(!unlink(q));
++        free(q);
++    }
++    closedir(d);
++    assert(!rmdir(dir));
++    mock_row_rate = 0;
++    mock_pred_row = 0;
++    ds4_tokens_free(&s.tokens);
++}
++
 +static void inventory_reason_case(ds4_engine *e) {
 +    mock_row_rate = 8;
 +    mock_pred_row = 3;
@@ -14801,6 +14894,7 @@ index 0000000..d13bc52
 +    conv_id_case(&e);
 +    trailer_rewrite_case(&e);
 +    inventory_reason_case(&e);
++    cleared_directory_case(&e);
 +    retire_rule_case(&e);
 +    rung_protection_case(&e);
 +    unreadable_candidate_names_itself_case(&e);

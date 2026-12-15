@@ -77,4 +77,10 @@ alias = qwen4-35b-a3b-chat, qwen4-35b-a3b-reasoner, qwen4-35b-a3b-no-think, qwen
 [deepseek-v4.1-flash]
 model = @HOME@/repos/ds4/gguf/DeepSeek-V4.1-Flash-1214-IQ2_XXS-Q2_K-imatrix.gguf
 ctx-size = 262144
+# The vision encoder, in llama.cpp's own words ({"-mm","--mmproj"}, common/arg.cpp:2565).
+# update_args renders every preset option into the child's argv (server-models.cpp:353),
+# so this reaches our shim as --mmproj and the shim translates it to ds4's --vision
+# (ds4_shim.cpp). That is the C half of the 2026-12-14 ruling: the INI is the model
+# definition, the shim is the translator, and no script owns a path.
+mmproj = @HOME@/repos/ds4/gguf/DeepSeek-V4.1-Flash-Vision.gguf
 alias = deepseek-v4.1-flash-chat, deepseek-v4.1-flash-reasoner, deepseek-v4.1-flash-no-think, deepseek-v4.1-flash-nothink

@@ -71,8 +71,10 @@ qwen4-35b-a3b          @HOME@/repos/ds4/start-qwen4-35b-1m.sh  KV_GB=96 SESSIONS
 #               and the 340.6 GiB model file streams from the same disk.
 #   WEIGHTS_MIN_GB=330 — the file is 340.60 GiB; a floor above the real size would refuse
 #               a good model and stop the box cold.
-#   VISION_FILE — setenv'd for the child (any KEY=VALUE is, ds4_shim.cpp:326); the shim has
-#               no vision column, so this is the only place the encoder path can live.
+#   NO vision path here, on purpose: the encoder is the INI's mmproj key and the shim
+#               translates it to ds4's --vision (ds4_shim.cpp). A row that also set
+#               VISION_FILE would lose anyway — the shim pushes the INI's value after the
+#               row's, and the model definition outranks the per-box knobs.
 #   MTP off, ladder off: speculation is a Qwen thing here, and a rung on a streamed model
 #               writes the whole payload while the frontier checkpoint already carries.
-deepseek-v4.1-flash     @HOME@/repos/ds4/start-model.sh  KV_GB=32 SESSIONS=1 IDLE_UNLOAD_MIN=15 WEIGHTS_MIN_GB=330 VISION_FILE=@HOME@/repos/ds4/gguf/DeepSeek-V4.1-Flash-Vision.gguf
+deepseek-v4.1-flash     @HOME@/repos/ds4/start-model.sh  KV_GB=32 SESSIONS=1 IDLE_UNLOAD_MIN=15 WEIGHTS_MIN_GB=330

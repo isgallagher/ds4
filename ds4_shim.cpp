@@ -228,6 +228,14 @@ int child_mode(int argc, char ** argv, const char * router_port) {
     // launcher's own default wins and the router advertises a context the engine does
     // not run — the model card lies to every client, and the KV budget is sized wrong.
     const std::string ctx    = flag_value(args, "--ctx-size");
+    // C, the owner's ruling of 2026-12-14: the INI speaks llama.cpp's vocabulary and
+    // THIS file translates it. `mmproj = <file>` is llama.cpp's own key for the vision
+    // encoder (common/arg.cpp:2565, {"-mm","--mmproj"}), and update_args renders every
+    // preset option into the child's argv (server-models.cpp:353, preset.to_args) — the
+    // same channel that already delivers --ctx-size above. ds4 calls the same file
+    // --vision, so the translation lives here rather than in a per-model script, and the
+    // model's encoder path exists in exactly one place: the INI entry.
+    const std::string mmproj = flag_value(args, "--mmproj");
 
     if (alias.empty() || port.empty()) {
         logmsg("the router gave us no --alias/--port (alias='%s' port='%s')", alias.c_str(), port.c_str());
@@ -240,9 +248,34 @@ int child_mode(int argc, char ** argv, const char * router_port) {
         logmsg("no ds4 row for model name='%s' — add it to the model table", alias.c_str());
         return 1;
     }
-    logmsg("child mode: router_port=%s name=%s port=%s host=%s ctx=%s launcher=%s",
+    logmsg("child mode: router_port=%s name=%s port=%s host=%s ctx=%s vision=%s launcher=%s",
            router_port, alias.c_str(), port.c_str(), host.c_str(),
-           ctx.empty() ? "(launcher default)" : ctx.c_str(), row.launcher.c_str());
+           ctx.empty() ? "(launcher default)" : ctx.c_str(),
+           mmproj.empty() ? "(none)" : mmproj.c_str(), row.launcher.c_str());
+
+    // The shim's seam gate. Everything the router needs to know about a model is decided
+    // in the twenty lines below — which launcher, which env, which weights floor — and
+    // none of it was observable without starting a load, which on this box means unmapping
+    // the model that answers the agent (measured 2026-12-14: an unverified launcher gate
+    // printed SEAM OK having run no binary at all). So DS4_SHIM_DRY_RUN=1 prints the
+    // resolved row and the exact env, then exits BEFORE the weights gate and before any
+    // fork: read-only, no fetch, no child, no model touched.
+    if (std::getenv("DS4_SHIM_DRY_RUN") != nullptr) {
+        printf("shim dry run: name=%s\n", alias.c_str());
+        printf("  launcher   %s\n", row.launcher.c_str());
+        printf("  model      %s\n", model.empty() ? "(unset)" : model.c_str());
+        printf("  ctx        %s\n", ctx.empty() ? "(launcher default)" : ctx.c_str());
+        printf("  mmproj     %s -> VISION_FILE\n", mmproj.empty() ? "(none)" : mmproj.c_str());
+        printf("  table env  ");
+        for (const auto & kv : row.env) printf("%s ", kv.c_str());
+        printf("\n");
+        printf("  child env  PORT=%s HOST=%s MODEL=%s CTX=%s VISION_FILE=%s DS4_MODEL_NAME=%s\n",
+               port.c_str(), host.empty() ? "(unset)" : host.c_str(),
+               model.empty() ? "(unset)" : model.c_str(), ctx.empty() ? "(unset)" : ctx.c_str(),
+               mmproj.empty() ? "(unset)" : mmproj.c_str(), alias.c_str());
+        printf("  lock       %s/%s.lock\n", DS4_SHIM_STATE_DIR, alias.c_str());
+        return 0;
+    }
 
     // R6 (design §9.10): weights are the one thing a load cannot work around. The router
     // resolved the name, so the model is DECLARED — that does not mean this box has the
@@ -320,6 +353,10 @@ int child_mode(int argc, char ** argv, const char * router_port) {
     if (!ctx.empty()) env.push_back("CTX=" + ctx);
     env.push_back("DS4_LOCK_FILE=" + std::string(DS4_SHIM_STATE_DIR) + "/" + alias + ".lock");
     env.push_back("DS4_MODEL_NAME=" + alias);
+    // Pushed AFTER row.env on purpose: the env vector is applied in order with overwrite,
+    // so the INI entry beats a stale VISION_FILE= left in the table row. The model
+    // definition is the INI; the row is per-box knobs (budgets, idle timer, weights floor).
+    if (!mmproj.empty()) env.push_back("VISION_FILE=" + mmproj);
     for (const auto & kv : env) {
         size_t eq = kv.find('=');
         if (eq == std::string::npos) continue;
@@ -525,8 +562,17 @@ int child_mode(int argc, char ** argv, const char * router_port) {
 
 int main(int argc, char ** argv) {
     const char * router_port = std::getenv(SERVER_ENV_ROUTER_PORT);
-    if (router_port != nullptr) {
-        return child_mode(argc, argv, router_port);
+    // DS4_SHIM_DRY_RUN=1 answers "which launcher, with which env" without starting
+    // anything. It is decided HERE, before the router/child branch, because a gate must
+    // make its own precondition: the first version put the check inside child_mode, so
+    // running the dry run without LLAMA_SERVER_ROUTER_PORT fell through to llama_server()
+    // with --model still on the argv — measured 2026-12-14, that opened the 340.6 GiB
+    // DeepSeek GGUF beside the serving box and died on
+    // `error loading model hyperparameters: key not found in model: deepseek41.context_length`.
+    // Nothing was resident (the load failed at metadata), but a dry run that can load a
+    // model is not a dry run.
+    if (router_port == nullptr && std::getenv("DS4_SHIM_DRY_RUN") == nullptr) {
+        return llama_server(argc, argv);
     }
-    return llama_server(argc, argv);
+    return child_mode(argc, argv, router_port != nullptr ? router_port : "dry-run");
 }

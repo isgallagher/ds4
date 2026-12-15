@@ -32,6 +32,15 @@
 #   JOB value   launchd label              program                     model
 #   512k        com.ds4.serve-512k         serve-qwen38-512k.sh        Qwen3.8-Flash-Next, ctx 524288
 #   qwen4-1m    com.ds4.serve-qwen4-1m     serve-qwen4-1m.sh           Qwen4-35B-A3B,   ctx 1048576
+#   router      com.ds4.serve-router       serve-router.sh              llama.cpp's router on 8080,
+#                                                                        one ds4 child per INI section
+#
+#   `router` is missing from no table and from no verb list. It was missing from THIS one
+#   until 2026-12-14, and that is the reason the owner tried `kill <pid>` on a KeepAlive job
+#   and then deleted the checkpoint store instead: `JOB=router ./ds4srv stop` had worked all
+#   along (job_label/job_log/job_launcher all know the value at :87-89), and nothing said so.
+#   On the router the useful verbs are start/stop/restart/status/probes; `cutover` and
+#   `revert` govern a profile's prod pointer, and the router has none (docs/CUTOVER.md).
 #
 # ONE AT A TIME, and it is not a preference. Two jobs cannot both run: the engine
 # refuses a second process while another holds the lock (ds4.c:63365) and only one
@@ -588,7 +597,15 @@ CUTOVER_DIR="$HOME/.ds4/cutover"
 RECEIPT="$CUTOVER_DIR/LAST.json"
 PORT="${PORT:-8080}"
 LOAD_TIMEOUT="${LOAD_TIMEOUT:-300}"     # seconds to wait for the server's own listening line
-PROBE_TIMEOUT="${PROBE_TIMEOUT:-180}"   # seconds for the one completion request
+# 600, not the 180 this shipped with. Measured 2026-12-14 21:05: a candidate that answered
+# /v1/models in 6 s was reported CUTOVER FAILED with `the probe completion returned HTTP
+# 000`, because the one completion request carries a COLD load of the whole profile, and one
+# cold load outran 180 s. The same bytes reached redeploy-ok 20 minutes later in 25 s, so
+# which of the two changed variables decided it (this ceiling, or the previous child still
+# holding ~85 GiB) is NOT established — and the ceiling is the cheap one to keep. A probe
+# whose clock is shorter than the thing it probes reports a healthy build as failed.
+PROBE_TIMEOUT="${PROBE_TIMEOUT:-600}"   # seconds for the one completion request
+PROBE_SETTLE="${PROBE_SETTLE:-120}"     # seconds the pass check may re-ask a settling door
 
 link_target() { # absolute path a symlink points at; empty when it is missing or dangling
     local t
@@ -683,6 +700,21 @@ probe_live() { # the pass checks, against whatever is listening. Read-only.
     fi
     say "  ok    resident $((rss / 1024)) MiB of $limit MiB wired"
     return 0
+}
+
+probe_live_settled() { # probe_live, re-asked while a door that just restarted settles
+    # A safety net that judges once judges the restart it just asked for. Measured
+    # 2026-12-14 21:05: the auto-revert printed `REVERT FAILED TOO — /v1/models answered no
+    # model id` about a door that answered fine 25 s later, and the receipt recorded
+    # `stuck` — a durable claim of an incident that never happened. Bounded, and it prints
+    # what it waited on, so a real failure still lands with its own reason.
+    local waited=0
+    while :; do
+        probe_live && return 0
+        [ "$waited" -ge "$PROBE_SETTLE" ] && return 1
+        say "  … $FAIL_WHY — re-asking in 5s (${waited}s of ${PROBE_SETTLE}s)"
+        sleep 5; waited=$((waited + 5))
+    done
 }
 
 wait_listening() { # tail the job's log from a byte marker for the server's own line
@@ -845,7 +877,7 @@ do_cutover() {
     else
         do_restart || fail "kickstart failed after the flip — run ./ds4srv revert"
     fi
-    if wait_listening "$mark" && probe_live; then
+    if wait_listening "$mark" && probe_live_settled; then
         write_prod_json "$cand_abs" "cutover ${note:-no note}"
         write_receipt "cut" "cutover" "$prod_now" "$cand_abs" "${note:-pass checks green}"
         say "CUTOVER OK — prod is $(name "$cand_abs")"
@@ -863,8 +895,14 @@ do_cutover() {
     [ -n "$prev" ] || { write_receipt "stuck" "cutover" "$prod_now" "$cand_abs" "$FAIL_WHY — no previous pointer"; fail "no previous pointer — restore by hand: ln -sfn $prod_now $LINK_PROD then ./ds4srv restart"; }
     say "reverting to $(name "$prev")"
     flip_to "$prev"
+    # A FRESH marker for the revert's own restart. `$mark` was taken before the candidate's
+    # restart, so the candidate's own `listening` line already sits above it and
+    # wait_listening answers "after 0s" for a server that has not started — the same false
+    # positive the marker was invented to stop (2026-12-12), reached again from the other
+    # side. The pass condition has to belong to the restart it is checking.
+    local mark_rev; mark_rev=$(( $(wc -c < "$LOG" 2>/dev/null || echo 0) + 1 ))
     do_restart || true
-    if wait_listening "$mark" && probe_live; then
+    if wait_listening "$mark_rev" && probe_live_settled; then
         write_receipt "reverted" "cutover" "$cand_abs" "$prev" "$FAIL_WHY"
         say "REVERTED — $(name "$prev") is serving again. The candidate stays on disk, unbroken."
     else
@@ -891,7 +929,7 @@ do_revert() {
     local mark; mark=$(( $(wc -c < "$LOG" 2>/dev/null || echo 0) + 1 ))
     flip_to "$prev"
     if target_loaded; then do_restart || true; else do_start || fail "the job would not start"; fi
-    if wait_listening "$mark" && probe_live; then
+    if wait_listening "$mark" && probe_live_settled; then
         write_prod_json "$prev" "reverted from ${now:-unknown}"
         write_receipt "reverted" "revert" "$now" "$prev" "operator revert"
         say "REVERT OK — prod is $(name "$prev")"

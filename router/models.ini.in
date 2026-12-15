@@ -64,3 +64,17 @@ alias = qwen3.8-flash-next-chat, qwen3.8-flash-next-reasoner, qwen3.8-flash-next
 model = @HOME@/gguf/Qwen4-35B-A3B-BF16.gguf
 ctx-size = 1048576
 alias = qwen4-35b-a3b-chat, qwen4-35b-a3b-reasoner, qwen4-35b-a3b-no-think, qwen4-35b-a3b-nothink
+
+# DeepSeek V4.1 Flash, the 1214 checkpoint. Only keys llama.cpp defines may live here:
+# common/preset.cpp:322-331 THROWS on anything it does not recognize and the router loads
+# this file with ignore_unknown_keys = false (common/preset.h:64), so a ds4 knob here stops
+# the door from starting at all. KV_GB, SESSIONS, IDLE_UNLOAD_MIN, WEIGHTS_MIN_GB and
+# VISION_FILE therefore live in models.table, which the shim setenv's for the child.
+# ctx 262144, not upstream's 32768 example: V4.1 carries 6.26 KiB of KV per token measured
+# on this box 2026-11-26, so 262,144 tokens costs 1.64 GiB and an agent conversation
+# actually fits, while the 152 GiB of main weights stream and the expert cache stays
+# automatic (docs/MODELS.md, "On one 128 GB Mac, use SSD streaming").
+[deepseek-v4.1-flash]
+model = @HOME@/repos/ds4/gguf/DeepSeek-V4.1-Flash-1214-IQ2_XXS-Q2_K-imatrix.gguf
+ctx-size = 262144
+alias = deepseek-v4.1-flash-chat, deepseek-v4.1-flash-reasoner, deepseek-v4.1-flash-no-think, deepseek-v4.1-flash-nothink

@@ -78,6 +78,19 @@ say "config rendered  : $STATE_DIR/models.ini + models.table (@HOME@ -> $HOME)"
 # volume full — and a full volume is the failure that made the store refuse every
 # write for a day in November. Refuse the SET at build time; never plan to delete
 # after. The weights count too: they live on the same volume as the stores.
+#
+# G34 — two questions, not one. The capacity line answers a fresh box: can the set
+# ever fit this volume? A working box has already spent the space, on the weights and
+# on the stores themselves, so the second line asks whether the declared budgets can
+# still be reached from what is free now. held = the bytes the stores already hold,
+# credited against the sum; only the remainder has to fit in free space. Measured
+# 2026-12-15: budgets 368 GiB, stores hold 241 GiB, free 199 GiB → 127 GiB of headroom
+# fits, leaving 72 GiB against the 100 GiB floor (a warning, not a refusal: the stores
+# evict at their own budgets and a live box does not stop building for a soft floor).
+# The per-row form G34 first proposed ("refuse when a row's KV_GB exceeds free space")
+# is wrong on a live store: qwen3.8's 240 GiB budget exceeds 199 GiB free while its
+# store already holds 240 GiB of it. The aggregate check implies the per-row one
+# (headroom_i ≤ sum − held, and held_i ≤ KV_GB_i), so it is not repeated.
 # ---------------------------------------------------------------------------
 KV_STORE_ROOT="${KV_STORE_ROOT:-$HOME/.ds4/kv}"
 FLOOR_GB="${FLOOR_GB:-100}"          # free space the box always keeps for itself
@@ -88,6 +101,9 @@ while IFS= read -r gb; do weight_gib=$(( weight_gib + gb )); done < <(
     | while IFS= read -r p; do [ -f "$p" ] && stat -f%z "$p"; done \
     | awk '{ printf "%.0f\n", $1 / 1073741824 }')
 vol_gib=$(df -g "$KV_STORE_ROOT" 2>/dev/null | awk 'NR==2 { print $2 }')
+avail_gib=$(df -g "$KV_STORE_ROOT" 2>/dev/null | awk 'NR==2 { print $4 }')
+held_gib=$(du -sk "$KV_STORE_ROOT" 2>/dev/null | awk 'NR==1 { printf "%.0f\n", $1 / 1048576 }')
+held_gib=${held_gib:-0}
 if [ -z "$vol_gib" ] || [ "$vol_gib" = "0" ]; then
   say "store maximum : SKIPPED — no capacity readable at $KV_STORE_ROOT (set KV_STORE_ROOT= to check the right volume)"
 elif [ "$kv_sum" = "0" ]; then
@@ -96,7 +112,15 @@ else
   need_gib=$(( kv_sum + weight_gib + FLOOR_GB ))
   say "store maximum : budgets ${kv_sum} GiB + weights ${weight_gib} GiB + floor ${FLOOR_GB} GiB = ${need_gib} GiB against a ${vol_gib} GiB volume at $KV_STORE_ROOT"
   [ "$need_gib" -le "$vol_gib" ] || die "the declared set cannot fit this volume: ${kv_sum} GiB of KV budgets + ${weight_gib} GiB of weights + a ${FLOOR_GB} GiB floor = ${need_gib} GiB against ${vol_gib} GiB. Cut a KV_GB, drop a model, or point KV_STORE_ROOT at the volume that will hold it."
-  say "store maximum : ok — the sum fits, so no child can be refused after it starts writing"
+  grow_gib=$(( kv_sum - held_gib )); [ "$grow_gib" -lt 0 ] && grow_gib=0
+  left_gib=$(( avail_gib - grow_gib ))
+  say "store maximum : free ${avail_gib} GiB, stores hold ${held_gib} GiB → budgets need ${grow_gib} GiB more, leaving ${left_gib} GiB free"
+  [ "$grow_gib" -le "$avail_gib" ] || die "the declared budgets cannot be reached on this volume: budgets ${kv_sum} GiB, the stores already hold ${held_gib} GiB, so ${grow_gib} GiB more is needed and only ${avail_gib} GiB is free at $KV_STORE_ROOT. Cut a KV_GB or point KV_STORE_ROOT at the volume that will hold it."
+  if [ "$left_gib" -lt "$FLOOR_GB" ]; then
+    say "store maximum : WARNING — filling the declared budgets leaves ${left_gib} GiB free, below the ${FLOOR_GB} GiB floor by $(( FLOOR_GB - left_gib )) GiB (warn only: the stores evict at their own budgets)"
+  else
+    say "store maximum : ok — the sum fits, so no child can be refused after it starts writing"
+  fi
 fi
 
 /usr/bin/clang++ -std=c++17 -O2 \

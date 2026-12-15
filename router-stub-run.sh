@@ -154,11 +154,20 @@ ctx-size = 4096
 
 # R6, the half gamma does not prove: a file that EXISTS but is SHORT. The shim refuses a
 # zero-byte file on its own rule (a truncated download is exactly that), so gamma's refusal
-# happens with WEIGHTS_MIN_GB reading 0 — measured 2026-12-15, `want >= 0` on a missing file.
+# happens with WEIGHTS_MIN_GB reading 0 — measured 2026-12-15, 'want >= 0' on a missing file.
 # delta is the case where the row's floor is the only thing that refuses, which is the case
 # the knob needs a test for. Added with the fix that made the row reach the guard at all.
 [stub-delta]
 model = $WORK/delta.gguf
+ctx-size = 4096
+
+# G36: the free-space guard for a LAUNCHER row. Before 2026-12-15 the check lived in
+# engine_guards and ran only for rows that name ds4-server; stub-epsilon names a
+# script (like qwen3.8 and qwen4 do) and its row declares a budget this volume cannot
+# reach, so the shim must refuse before the fork. The weights file exists, so the
+# weights gate passes and only the free-space guard can refuse.
+[stub-epsilon]
+model = $WORK/epsilon.gguf
 ctx-size = 4096
 EOF
 # The stub weight files are 4 bytes of text, not empty: the R6 guard refuses a zero-byte
@@ -166,6 +175,7 @@ EOF
 # "weights present" has to put something in the file. The stub launcher never reads it.
 printf 'stub' > "$WORK/alpha.gguf"; printf 'stub' > "$WORK/beta.gguf"
 printf 'stub' > "$WORK/delta.gguf"   # exists, 4 bytes: only the row's floor can refuse it
+printf 'stub' > "$WORK/epsilon.gguf" # exists, 4 bytes: only the row's KV_GB can refuse it
 # gamma.gguf is deliberately NOT created — that is the R6 test
 
 cat > "$WORK/models.table" <<EOF
@@ -173,6 +183,7 @@ stub-alpha  $WORK/stub/serve.sh  KV_DIR=$WORK/kv-alpha $A_ALIAS_ENV $A_IDLE_ENV 
 stub-beta   $WORK/stub/serve.sh  KV_DIR=$WORK/kv-beta $B_ALIAS_ENV $B_IDLE_ENV
 stub-gamma  $WORK/stub/serve.sh  KV_DIR=$WORK/kv-gamma WEIGHTS_MIN_GB=1
 stub-delta  $WORK/stub/serve.sh  KV_DIR=$WORK/kv-delta WEIGHTS_MIN_GB=2
+stub-epsilon $WORK/stub/serve.sh  KV_DIR=$WORK/kv-epsilon KV_GB=999999
 EOF
 # R4: the idle signal the shim polls. This file is the only variable between the two arms
 # of IDLETEST: requests_in_flight=0 must unload the model, =1 must not. `connections` is
@@ -340,9 +351,9 @@ if [ "${SELFTEST:-0}" = 1 ]; then
 
     echo "=== 1. the router's own view of the names ==="
     models=$(curl -s -m 10 "http://127.0.0.1:$PORT/v1/models" | jq -r '[.data[].id] | join(",")')
-    [ "$models" = "stub-alpha,stub-beta,stub-delta,stub-gamma" ] \
+    [ "$models" = "stub-alpha,stub-beta,stub-delta,stub-epsilon,stub-gamma" ] \
         && ok "GET /v1/models lists one entry per declared instance: $models" \
-        || bad "GET /v1/models -> '$models', expected the four names sorted"
+        || bad "GET /v1/models -> '$models', expected the five names sorted"
     # The card question is DISCOVERABILITY, not entry count. Measured 2026-12-12 against a
     # live router on the real INI: each entry carries an `aliases` array (server-models.cpp
     # :2520 {"aliases", meta.aliases}), so a client that reads the card DOES see the
@@ -439,6 +450,19 @@ if [ "${SELFTEST:-0}" = 1 ]; then
     printf '%s\n' "$delta_line" | grep -q 'want >= 2147483648' \
         && ok "and it refused against the ROW's floor: $(printf '%s' "$delta_line" | sed 's/.*\[shim\] //' | cut -c1-104)..." \
         || bad "delta's own refusal line does not cite 2147483648 (got: '${delta_line:-none}') — the row's WEIGHTS_MIN_GB never reached the guard. That is the 2026-12-12 defect, back."
+
+    echo "=== 7. G36: the free-space guard fires for a LAUNCHER row (the rows that never had it) ==="
+    ask "stub-epsilon"
+    [ "$code" != 200 ] \
+        && ok "model=stub-epsilon -> HTTP $code (not served): $(printf '%s' "$body" | head -c 90)" \
+        || bad "model=stub-epsilon was SERVED with KV_GB=999999 — the free-space guard did not fire"
+    eps_line=$(grep -a "name=stub-epsilon" "$WORK/router.log" | grep -a 'declares KV_GB=' | head -1)
+    printf '%s\n' "$eps_line" | grep -q 'declares KV_GB=999999' \
+        && ok "and it named the row's budget and the free space: $(printf '%s' "$eps_line" | sed 's/.*\[shim\] //' | cut -c1-110)..." \
+        || bad "no free-space refusal naming stub-epsilon and KV_GB=999999 (got: '${eps_line:-none}') — the guard never read the row's KV_GB"
+    grep -a "name=stub-epsilon" "$WORK/router.log" | grep -qa 'weights missing or short' \
+        && bad "stub-epsilon was refused by the weights gate — the file exists, so the free-space guard is what had to refuse" \
+        || ok "the weights gate passed (the file exists), so the refusal is the free-space guard"
 
     echo ""
     kill -TERM "$ROUTER_PID" 2>/dev/null

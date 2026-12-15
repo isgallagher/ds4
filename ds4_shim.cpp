@@ -50,6 +50,7 @@
 #include <sys/stat.h>
 #include <sys/mount.h>
 #include <sys/sysctl.h>
+#include <dirent.h>
 #include <netdb.h>
 #include <unistd.h>
 
@@ -472,6 +473,93 @@ bool engine_guards(const std::vector<std::string> & argv, const std::string & bi
     return true;
 }
 
+// G36 — the free-space guard for EVERY row, not only the engine rows. Until 2026-12-15
+// this question lived inside engine_guards and therefore ran only for a row that names
+// ds4-server; the two launcher rows (qwen3.8, qwen4) depended on whatever their own
+// scripts checked. It is G34's corrected question: can THIS model's declared budget
+// (KV_GB) still be reached from the space free now? The bytes its store already holds
+// count against the budget; only the remainder has to fit in free space. Measured
+// 2026-12-15: qwen3.8's KV_GB=240 exceeds the 199 GiB free, and that is fine because its
+// store already holds 240 GiB of the budget — a refusal on the raw comparison would
+// refuse a full, working store (the rule G34 first proposed and then corrected).
+//
+// The store directory is derived from the model and the context: <slug>-<ctx>-<frame>,
+// where the frame suffix is the family's or the launcher's, so a prefix match
+// <slug>-<ctx>-* covers both. An engine row passes the directory it computed exactly,
+// because a KV_DIR override points outside the root and the prefix would miss it.
+static long long dir_bytes(const std::string & dir) {
+    DIR *d = opendir(dir.c_str());
+    if (d == nullptr) return 0;
+    long long total = 0;
+    struct dirent *e;
+    while ((e = readdir(d)) != nullptr) {
+        if (e->d_name[0] == '.' &&
+            (e->d_name[1] == '\0' || (e->d_name[1] == '.' && e->d_name[2] == '\0'))) continue;
+        struct stat st;
+        const std::string f = dir + "/" + e->d_name;
+        if (stat(f.c_str(), &st) == 0 && S_ISREG(st.st_mode)) total += (long long)st.st_size;
+    }
+    closedir(d);
+    return total;
+}
+
+static long long prefix_bytes(const std::string & root, const std::string & prefix) {
+    DIR *d = opendir(root.c_str());
+    if (d == nullptr) return 0;
+    long long total = 0;
+    struct dirent *e;
+    while ((e = readdir(d)) != nullptr) {
+        const std::string name = e->d_name;
+        if (name.size() > prefix.size() && name.compare(0, prefix.size(), prefix) == 0)
+            total += dir_bytes(root + "/" + name);
+    }
+    closedir(d);
+    return total;
+}
+
+bool free_space_guard(const std::string & alias, const std::string & model,
+                      const std::string & ctx, const std::string & known_dir, long long kv_gb) {
+    const std::string home = home_or_empty();
+    if (home.empty()) return true;
+    struct statfs sf;
+    if (statfs(home.c_str(), &sf) != 0) {
+        logmsg("note: free space at %s is not readable (%s) — the free-space guard is skipped",
+               home.c_str(), std::strerror(errno));
+        return true;
+    }
+    const long long free_gb = (long long)sf.f_bavail * sf.f_bsize / (1024LL * 1024 * 1024);
+    long long held = 0;
+    std::string where;
+    if (!known_dir.empty()) {
+        where = known_dir;
+        held = dir_bytes(known_dir);
+    } else if (!ctx.empty() && !model.empty() && model != "unknown") {
+        std::string slug = basename_of(model);
+        const std::string gguf = ".gguf";
+        if (slug.size() > gguf.size() &&
+            slug.compare(slug.size() - gguf.size(), gguf.size(), gguf) == 0)
+            slug = slug.substr(0, slug.size() - gguf.size());
+        const std::string root = home + "/.ds4/kv";
+        const std::string prefix = slug + "-" + ctx + "-";
+        where = root + "/" + prefix + "*";
+        held = prefix_bytes(root, prefix);
+    } else {
+        logmsg("note: name=%s has no ctx-size, so its store directory cannot be named — the free-space guard is skipped",
+               alias.c_str());
+        return true;
+    }
+    const long long held_gb = held / (1024LL * 1024 * 1024);
+    const long long headroom = kv_gb > held_gb ? kv_gb - held_gb : 0;
+    if (headroom > free_gb) {
+        logmsg("refusing: name=%s declares KV_GB=%lld and its store at %s already holds %lld GiB, "
+               "so %lld GiB more is needed and only %lld GiB is free — this store cannot reach its "
+               "budget on this volume (G36)",
+               alias.c_str(), kv_gb, where.c_str(), held_gb, headroom, free_gb);
+        return false;
+    }
+    return true;
+}
+
 void on_signal(int sig) {
     (void)sig;
     g_stop_requested = true;
@@ -702,6 +790,15 @@ int child_mode(int argc, char ** argv, const char * router_port) {
     // definition is the INI; the row is per-box knobs (budgets, idle timer, weights floor).
     if (!mmproj.empty()) env.push_back("VISION_FILE=" + mmproj);
     apply_env(env);
+
+    // G36 — the free-space guard runs for EVERY row, engine or script. Before 2026-12-15 it
+    // ran only inside engine_guards, which is engine rows only; the two launcher rows
+    // depended on whatever their own scripts checked. Before the fork, so a refusal is a
+    // refusal to start a process.
+    if (!free_space_guard(alias, model, ctx, engine_mode ? kv_dir : std::string(),
+                          env_int("KV_GB", 32))) {
+        return 1;
+    }
 
     // The engine path: the guards the launcher owned, then exec the engine. A refusal here
     // is before the fork, so the router sees a child that never started rather than one

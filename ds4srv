@@ -401,6 +401,33 @@ do_doctor() {
             || { say "  model set MISSING: $rs/models.ini — run ./build-router.sh"; bad=1; }
         [ -f "$rs/models.table" ] && say "  ds4 table ok     $rs/models.table" \
             || { say "  ds4 table MISSING: $rs/models.table — run ./build-router.sh"; bad=1; }
+        # G36 / C-5 — the card the router publishes against the child that serves it.
+        # Model-free: it asks only children the router already reports as loaded, and it
+        # never issues a completion (a completion is the probe that loads a model). The
+        # router validates names against its own declarations; the child is what actually
+        # serves them, so this is the half that catches an INI section naming a model the
+        # child does not advertise.
+        if curl -s -m 5 "http://127.0.0.1:$PORT/v1/models" >/dev/null 2>&1; then
+            local cards card_ok=1 loaded_n=0 loaded_ok=0 name cport child_id
+            cards=$(curl -s -m 5 "http://127.0.0.1:$PORT/v1/models" 2>/dev/null)
+            while IFS=$'\t' read -r name cport; do
+                [ -n "$name" ] || continue
+                [ -n "$cport" ] || continue
+                loaded_n=$((loaded_n + 1))
+                child_id=$(curl -s -m 5 "http://127.0.0.1:$cport/v1/models" 2>/dev/null | jq -r '.data[0].id // empty')
+                if [ "$child_id" = "$name" ]; then
+                    loaded_ok=$((loaded_ok + 1))
+                else
+                    say "  model card MISMATCH  $name: the child on port $cport advertises '${child_id:-nothing}' — the section names a model the child does not serve (C-5)"
+                    card_ok=0
+                fi
+            done < <(printf '%s' "$cards" | jq -r '.data[]? | select(.status.value=="loaded") | [.id, ((.status.args // []) | (index("--port")) as $i | if $i == null then "" else .[$i+1] end)] | @tsv' 2>/dev/null)
+            if [ "$card_ok" = 0 ]; then bad=1
+            elif [ "$loaded_n" = 0 ]; then say "  model cards      none loaded — the child check is skipped (a loaded child is what proves it)"
+            else say "  model cards ok   $loaded_ok loaded child(ren) advertise the name the router declares"; fi
+        else
+            say "  model cards      the router is not answering on $PORT — skipped"
+        fi
     else
         [ -x "$REPO/$LAUNCHER" ] && say "  launcher ok       $LAUNCHER" \
             || { say "  launcher MISSING or not executable: $LAUNCHER"; bad=1; }

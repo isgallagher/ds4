@@ -21,9 +21,17 @@
 #               child unloads itself (the shim SIGTERMs the engine so it writes its
 #               shutdown checkpoint, then exits 0 so the router reads it as intended and
 #               not as a crash; measured 2026-12-12, gap G7). 0 or absent = never. The
-#               shim reads the engine's own GET /status `connections` count, because the
-#               router reports only whether a model is LOADED and this shim is not a proxy.
-#               His #8 asked for 15.
+#               shim reads the engine's own GET /status `requests_in_flight` count, because
+#               the router reports only whether a model is LOADED and this shim is not a proxy.
+#               His #8 asked for 15, and 15 is right for every model EXCEPT the resident one.
+#               RESIDENCY PAIRING (owner ruling 2026-12-14): the model that sets
+#               `load-on-startup = true` in models.ini sets IDLE_UNLOAD_MIN=0 here. Without
+#               the pair, the box would idle its own resident model out at 15 minutes and
+#               the next agent turn would pay a cold load — the INI says who starts resident,
+#               and this column is what keeps the shim from volunteering that model for
+#               eviction overnight. The router's LRU still takes it if another model is
+#               requested (llama.cpp's `pin` key, which would prevent even that, is
+#               commented out upstream at common/arg.cpp:4896-4900).
 #   KV_GB       the checkpoint-store budget for THIS model. The sum of this column across
 #               the file is the shared maximum gap G10 is about: one store's inventory
 #               sees only its own directory, so the sum is the only number that knows the
@@ -49,7 +57,10 @@
 # REQ-12 asked for: the pin move brings the model support, these two lines wire it up.
 
 # name                 launcher                    ds4 knobs (env the launcher already reads)
-qwen3.8-flash-next     @HOME@/repos/ds4/start-qwen38-512k.sh   KV_GB=240 SESSIONS=1 YARN=2.0 IDLE_UNLOAD_MIN=15 WEIGHTS_MIN_GB=60
+# the resident model: load-on-startup = true in models.ini, IDLE_UNLOAD_MIN=0 here. See the
+# RESIDENCY PAIRING note above — the two are one decision, expressed in two files, and the
+# router refuses to start if a second section also claims residency.
+qwen3.8-flash-next     @HOME@/repos/ds4/start-qwen38-512k.sh   KV_GB=240 SESSIONS=1 YARN=2.0 IDLE_UNLOAD_MIN=0 WEIGHTS_MIN_GB=60
 #   ANY OTHER KEY=VALUE is setenv'd for the child (ds4_shim.cpp's apply_env, called
 #   before the guards so the shim reads the same row it hands down), which is how
 #   DS4_CACHE_MISS_DEBUG=1 got armed on the qwen4 row on 2026-12-13: gap G18 needs the

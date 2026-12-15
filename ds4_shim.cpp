@@ -63,7 +63,8 @@ std::atomic<bool>  g_stop_requested{false};
 // the ds4 table row for one model name: the launcher to run and the env to run it with
 struct model_row {
     std::string launcher;
-    std::vector<std::string> env;  // "KEY=VALUE"
+    std::vector<std::string> env;      // "KEY=VALUE" on this model's own row
+    std::vector<std::string> defaults; // "KEY=VALUE" from the table's [*] service row
     bool found = false;
 };
 
@@ -196,6 +197,14 @@ int child_requests_in_flight(const std::string & host, const std::string & port)
 // the config — the preset INI cannot carry a ds4 key (common/preset.cpp:328 refuses
 // any key llama.cpp does not define), so budgets, KV directories and the per-model
 // instance lock live here (design §9.2).
+//
+// A row whose first token is `[*]` is the SERVICE-LEVEL default: its KEY=VALUE pairs apply
+// to every model and the model's own row overrides what it repeats. Same idiom as the INI's
+// `[*]` section, and the reason it exists is his ruling of 2026-12-15: the idle unload is
+// one timeout for the service (15 minutes), not a value to re-type per model — "i want it to
+// auto unload after a timeout that is configurable from the service level". The model rows
+// stay the place for values that are genuinely per-model (the store budget, the weights
+// floor), and the default row is the place for the ones that are not.
 model_row lookup_row(const std::string & name) {
     model_row row;
     const char * path = std::getenv("DS4_ROUTER_TABLE");
@@ -221,11 +230,17 @@ model_row lookup_row(const std::string & name) {
             if (j > i) tok.emplace_back(line.substr(i, j - i));
             i = j;
         }
-        if (tok.size() < 2 || tok[0] != name) continue;
+        if (tok.size() < 2) continue;
+        if (tok[0] == "[*]") {
+            // the default row: collected on every pass, so its position in the file does
+            // not matter, and a table without one simply has no defaults
+            for (size_t k = 1; k < tok.size(); k++) row.defaults.push_back(tok[k]);
+            continue;
+        }
+        if (tok[0] != name) continue;
         row.found    = true;
         row.launcher = tok[1];
         for (size_t k = 2; k < tok.size(); k++) row.env.push_back(tok[k]);
-        break;
     }
     std::fclose(f);
     return row;
@@ -511,6 +526,11 @@ int child_mode(int argc, char ** argv, const char * router_port) {
     // argument list and not that the row works). The same reading happens below in
     // build_engine_argv (KV_GB, SESSIONS), so a late apply would have given every model the
     // default 32 GiB store.
+    //
+    // defaults first, then the row: the service row says what every model gets, the model
+    // says what differs. PORT/HOST arrive later still and outrank both, because the router
+    // assigns them.
+    apply_env(row.defaults);
     apply_env(row.env);
 
     // Step 3: does this row name the engine, or a script? A basename of ds4-server means
@@ -582,8 +602,16 @@ int child_mode(int argc, char ** argv, const char * router_port) {
         printf("  ctx        %s\n", ctx.empty() ? "(launcher default)" : ctx.c_str());
         printf("  mmproj     %s -> VISION_FILE\n", mmproj.empty() ? "(none)" : mmproj.c_str());
         printf("  table env  ");
+        for (const auto & kv : row.defaults) printf("%s ", kv.c_str());
+        printf("| ");
         for (const auto & kv : row.env) printf("%s ", kv.c_str());
         printf("\n");
+        // what the child actually gets, after the service row and the model row are merged,
+        // for the knobs a human tunes: printed because "which value won" is the question
+        // every one of these three sessions ended up asking by hand
+        printf("  effective  IDLE_UNLOAD_MIN=%d KV_GB=%d SESSIONS=%d WEIGHTS_MIN_GB=%d\n",
+               env_int("IDLE_UNLOAD_MIN", 0), env_int("KV_GB", 32), env_int("SESSIONS", 1),
+               env_int("WEIGHTS_MIN_GB", 0));
         printf("  child env  PORT=%s HOST=%s MODEL=%s CTX=%s VISION_FILE=%s DS4_MODEL_NAME=%s\n",
                port.c_str(), host.empty() ? "(unset)" : host.c_str(),
                model.empty() ? "(unset)" : model.c_str(), ctx.empty() ? "(unset)" : ctx.c_str(),
@@ -748,6 +776,17 @@ int child_mode(int argc, char ** argv, const char * router_port) {
     long idle_quiet = 0;   // seconds the child has reported zero requests in flight
     long tick_ms    = 0;   // the poll loop wakes every 200 ms; probe every 15 s
     if (idle_seconds > 0) {
+        // PER CHILD, and that is the ruling, not an accident of the code (owner,
+        // 2026-12-15): "so each child gets unloaded after it's been idle for 15 minutes. so
+        // if we only have 1 model loaded, there's only one timer." — and earlier the same
+        // morning, "we could have multiple models loaded (we dont because we don't have th
+        // ram available) but someone else using this could. so it should be per child".
+        // The clock is this child's own requests_in_flight, so a model busy on one name
+        // neither holds nor releases another model's slot, and the number of timers on a box
+        // equals the number of loaded models. On this box --models-max 1 means one child,
+        // which is why the per-child and the cumulative reading agreed here until his
+        // question made someone write it down; per-child is the rule that stays true on a
+        // box with the RAM for several.
         logmsg("idle unload armed: name=%s unloads after %lds with no request in flight",
                alias.c_str(), idle_seconds);
     }

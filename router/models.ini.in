@@ -64,14 +64,24 @@ stop-timeout = 180
 # putting the decision here, and the reason only one section below sets it true.
 #
 # WHAT IT DOES NOT DO, so nobody reads this as a guarantee: it makes a model *start*
-# resident. It does not make one *un-evictable*. llama.cpp has the key for that — `pin`,
-# "do not unload this model if models_max is exceeded" — and at this pin it is commented
-# out (common/arg.cpp:4896-4900), so nothing is implemented. The router's eviction is plain
-# LRU on last_used, skipping busy and not-yet-ready models (pick_victim,
-# server-models-sched.cpp:97-116), and the log line is `evicting idle LRU name=… for a
-# queued request` (measured 2026-12-14 23:43 against deepseek-v4.1-flash). The second half
-# of the pairing lives in our own file: the resident model's row in models.table sets
-# IDLE_UNLOAD_MIN=0, so the shim's idle timer never volunteers it for eviction either.
+# resident. It does not make one *un-evictable*, and it does not exempt the model from the
+# idle unload. Two separate facts:
+#   * llama.cpp has a key for un-evictability — `pin`, "do not unload this model if
+#     models_max is exceeded" — and at this pin it is commented out (common/arg.cpp:4896-4900),
+#     so nothing is implemented. Eviction is plain LRU on last_used, skipping busy and
+#     not-yet-ready models (pick_victim, server-models-sched.cpp:97-116), and the log line is
+#     `evicting idle LRU name=… for a queued request` (measured 2026-12-14 23:43).
+#   * the idle unload is a SERVICE setting and it applies to the resident model too
+#     (owner ruling 2026-12-15: "I do want it to auto unload after a timeout that is
+#     configurable from the service level. i think i said 15 minutes previously." then "so
+#     each child gets unloaded after it's been idle for 15 minutes"). So the resident model
+#     releases ~100 GiB when the box is quiet and the next request pays the wake — 11.3 s for
+#     Flash-Next, measured in design §9.5. The timeout lives in models.table's `[*]` service
+#     row, one line for the whole box.
+# I wrote the opposite here on 2026-12-14 ("the resident row sets IDLE_UNLOAD_MIN=0") as an
+# inference from "starts resident" to "stays resident whatever it costs", and it was a change
+# to a value he had already ruled. Corrected in place, kept visible, so the next reader does
+# not re-derive the same wrong pairing.
 
 [qwen3.8-flash-next]
 model = @HOME@/repos/ds4/gguf/Qwen3.8-Flash-Next-Q4.gguf
@@ -79,8 +89,8 @@ ctx-size = 524288
 # THE resident model, as of 2026-12-14: this is the one the agent on this box runs on, so
 # the box comes up serving it and his first turn pays no cold load. Move this line to
 # another section to move residency — and move it, do not copy it: two `true` values at
-# --models-max 1 mean the router exits at startup (see the note above). Its row in
-# models.table carries IDLE_UNLOAD_MIN=0 for the same reason.
+# --models-max 1 mean the router exits at startup (see the note above). It still idles out
+# on the service timer like every other model.
 load-on-startup = true
 # one instance, five names: the variants resolve here, so the suffix still reaches the
 # engine and still selects the thinking mode it names. See the header note.

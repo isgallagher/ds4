@@ -23,15 +23,21 @@
 #               not as a crash; measured 2026-12-12, gap G7). 0 or absent = never. The
 #               shim reads the engine's own GET /status `requests_in_flight` count, because
 #               the router reports only whether a model is LOADED and this shim is not a proxy.
-#               His #8 asked for 15, and 15 is right for every model EXCEPT the resident one.
-#               RESIDENCY PAIRING (owner ruling 2026-12-14): the model that sets
-#               `load-on-startup = true` in models.ini sets IDLE_UNLOAD_MIN=0 here. Without
-#               the pair, the box would idle its own resident model out at 15 minutes and
-#               the next agent turn would pay a cold load — the INI says who starts resident,
-#               and this column is what keeps the shim from volunteering that model for
-#               eviction overnight. The router's LRU still takes it if another model is
-#               requested (llama.cpp's `pin` key, which would prevent even that, is
-#               commented out upstream at common/arg.cpp:4896-4900).
+#               **PER CHILD** (owner ruling 2026-12-15): "so each child gets unloaded after
+#               it's been idle for 15 minutes. so if we only have 1 model loaded, there's
+#               only one timer." Each child's clock is its own in-flight count, so a model
+#               busy on one name neither holds nor releases another model's slot; the number
+#               of timers on a box equals the number of loaded models. It is not a cumulative
+#               box-wide gauge — that reading was raised and rejected the same morning.
+#               **Set it here, in the `[*]` service row, not per model** (his words: "i want
+#               it to auto unload after a timeout that is configurable from the service
+#               level"). A model row may still override it when a model genuinely needs
+#               different behaviour; nothing on this box does today.
+#               RESIDENCY DOES NOT EXEMPT A MODEL. That was my inference on 2026-12-14 and he
+#               corrected it: `load-on-startup = true` says who starts resident, and the idle
+#               timer still releases the RAM overnight — the next request pays the wake, which
+#               §9.5 measures at 11.3 s for Flash-Next. Do not set 0 on the resident row to
+#               "keep" it resident; that holds ~100 GiB for nobody while the box is quiet.
 #   KV_GB       the checkpoint-store budget for THIS model. The sum of this column across
 #               the file is the shared maximum gap G10 is about: one store's inventory
 #               sees only its own directory, so the sum is the only number that knows the
@@ -57,10 +63,14 @@
 # REQ-12 asked for: the pin move brings the model support, these two lines wire it up.
 
 # name                 launcher                    ds4 knobs (env the launcher already reads)
-# the resident model: load-on-startup = true in models.ini, IDLE_UNLOAD_MIN=0 here. See the
-# RESIDENCY PAIRING note above — the two are one decision, expressed in two files, and the
-# router refuses to start if a second section also claims residency.
-qwen3.8-flash-next     @HOME@/repos/ds4/start-qwen38-512k.sh   KV_GB=240 SESSIONS=1 YARN=2.0 IDLE_UNLOAD_MIN=0 WEIGHTS_MIN_GB=60
+# THE SERVICE ROW: every model inherits these, and a model row overrides only what it means
+# to change. 15 minutes of no request in flight is his number (his #8, restated 2026-12-15),
+# and it is one line to change for the whole box.
+[*]                                            IDLE_UNLOAD_MIN=15
+
+# the resident model (load-on-startup = true in models.ini): it still idles out on the
+# service timer, and the next request pays the wake — see IDLE_UNLOAD_MIN above.
+qwen3.8-flash-next     @HOME@/repos/ds4/start-qwen38-512k.sh   KV_GB=240 SESSIONS=1 YARN=2.0 WEIGHTS_MIN_GB=60
 #   ANY OTHER KEY=VALUE is setenv'd for the child (ds4_shim.cpp's apply_env, called
 #   before the guards so the shim reads the same row it hands down), which is how
 #   DS4_CACHE_MISS_DEBUG=1 got armed on the qwen4 row on 2026-12-13: gap G18 needs the
@@ -68,7 +78,7 @@ qwen3.8-flash-next     @HOME@/repos/ds4/start-qwen38-512k.sh   KV_GB=240 SESSION
 #   the client re-rendered differently. The short repro did not trigger it, so it stays
 #   armed until a long session does. Remove it when the capture lands — it prints on every
 #   miss, and a decoded window is a hazard: report ids and classes, never the spelling.
-qwen4-35b-a3b          @HOME@/repos/ds4/start-qwen4-35b-1m.sh  KV_GB=96 SESSIONS=1 IDLE_UNLOAD_MIN=15 WEIGHTS_MIN_GB=100 DS4_CACHE_MISS_DEBUG=1
+qwen4-35b-a3b          @HOME@/repos/ds4/start-qwen4-35b-1m.sh  KV_GB=96 SESSIONS=1 WEIGHTS_MIN_GB=100 DS4_CACHE_MISS_DEBUG=1
 
 # The first model served with NO script (owner ruling 2026-12-14: "we don't need launchers,
 # we have the router and the service" and "the launcher should parse the ini file and load
@@ -95,4 +105,4 @@ qwen4-35b-a3b          @HOME@/repos/ds4/start-qwen4-35b-1m.sh  KV_GB=96 SESSIONS
 #               and prints the fallback line. Add PROFILE=<job> when the profile is seeded
 #               — until then ./router-redeploy.sh does not govern this model's binary, and
 #               the shim says so out loud at every spawn.
-deepseek-v4.1-flash     ds4-server  KV_GB=32 SESSIONS=1 IDLE_UNLOAD_MIN=15 WEIGHTS_MIN_GB=330
+deepseek-v4.1-flash     ds4-server  KV_GB=32 SESSIONS=1 WEIGHTS_MIN_GB=330

@@ -12,9 +12,9 @@
 # restarting the serving path needs a gate that runs before the restart.
 #
 # What it checks, in order of cost:
-#   1. STATIC  — exactly one section sets load-on-startup true, and that model's row in
-#      models.table sets IDLE_UNLOAD_MIN=0 or omits it. Without the pair, the box idles its
-#      own resident model out at 15 minutes and the next turn pays a cold load.
+#   1. STATIC  — exactly one section sets load-on-startup true, and that model is still
+#      covered by the service idle timeout (its row, or models.table's `[*]` default row).
+#      Residency means "starts resident"; it does not mean "holds the wired limit overnight".
 #   2. LIVE, WEIGHTS-FREE — run the router on a spare port against a copy of the INI whose
 #      model paths point at a file that does not exist. The residency count is computed when
 #      the preset loads, long before anything is spawned, and a missing weights file makes
@@ -74,15 +74,21 @@ fi
 resident=$(printf '%s\n' "$claimants" | sed '/^$/d' | head -1)
 if [ -n "$resident" ]; then
   row=$(awk -v n="$resident" '!/^\s*#/ && $1==n {print; exit}' "$TABLE")
+  # The idle timer is a SERVICE setting and the resident model is NOT exempt (owner,
+  # 2026-12-15: "I do want it to auto unload after a timeout that is configurable from the
+  # service level. i think i said 15 minutes previously." then "so each child gets unloaded
+  # after it's been idle for 15 minutes"). So the assertion is the opposite of the one this
+  # check carried on 2026-12-14, which demanded the resident row be exempt — my inference,
+  # and it changed a value he had already ruled.
+  svc=$(awk '!/^\s*#/ && $1=="[*]" {for (i=2;i<=NF;i++) if ($i ~ /^IDLE_UNLOAD_MIN=/) {split($i,a,"="); print a[2]}}' "$TABLE" | head -1)
+  idle=$(printf '%s\n' "$row" | tr ' ' '\n' | sed -n 's/^IDLE_UNLOAD_MIN=//p')
+  eff=${idle:-${svc:-}}
   if [ -z "$row" ]; then
     bad "the resident model has no row in $TABLE"
+  elif [ -z "$eff" ] || [ "$eff" = "0" ]; then
+    bad "the resident model would never unload (effective IDLE_UNLOAD_MIN=${eff:-unset}; service row=${svc:-unset}) — it holds its weights resident while the box is quiet"
   else
-    idle=$(printf '%s\n' "$row" | tr ' ' '\n' | sed -n 's/^IDLE_UNLOAD_MIN=//p')
-    if [ -z "$idle" ] || [ "$idle" = "0" ]; then
-      ok "its row never idles itself out (IDLE_UNLOAD_MIN=${idle:-unset})"
-    else
-      bad "its row unloads after ${idle} idle minutes — pair it with IDLE_UNLOAD_MIN=0 or the\n        box idles its own resident model out and the next turn pays a cold load"
-    fi
+    ok "it unloads after ${eff} idle minutes (row=${idle:-inherited}, service row=[*] ${svc:-unset})"
   fi
 fi
 

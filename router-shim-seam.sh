@@ -71,7 +71,9 @@ names=()
 if [ "$#" -gt 0 ]; then
   names=("$@")
 else
-  while IFS= read -r n; do [ -n "$n" ] && names+=("$n"); done < <(awk '!/^\s*#/ && NF>=2 {print $1}' "$TABLE")
+  # `[*]` is the service default row, not a model: it has no INI section and must
+  # never be probed as one
+  while IFS= read -r n; do [ -n "$n" ] && names+=("$n"); done < <(awk '!/^\s*#/ && NF>=2 && $1 != "[*]" {print $1}' "$TABLE")
 fi
 
 # both argv word lists are compared with the router-assigned port normalised away

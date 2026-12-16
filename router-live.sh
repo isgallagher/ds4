@@ -34,7 +34,13 @@ LOG="$LIVE_DIR/$STAMP.log"
 RECEIPT="$LIVE_DIR/LAST.json"
 PORT="${PORT:-8080}"
 PROD_JOB="512k"
-AGENT_MODEL="${AGENT_MODEL:-qwen3.8-flash-next-reasoner}"   # PI_MODEL, read from the env
+# The name this agent sends: PI_MODEL from this shell, else pi's settings.json. The
+# comment here used to say "PI_MODEL, read from the env" while the code read
+# AGENT_MODEL only and defaulted to the 512k profile's name (fixed 2026-12-15; shared
+# helper router-client-model.sh).
+. "$REPO/router-client-model.sh" || {
+    printf 'router-live.sh: cannot read %s\n' "$REPO/router-client-model.sh" >&2; exit 1; }
+AGENT_MODEL="${AGENT_MODEL:-$(client_model)}"
 LOAD_WAIT="${LOAD_WAIT:-420}"
 
 mkdir -p "$LIVE_DIR"; : > "$LOG"

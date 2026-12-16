@@ -18,10 +18,15 @@
 # router's own lines and exits non-zero with the box still serving.
 
 set -uo pipefail
+REPO="$HOME/repos/ds4"
 PORT="${PORT:-8080}"
 A="${A_MODEL:-qwen3.8-flash-next}"
 B="${B_MODEL:-qwen4-35b-a3b}"
-AGENT="${AGENT_MODEL:-qwen3.8-flash-next-reasoner}"
+# The name to return the box to at the end is the agent's own: PI_MODEL from this shell,
+# else pi's settings.json (shared helper router-client-model.sh, 2026-12-15).
+. "$REPO/router-client-model.sh" || {
+    printf 'router-acceptance.sh: cannot read %s\n' "$REPO/router-client-model.sh" >&2; exit 1; }
+AGENT="${AGENT_MODEL:-$(client_model)}"
 STORE_ROOT="$HOME/.ds4/kv"
 LOG="$HOME/ds4-router.log"
 STAMP=$(date '+%Y-%m-%d-%H%M%S')

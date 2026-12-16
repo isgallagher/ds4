@@ -58,15 +58,12 @@ say() { printf '%s %s\n' "$(date '+%H:%M:%S')" "$*"; }
 router_pid() { pgrep -f 'ds4-router.*--models-preset' | head -1; }
 loaded() { launchctl print "$TARGET" >/dev/null 2>&1; }
 
-# The name the client actually sends. PI_MODEL is what this session was launched with;
-# pi's settings.json is what a fresh one will ask for. Neither is guessed from a model
-# list, because the failure this guards is a name mismatch, not a load failure.
-client_model() {
-    [ -n "${PI_MODEL:-}" ] && { printf '%s' "$PI_MODEL"; return 0; }
-    local f="$HOME/.pi/agent/settings.json"
-    [ -f "$f" ] && jq -r '.defaultModel // empty' "$f" 2>/dev/null | { read -r m; [ -n "$m" ] && { printf '%s' "$m"; return 0; }; }
-    printf 'qwen3.8-flash-next-reasoner'
-}
+# The name the client actually sends lives in router-client-model.sh, shared with
+# router-redeploy.sh / router-live.sh / router-acceptance.sh. The header there carries
+# the pipeline-subshell bug the first version had (2026-12-15: the probe name read
+# qwen4-35b-a3bqwen3.8-flash-next-reasoner and the router answered 400).
+. "$REPO/router-client-model.sh" || {
+    printf 'start-router.sh: cannot read %s\n' "$REPO/router-client-model.sh" >&2; exit 1; }
 
 report_store() {
     if [ -d "$KV_PARENT" ]; then

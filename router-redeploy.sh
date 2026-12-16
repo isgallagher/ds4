@@ -17,8 +17,15 @@
 
 set -uo pipefail
 REPO="$HOME/repos/ds4"; SRV="$REPO/ds4srv"
-PROD_JOB="512k"; AGENT_MODEL="${AGENT_MODEL:-qwen3.8-flash-next-reasoner}"
+PROD_JOB="512k"
 PORT="${PORT:-8080}"; LOAD_WAIT="${LOAD_WAIT:-420}"
+# The name the client actually sends, not the 512k profile's: the router serves three
+# models and the agent can be on any of them (2026-12-15: this session ran
+# deepseek-v4.1-flash while the default probed qwen3.8-flash-next-reasoner, the
+# router's load for it was evicted mid-flight, and P1 got 400). Shared helper.
+. "$REPO/router-client-model.sh" || {
+    echo "router-redeploy.sh: cannot read $REPO/router-client-model.sh" >&2; exit 1; }
+AGENT_MODEL="${AGENT_MODEL:-$(client_model)}"
 TARGET=""; NOTE=""
 while [ $# -gt 0 ]; do case "$1" in
     --target) TARGET=$2; shift 2;; --note) NOTE=$2; shift 2;;
@@ -87,18 +94,49 @@ CODE=$(curl -s -m "$LOAD_WAIT" -o "$DIR/turn.json" -w '%{http_code}' "http://127
     -H 'Content-Type: application/json' \
     -d "{\"model\":\"$AGENT_MODEL\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with exactly one word.\"}],\"max_tokens\":16,\"temperature\":0}")
 TEXT=$(jq -r '[(.choices[0].message.content // ""),(.choices[0].message.reasoning_content // "")]|map(select(.!=""))|join(" | ")' "$DIR/turn.json" 2>/dev/null)
-[ "$CODE" = 200 ] && [ -n "$TEXT" ] && say "  P1 $AGENT_MODEL -> 200 with text. The session survives." \
-    || { VERDICT="failed-agent-name"; say "  P1 FAILED (http ${CODE:-none}). Restoring the direct job.";
-         JOB=router "$SRV" stop >>"$LOG" 2>&1; JOB="$PROD_JOB" "$SRV" start >>"$LOG" 2>&1; exit 1; }
+if [ "$CODE" = 200 ] && [ -n "$TEXT" ]; then
+    say "  P1 $AGENT_MODEL -> 200 with text. The session survives."
+else
+    VERDICT="failed-agent-name"
+    say "  P1 FAILED for $AGENT_MODEL (http ${CODE:-none})."
+    # Only the 512k direct job serves that name; any other model is served by the router
+    # alone, so switching to the direct job would leave the session with no door
+    # (2026-12-15: the failure path restored qwen3.8 while the session ran deepseek-v4.1).
+    case "$AGENT_MODEL" in
+        qwen3.8-flash-next*|qwen/qwen3.8-flash-next*)
+            say "  the direct job (JOB=$PROD_JOB) serves that name; restoring it as the box."
+            JOB=router "$SRV" stop >>"$LOG" 2>&1
+            JOB="$PROD_JOB" "$SRV" start >>"$LOG" 2>&1 ;;
+        *)
+            say "  the direct job (JOB=$PROD_JOB) serves only qwen3.8-flash-next; leaving the router up for $AGENT_MODEL." ;;
+    esac
+    exit 1
+fi
+LOADED_ID=$(curl -s -m 10 "http://127.0.0.1:$PORT/v1/models" | jq -r '[.data[]?|select(.status.value=="loaded")][0].id // empty')
 CHILD=$(curl -s -m 10 "http://127.0.0.1:$PORT/v1/models" | jq -r '[.data[]?|select(.status.value=="loaded")|
     . as $m|($m.status.args|index("--port"))|$m.status.args[.+1]][0] // empty')
 STATUS=$(curl -s -m 10 "http://127.0.0.1:${CHILD:-0}/status")
-say "  P2 child /status: $STATUS"
+say "  P2 child /status ($LOADED_ID, port ${CHILD:-?}): $STATUS"
 printf '%s' "$STATUS" | grep -q '"requests_in_flight":0' && say "  P2 ok" || VERDICT="failed-status-field"
-CHILD_BIN=$(pgrep -f "serve/$PROD_JOB/prod" | head -1)
-RUNNING=$( [ -n "$CHILD_BIN" ] && readlink -f ~/.ds4/serve/$PROD_JOB/prod 2>/dev/null || echo unknown )
-say "  P3 the child runs: $RUNNING (target $TARGET)"
-[ "$RUNNING" = "$(readlink -f "$TARGET" 2>/dev/null)" ] && say "  P3 ok — the child is the candidate" || VERDICT="failed-pointer"
+# The loaded child is found by the port the router assigned it, not by the 512k profile's
+# pointer: the agent's model may be a launcher row (qwen3.8 via ~/.ds4/serve/512k/prod),
+# qwen4's fallback, or the engine row deepseek-v4.1-flash which runs ~/repos/ds4/ds4-server
+# directly (no PROFILE= pointer). A pointer child is proven by its resolved path; a
+# repo-build child by the digest of the bytes it runs.
+CHILD_PID=$( [ -n "$CHILD" ] && lsof -nP -iTCP:"$CHILD" -sTCP:LISTEN -t 2>/dev/null | head -1 )
+CHILD_EXE=$( [ -n "$CHILD_PID" ] && ps -p "$CHILD_PID" -o comm= 2>/dev/null | sed 's/^ *//' )
+RUNNING=$( [ -n "$CHILD_EXE" ] && readlink -f "$CHILD_EXE" 2>/dev/null || echo unknown )
+TARGET_REAL=$(readlink -f "$TARGET" 2>/dev/null || echo "$TARGET")
+RUN_SHA=$( [ -n "$CHILD_EXE" ] && shasum -a 256 "$CHILD_EXE" 2>/dev/null | cut -c1-16 )
+TGT_SHA=$(shasum -a 256 "$TARGET" 2>/dev/null | cut -c1-16)
+say "  P3 the loaded child ($LOADED_ID, pid ${CHILD_PID:-?}) runs: $RUNNING (target $TARGET_REAL)"
+if [ "$RUNNING" = "$TARGET_REAL" ]; then
+    say "  P3 ok — the child runs the candidate through its prod pointer"
+elif [ -n "$RUN_SHA" ] && [ "$RUN_SHA" = "$TGT_SHA" ]; then
+    say "  P3 ok — the child runs the candidate's bytes ($RUN_SHA) from a repo build (no pointer governs it)"
+else
+    VERDICT="failed-child-bytes"
+fi
 say "  P4 router digest: $(tail -c +$((MARK + 1)) "$HOME/ds4-router.log" | grep -m1 'serving router' || echo n/a)"
 [ "$VERDICT" = "incomplete" ] && VERDICT="redeploy-ok"
 say ""

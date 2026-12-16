@@ -86,6 +86,25 @@ envelope with its own body** — `ds41_save_payload` (ds4.c:65811), read by `ds4
 2026-12-15: the server called the compartment writer for every store and the engine answered
 `state=0`, so V4.1 held no checkpoint at all; the server now dispatches on
 `ds4_engine_is_qwen4` — Qwen4 → compartments, every other family → this whole-payload writer.
+
+**The per-turn frontier follows the same dispatch (2026-12-15, second landing).**
+`kv_cache_maybe_store_prompt_tail` (ds4_server.c) carried
+`!ds4_engine_is_qwen4(s->engine)` from pr1200, when Qwen4exp was the only family ds4
+served. After the dispatch above that clause skipped every V4.1 frontier write
+silently — an I-11 violation, since the skip sat before the coverage check and
+printed nothing. Measured on child 49172: the 525k-token conversation held only
+`reason=cold tokens=8811 size=64.35 MiB` (20:37:44) and `reason=evict tokens=539958
+size=3310.03 MiB save=876.8 ms` (22:47:13), with zero `reason=near-tail` lines.
+The gate is gone, so every family the store can write gets its per-turn frontier.
+**Cost, stated plainly:** a whole-payload frontier is the whole conversation — about
+6.6 KiB per token, so ~3.3 GiB at 525k (the evict write's `size=3310.03 MiB`) and
+~6.6 GiB at 1M, against the V4.1 row's `KV_GB=32` budget (~5 frontiers at 1M).
+Qwen4 pays ~1.9 GiB a turn for a new range set because it has a compartment layout;
+ds41 has none (`ds4_session_payload_state_bytes` returns 0, ds4.c:67022), so its
+frontier is rewritten whole. The trade is deliberate: the alternative is a 37-minute
+rebuild after a crash — the 508,440-token rebuild on 2026-12-15 ran 2262.3 s at
+224.7 t/s (`prompt done`, 21:44:15 → 22:21:57).
+
 Body order for Qwen4, exactly once:
 
 | # | Bytes | Content | Size |
@@ -260,8 +279,9 @@ is legal only if the state it carries belongs to the row count it loads.
 ## 8. Writing a checkpoint
 
 - One production call site: `kv_cache_store_live_prefix_text` (ds4_server.c) →
-  `ds4_kvstore_store_live_prefix_segments` (ds4_kvstore.c:1804). Whole-payload writes remain
-  only for `ds4_agent.c` and the tests.
+  `ds4_kvstore_store_live_prefix_segments` (ds4_kvstore.c:1804) for Qwen4, and
+  `ds4_kvstore_store_live_prefix_text` (the whole-payload writer, §4) for every other
+  family (2026-12-15). Whole-payload writes also remain for `ds4_agent.c` and the tests.
 - Reasons and when they fire: `cold` (a request that reused nothing), `continued` (the ladder,
   every `--kv-cache-continued-interval-tokens`), `near-tail` (the prompt grew past the last
   frontier write by a prefill chunk — REQ-9, and coverage is the conversation's own, never the

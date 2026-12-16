@@ -12427,8 +12427,15 @@ static void kv_cache_maybe_store_prompt_tail(server *s, server_slot *slot,
                                         const request *req,
                                         const ds4_tokens *prompt, int cached,
                                         int cold_saved_tokens) {
+    /* No family clause. pr1200 gated on ds4_engine_is_qwen4 because Qwen4exp was
+     * the only family ds4 served. Since 1c0a5db the store dispatches by family
+     * (kv_cache_store_live_prefix_text: Qwen4 -> compartments, every other
+     * family -> the whole-payload writer), so the frontier write follows the
+     * same dispatch. Measured 2026-12-15 on DeepSeek V4.1 Flash: this clause
+     * skipped every per-turn store silently at 525k tokens, so the conversation
+     * held only its 8,811-token cold file until an evict wrote 539,958. */
     if (!s->prompt_tail_cache || !s->kv.enabled ||
-        !ds4_engine_is_qwen4(s->engine) || req->api != API_RESPONSES ||
+        req->api != API_RESPONSES ||
         req->image_count > SERVER_MAX_IMAGES ||
         !req->prompt_text || !req->prompt_text[0] ||
         !prompt || prompt->len < s->kv.opt.min_tokens) return;

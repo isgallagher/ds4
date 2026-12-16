@@ -66,7 +66,18 @@
 # THE SERVICE ROW: every model inherits these, and a model row overrides only what it means
 # to change. 15 minutes of no request in flight is his number (his #8, restated 2026-12-15),
 # and it is one line to change for the whole box.
-[*]                                            IDLE_UNLOAD_MIN=15
+#   LOG_LEVEL       the engine's verbosity, handed down as --log-level (ds4_shim.cpp:370 reads
+#               it, :391 puts it on the argv) and so the same for a launcher row and a
+#               ds4-server row. error|warn|info|debug|trace; the engine prints the level it
+#               resolved on its own `listening on` line (ds4_server.c:18483). DEBUG is here
+#               because prefill should be visible while it runs and not only in the
+#               `prompt done` summary: at DEBUG every prefill chunk prints its position and
+#               rate (ds4_server.c:14356). Cadence is the prefill chunk, not a timer, so a
+#               short prompt prints few lines and a long one prints many — docs/LOG_LEVELS.md
+#               measured 532 of 795 lines in a day's log as chunk progress. Set it back to
+#               info to go quiet. A model row may still override it, and the qwen4 row already
+#               forces TRACE through DS4_CACHE_MISS_DEBUG (ds4_server.c:17919).
+[*]                                            IDLE_UNLOAD_MIN=15 LOG_LEVEL=debug
 
 # the resident model (load-on-startup = true in models.ini): it still idles out on the
 # service timer, and the next request pays the wake — see IDLE_UNLOAD_MIN above.

@@ -99,7 +99,11 @@ The gate is gone, so every family the store can write gets its per-turn frontier
 **Cost, stated plainly:** a whole-payload frontier is the whole conversation — about
 6.6 KiB per token, so ~3.3 GiB at 525k (the evict write's `size=3310.03 MiB`) and
 ~6.6 GiB at 1M, against the V4.1 row's `KV_GB=32` budget (~5 frontiers at 1M).
-Qwen4 pays ~1.9 GiB a turn for a new range set because it has a compartment layout;
+Measured on the new build (2026-12-16): `tokens=403106 size=2473.87 MiB
+save=599.3 ms`, `tokens=404100 size=2479.95 MiB save=594.6 ms`,
+`tokens=407349 size=2499.81 MiB save=617.7 ms` — ~2.47 GiB and ~0.6 s per
+turn at 403k. Qwen4 pays ~1.9 GiB a turn for a new range set because it has a
+compartment layout;
 ds41 has none (`ds4_session_payload_state_bytes` returns 0, ds4.c:67022), so its
 frontier is rewritten whole. The trade is deliberate: the alternative is a 37-minute
 rebuild after a crash — the 508,440-token rebuild on 2026-12-15 ran 2262.3 s at

@@ -90,9 +90,9 @@ void ds4_tokens_free(ds4_tokens *t){
  * plus a fixed body, written under an envelope the caller chooses.  The name is
  * already the shape this store owns, so the only work left is the header. */
 static void write_envelope(const char *path, uint32_t version, uint8_t abi,
-                           uint32_t frame, size_t body) {
+                           uint32_t frame, size_t body, uint8_t ext) {
     uint8_t h[DS4_KVSTORE_FIXED_HEADER];
-    ds4_kvstore_fill_header(h, 0, 4, DS4_KVSTORE_REASON_NEAR_TAIL, 0, 4096, 0, 32768,
+    ds4_kvstore_fill_header(h, 0, 4, DS4_KVSTORE_REASON_NEAR_TAIL, ext, 4096, 0, 32768,
                             1000, 1000, body);
     h[3] = (uint8_t)version;
     h[20] = abi;
@@ -100,6 +100,11 @@ static void write_envelope(const char *path, uint32_t version, uint8_t abi,
     FILE *fp = fopen(path, "wb");
     assert(fp);
     assert(fwrite(h, 1, sizeof(h), fp) == sizeof(h));
+    /* the 4-byte key-text length the header reader expects after the header, then
+     * the payload: without it a file this build keeps is unreadable as a checkpoint
+     * and the inventory treats it as an unclaimed segment (measured 2026-12-15). */
+    uint8_t tb[4] = { 0, 0, 0, 0 };
+    assert(fwrite(tb, 1, sizeof(tb), fp) == sizeof(tb));
     for (size_t i = 0; i < body; i++) fputc((int)(i & 0xff), fp);
     assert(!fclose(fp));
 }
@@ -2256,19 +2261,22 @@ int main(void){
         assert(mkdtemp(sdir));
         const uint32_t mine = 0x0abcde;
         const uint64_t pad = 4096;
-        char good[300], stale[300], newer[300], other_frame[300], dead_abi[300], junk[300], alien[300];
+        char good[300], oldkind[300], stale[300], newer[300], other_frame[300], dead_abi[300], junk[300], alien[300];
         snprintf(good, sizeof(good), "%s/%040d.kv", sdir, 1);
+        snprintf(oldkind, sizeof(oldkind), "%s/%040d.kv", sdir, 7);
         snprintf(stale, sizeof(stale), "%s/%040d.kv", sdir, 2);
         snprintf(newer, sizeof(newer), "%s/%040d.kv", sdir, 3);
         snprintf(other_frame, sizeof(other_frame), "%s/%040d.kv", sdir, 4);
         snprintf(dead_abi, sizeof(dead_abi), "%s/%040d.kv", sdir, 5);
         snprintf(junk, sizeof(junk), "%s/%040d.kv", sdir, 6);
         snprintf(alien, sizeof(alien), "%s/not-a-checkpoint.txt", sdir);
-        write_envelope(good, KV_CACHE_VERSION, KV_CACHE_PAYLOAD_ABI, mine, pad);
-        write_envelope(stale, KV_CACHE_VERSION - 1, KV_CACHE_PAYLOAD_ABI, mine, pad);
-        write_envelope(newer, KV_CACHE_VERSION + 1, KV_CACHE_PAYLOAD_ABI, mine, pad);
-        write_envelope(other_frame, KV_CACHE_VERSION, KV_CACHE_PAYLOAD_ABI, mine ^ 0x000001, pad);
-        write_envelope(dead_abi, KV_CACHE_VERSION, (uint8_t)(KV_CACHE_PAYLOAD_ABI ^ 0xff), mine, pad);
+        write_envelope(good, KV_CACHE_VERSION, KV_CACHE_PAYLOAD_ABI, mine, pad,
+                       DS4_KVSTORE_EXT_RESPONSES_VISIBLE);
+        write_envelope(oldkind, KV_CACHE_VERSION, KV_CACHE_PAYLOAD_ABI, mine, pad, 0);
+        write_envelope(stale, KV_CACHE_VERSION - 1, KV_CACHE_PAYLOAD_ABI, mine, pad, 0);
+        write_envelope(newer, KV_CACHE_VERSION + 1, KV_CACHE_PAYLOAD_ABI, mine, pad, 0);
+        write_envelope(other_frame, KV_CACHE_VERSION, KV_CACHE_PAYLOAD_ABI, mine ^ 0x000001, pad, 0);
+        write_envelope(dead_abi, KV_CACHE_VERSION, (uint8_t)(KV_CACHE_PAYLOAD_ABI ^ 0xff), mine, pad, 0);
         FILE *jf = fopen(junk, "wb");
         assert(jf && fwrite("no header here", 1, 14, jf) == 14 && !fclose(jf));
         FILE *af = fopen(alien, "wb");
@@ -2285,18 +2293,18 @@ int main(void){
                !access(other_frame, F_OK) && !access(dead_abi, F_OK) && !access(junk, F_OK));
         assert(strstr(sweep_log_buf, "mode=report-only"));
         assert(strstr(sweep_log_buf, " removed=0"));
-        /* Six, not five: a whole-payload envelope is swept too now. This build
-         * restores manifests only, so the store it inherits is the store it must
-         * not read -- the sacrifice the owner accepted on 2026-11-29 for the
-         * compartment format and the drift-flag frame in one wipe. */
+        /* A whole-payload file this build can load is kept: version 2 is written
+         * again for a family with no compartment layout (DeepSeek V4.1 Flash,
+         * measured 2026-12-15), so `good` survives -- matching version, ABI, frame
+         * and key kind. What goes: the wrong version (stale, newer), the foreign
+         * frame, the dead ABI, the retired key kind (oldkind, ext=0), and the
+         * unreadable orphan. Six files leave, one stays. */
         assert(strstr(sweep_log_buf, "would_remove=6"));
+        assert(strstr(sweep_log_buf, "kept=1"));
         assert(strstr(sweep_log_buf, "reason=version") &&
-               strstr(sweep_log_buf, "reason=segment-orphan"));
-        /* The ABI and frame reasons cannot fire for these files: version is judged
-         * first, and every one of them is a version-2 envelope. They are proven
-         * where they belong -- on a manifest, in compartment_case, where a foreign
-         * frame deletes the checkpoint and its segments follow as orphans. */
-        assert(strstr(sweep_log_buf, "payload-abi=0 frame=0"));
+               strstr(sweep_log_buf, "reason=segment-orphan") &&
+               strstr(sweep_log_buf, "reason=retired-key-kind"));
+        assert(strstr(sweep_log_buf, "payload-abi=1 frame=1"));
         /* A file with our name and no envelope is judged as a segment: it goes
          * because no manifest claims it, and the summary still says why it was not
          * read as a checkpoint. */
@@ -2304,13 +2312,13 @@ int main(void){
         assert(strstr(sweep_log_buf, "frame=0abcde"));
         ds4_kvstore_close(&rk);
 
-        /* Enforce: every whole-payload envelope goes, whatever its frame or ABI,
-         * because none of them is a manifest. The unparseable file is never named
-         * ours either. */
+        /* Enforce: the six that failed a rule leave, the whole-payload file this
+         * build can load stays. The unparseable file is never named ours either. */
         sweep_log_reset();
         ds4_kvstore sk = {0};
         assert(ds4_kvstore_open(&sk, sdir, 1024, true, ropt, "sweep-test", sweep_log, NULL));
-        assert(access(good, F_OK) != 0);          /* version 2: this build reads manifests */
+        assert(access(good, F_OK) == 0);          /* version 2, matching frame, ABI and key kind */
+        assert(access(oldkind, F_OK) != 0);
         assert(access(stale, F_OK) != 0 && access(newer, F_OK) != 0);
         assert(access(other_frame, F_OK) != 0 && access(dead_abi, F_OK) != 0);
         assert(access(junk, F_OK) != 0);
@@ -2318,12 +2326,12 @@ int main(void){
         assert(strstr(sweep_log_buf, "mode=enforce"));
         assert(strstr(sweep_log_buf, " removed=6"));
         assert(strstr(sweep_log_buf, "would_remove=0"));
-        assert(strstr(sweep_log_buf, "kept=0"));
+        assert(strstr(sweep_log_buf, "kept=1"));
         /* The summary's byte total is exactly what left the disk: five envelopes
-         * of header + body, plus the 14-byte junk file. */
+         * of header + text length + body, plus the 14-byte junk file. */
         char expect[64];
         snprintf(expect, sizeof(expect), "freed=%llu bytes",
-                 (unsigned long long)(5ull * (48ull + pad) + 14ull));
+                 (unsigned long long)(5ull * (52ull + pad) + 14ull));
         assert(strstr(sweep_log_buf, expect));
         ds4_kvstore_close(&sk);
 
@@ -2361,15 +2369,15 @@ int main(void){
         fclose(sfp);
         assert(((uint32_t)sh[21] | ((uint32_t)sh[22] << 8) | ((uint32_t)sh[23] << 16)) == mine);
         assert(sh[3] == (uint8_t)KV_CACHE_VERSION);
-        /* And that whole-payload file is itself swept at the next boot of the same
-         * frame: not foreign, not corrupt, simply not a manifest. This is the wipe
-         * the owner accepted, seen from the side of a file this very process wrote. */
+        /* And that whole-payload file, written by this very process, survives the
+         * next boot of the same frame: it is the format a family without a
+         * compartment layout writes, and this build loads it (2026-12-15). */
         ds4_kvstore_close(&kk);
         sweep_log_reset();
         ds4_kvstore wk = {0};
         assert(ds4_kvstore_open(&wk, sdir, 1024, true, kopt, "sweep-test", sweep_log, NULL));
-        assert(access(spath, F_OK) != 0);
-        assert(strstr(sweep_log_buf, " removed=1") && strstr(sweep_log_buf, "reason=version"));
+        assert(access(spath, F_OK) == 0);
+        assert(strstr(sweep_log_buf, " removed=0") && strstr(sweep_log_buf, "kept=2"));
         ds4_kvstore_close(&wk);
         free(spath);
         ds4_tokens_free(&ks.tokens);

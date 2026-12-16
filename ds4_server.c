@@ -12363,16 +12363,37 @@ static bool kv_cache_store_live_prefix_text(server *s, server_slot *slot,
      * The range size is the store's constant, not a flag -- a knob the launcher
      * passes and the server rejects is the seam failure of 2026-11-28, and the
      * value 32,768 is decided in the design (a multiple of the 8,192-token prefill
-     * chunk, about 1.08 GiB). */
-    bool ok = ds4_kvstore_store_live_prefix_segments(&s->kv, s->engine,
-                                                  slot->session,
-                                                  tokens, store_len, reason,
-                                                  cache_text_override,
-                                                  cache_text_ext,
-                                                  cache_text_key,
-                                                  &hooks,
-                                                  DS4_KVSTORE_SEGMENT_TOKENS,
-                                                  err, sizeof(err));
+     * chunk, about 1.08 GiB).
+     *
+     * The compartment layout is a Qwen4 one: ds4_session_payload_state_bytes and
+     * ds4_session_payload_row_bytes exist only for that family, so every other
+     * family writes the whole payload as one file -- the upstream format, which the
+     * reader still loads (kv_payload_load -> ds4_session_load_payload). Measured
+     * 2026-12-15 on DeepSeek V4.1 Flash at 1M: the server called the compartment
+     * writer for every store and the engine answered state=0, so every write was
+     * skipped (`kv cache skipped ... because the engine reports no compartment
+     * layout (payload=67437024 state=0)`) and the model held no checkpoint at all. */
+    bool ok;
+    if (ds4_engine_is_qwen4(s->engine)) {
+        ok = ds4_kvstore_store_live_prefix_segments(&s->kv, s->engine,
+                                                    slot->session,
+                                                    tokens, store_len, reason,
+                                                    cache_text_override,
+                                                    cache_text_ext,
+                                                    cache_text_key,
+                                                    &hooks,
+                                                    DS4_KVSTORE_SEGMENT_TOKENS,
+                                                    err, sizeof(err));
+    } else {
+        ok = ds4_kvstore_store_live_prefix_text(&s->kv, s->engine,
+                                                slot->session,
+                                                tokens, store_len, reason,
+                                                cache_text_override,
+                                                cache_text_ext,
+                                                cache_text_key,
+                                                &hooks,
+                                                err, sizeof(err));
+    }
     pthread_mutex_unlock(&s->kv_mu);
     pthread_mutex_unlock(&s->inference_mu);
     return ok;

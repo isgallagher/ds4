@@ -1427,14 +1427,17 @@ static int kv_cache_sweep_version(ds4_kvstore *kc, uint64_t *freed) {
             continue;
         }
         const char *why = NULL;
-        /* Only a manifest is restorable by this build.  A whole-payload file still
-         * parses -- the reader accepts both envelopes, and ds4-agent writes
-         * whole-payload files -- but the compartment format changed what a
-         * checkpoint is made of and the drift-flag frame changed what the rows
-         * mean, so the store this build inherits is the store it must not read.
-         * Owner ruling 2026-11-29: sacrifice the current cache files, once, for
-         * both changes. */
-        if (h[3] != (uint8_t)DS4_KVSTORE_VERSION_MANIFEST) { why = "version"; n_version++; }
+        /* Two envelopes are restorable by this build: version 3 is a manifest (the
+         * Qwen4 compartment layout) and version 2 is one whole payload.  Version 2 is
+         * written again for every family that has no compartment layout -- measured
+         * 2026-12-15 on DeepSeek V4.1 Flash at 1M: the engine reports state=0, so the
+         * compartment writer skipped every store and the model held no checkpoint at
+         * all; the server falls back to the whole-payload writer for those families.
+         * The payload ABI and frame checks below still remove a file from the
+         * pre-compartment store -- that was the 2026-11-29 wipe's real effect -- and
+         * the key-kind check still removes the retired kind. */
+        if (h[3] != (uint8_t)DS4_KVSTORE_VERSION_MANIFEST &&
+            h[3] != (uint8_t)KV_CACHE_VERSION) { why = "version"; n_version++; }
         else if (h[20] != (uint8_t)KV_CACHE_PAYLOAD_ABI) { why = "payload-abi"; n_abi++; }
         else if (((uint32_t)h[21] | ((uint32_t)h[22] << 8) | ((uint32_t)h[23] << 16)) !=
                  (kc->frame_id & 0xffffffu)) { why = "frame"; n_frame++; }

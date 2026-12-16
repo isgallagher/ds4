@@ -498,12 +498,19 @@ if [ -f ./ds4-server ]; then
 fi
 
 # --- 4. Install the binary over ./ds4-server (run scripts exec ./ds4-server) ---
-cp "${WT}/ds4-server" ./ds4-server
-chmod +x ./ds4-server
+# Staging + rename, not `cp` onto the path: a router child for DeepSeek V4.1 runs the
+# repo build directly (its row has no PROFILE= pointer), and `cp` truncates the
+# running executable's inode in place -- on macOS that kills a healthy server on a
+# page fault mid-build (the build-router.sh lesson, 2026-12-11). The rename swaps the
+# directory entry; the running child keeps its own inode and the next spawn uses the
+# new binary.
+cp "${WT}/ds4-server" ./ds4-server.staging
+chmod +x ./ds4-server.staging
 # Ad-hoc re-sign after the copy: an unsigned/copy-modified binary is SIGKILLed
 # at startup by macOS code signing ("Invalid Page" inside dyld). See
 # docs/BUILD_PATCHES.md §Swapping the live server.
-codesign --force -s - ./ds4-server
+codesign --force -s - ./ds4-server.staging
+mv -f ./ds4-server.staging ./ds4-server
 # The counts are counted, not written down: a hardcoded pair went stale twice
 # (it read "8 upstream PR patches + 11 local patches" while the sequence was 21).
 # On this pin there is one patch, so the line names it and its size instead.

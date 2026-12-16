@@ -78,7 +78,15 @@ field load that completed with its trailer read).
 ## 4. Version 2 — the whole-payload checkpoint
 
 One file, one checkpoint. Written by `qwen4_session_save_payload` (ds4.c:65717), read by
-`qwen4_session_load_payload` (ds4.c:65767). Body order, exactly once:
+`qwen4_session_load_payload` (ds4.c:65767). **DeepSeek V4.1 Flash (ds41) writes the same
+envelope with its own body** — `ds41_save_payload` (ds4.c:65811), read by `ds41_load_payload`
+(ds4.c:65838): payload header (13 u32, tag `0x413431`), token list (4·rows), logits
+(4·`N_VOCAB`), then the state spans `ds41_state_spans` (window 40 layers × min(pos,128) × 512
+× 4, compressed 4 owners, index 4 owners, previous pairs when pos is odd). Measured
+2026-12-15: the server called the compartment writer for every store and the engine answered
+`state=0`, so V4.1 held no checkpoint at all; the server now dispatches on
+`ds4_engine_is_qwen4` — Qwen4 → compartments, every other family → this whole-payload writer.
+Body order for Qwen4, exactly once:
 
 | # | Bytes | Content | Size |
 |---|---|---|---|
@@ -296,11 +304,15 @@ is legal only if the state it carries belongs to the row count it loads.
 
 `kv_cache_sweep_version` (ds4_kvstore.c:1378), at boot, before serving.
 
-- Pass 1 judges **envelopes**: bad magic, unreadable, version ≠ 3, `PAYLOAD_ABI` mismatch, frame
-  mismatch, or **the retired key kind** (`reason=retired-key-kind`, §21) → deleted. The version
-  test accepts only `DS4_KVSTORE_VERSION_MANIFEST`, so the first start of a compartment build
-  deletes every whole-payload checkpoint. That is how a format change pays for itself: **the wipe
-  is the migration.**
+- Pass 1 judges **envelopes**: bad magic, unreadable, version not 2 or 3, `PAYLOAD_ABI` mismatch,
+  frame mismatch, or **the retired key kind** (`reason=retired-key-kind`, §21) → deleted.
+  **Both envelopes are restorable again (2026-12-15):** version 3 is a manifest (the Qwen4
+  compartment layout) and version 2 is one whole payload. The compartment split exists only
+  for Qwen4 (`ds4_session_payload_state_bytes` returns 0 for every other family), so the
+  server falls back to the whole-payload writer for the others — measured on DeepSeek V4.1
+  Flash at 1M: every write was skipped as `no compartment layout (state=0)` and the model
+  held no checkpoint at all. The ABI and frame checks still remove a file from the
+  pre-compartment store, which is what the 2026-11-29 wipe's version test did in practice.
 - Pass 2: every hex-named file with **no envelope** is a segment; it survives only if a
   surviving manifest names it, else `reason=segment-orphan`. This is also crash recovery for a
   segment whose manifest died before publishing.

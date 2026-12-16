@@ -29,7 +29,7 @@
 /* Header byte 20 carries the graph-payload ABI.  It is separate from the outer
  * file version because the KVC envelope can remain stable while the serialized
  * ds4_session internals become unsafe to restore across runtime changes. */
-#define KV_CACHE_PAYLOAD_ABI 2u
+#define KV_CACHE_PAYLOAD_ABI 3u
 #define KV_CACHE_DEFAULT_MIN_TOKENS 512
 #define KV_CACHE_DEFAULT_COLD_MAX_TOKENS 30000
 /* Tokenizers may merge text across the prompt boundary. Trimming a small tail
@@ -195,6 +195,15 @@ void ds4_kvstore_le_put32(uint8_t *p, uint32_t v) {
     p[1] = (uint8_t)(v >> 8);
     p[2] = (uint8_t)(v >> 16);
     p[3] = (uint8_t)(v >> 24);
+}
+
+static void kv_le_put16(uint8_t *p, uint16_t v) {
+    p[0] = (uint8_t)v;
+    p[1] = (uint8_t)(v >> 8);
+}
+
+static uint16_t kv_le_get16(const uint8_t *p) {
+    return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
 }
 
 static void kv_le_put64(uint8_t *p, uint64_t v) {
@@ -500,6 +509,9 @@ void ds4_kvstore_fill_header(uint8_t h[DS4_KVSTORE_FIXED_HEADER],
     kv_le_put64(h + 24, created_at);
     kv_le_put64(h + 32, last_used);
     kv_le_put64(h + 40, payload_bytes);
+    /* v4 (docs §3): the header names its own size; the lineage fields stay zero
+     * until a caller stamps them, and the reserved space is required zero on read. */
+    kv_le_put16(h + 48, (uint16_t)DS4_KVSTORE_HEADER_BYTES);
 }
 
 /* Header bytes 21-23 carry the 24-bit provenance frame id. Kept as a pair of
@@ -509,6 +521,40 @@ static void kv_header_set_frame(uint8_t *h, uint32_t frame_id) {
     h[21] = (uint8_t)(frame_id & 0xffu);
     h[22] = (uint8_t)((frame_id >> 8) & 0xffu);
     h[23] = (uint8_t)((frame_id >> 16) & 0xffu);
+}
+
+/* Header bytes 50-147: the lineage fields (docs §22).  Kept as accessors for the
+ * same reason the frame id is: the store stamps them once, and the two re-stamp
+ * paths (touch, trailer rewrite) copy them back from the entry they just read,
+ * because fill_header memsets and would otherwise erase the lineage on the first
+ * load. */
+static void kv_header_set_digests(uint8_t *h, uint32_t kind, const uint8_t digest[20]) {
+    ds4_kvstore_le_put32(h + 56, kind);
+    if (kind == DS4_KVSTORE_IDS_DIGEST_SHA1_IDS && digest) memcpy(h + 128, digest, 20);
+}
+
+static void kv_header_set_parent(uint8_t *h, const char *parent_sha, uint32_t parent_tokens,
+                                 const uint8_t parent_ids_digest[20]) {
+    if (!parent_sha || !parent_sha[0] || !parent_tokens || !parent_ids_digest) return;
+    kv_le_put16(h + 50, (uint16_t)DS4_KVSTORE_LAYOUT_LINEAGE);
+    ds4_kvstore_le_put32(h + 52, parent_tokens);
+    memcpy(h + 64, parent_sha, 40);
+    memcpy(h + 108, parent_ids_digest, 20);
+}
+
+static void kv_header_copy_lineage(uint8_t *h, const ds4_kvstore_entry *e) {
+    kv_le_put16(h + 50, e->layout_flags);
+    ds4_kvstore_le_put32(h + 52, e->parent_tokens);
+    ds4_kvstore_le_put32(h + 56, e->ids_digest_kind);
+    if (e->parent_sha[0]) memcpy(h + 64, e->parent_sha, 40);
+    memcpy(h + 108, e->parent_ids_digest, 20);
+    memcpy(h + 128, e->ids_digest, 20);
+}
+
+static bool kv_hex40(const char *s) {
+    if (!s) return false;
+    for (int i = 0; i < 40; i++) if (!isxdigit((unsigned char)s[i])) return false;
+    return s[40] == '\0';
 }
 
 /* routed-expert quantizations whose checkpoints the store keys on */
@@ -1063,6 +1109,30 @@ static bool kv_read_header_impl(FILE *fp, ds4_kvstore_entry *e,
     e->created_at = kv_le_get64(h + 24);
     e->last_used = kv_le_get64(h + 32);
     e->payload_bytes = kv_le_get64(h + 40);
+    /* v4 (docs §3): the header names its own size, the reserved space is required
+     * zero, and the lineage fields are read into the entry so a donor claim is
+     * checked from the inventory without touching the file again. */
+    if (kv_le_get16(h + 48) != (uint16_t)DS4_KVSTORE_HEADER_BYTES) return false;
+    const uint16_t layout_flags = kv_le_get16(h + 50);
+    if (layout_flags & (uint16_t)~DS4_KVSTORE_LAYOUT_LINEAGE) return false;
+    if (ds4_kvstore_le_get32(h + 60) != 0u) return false;
+    for (unsigned i = 148; i < DS4_KVSTORE_FIXED_HEADER; i++) if (h[i] != 0u) return false;
+    const uint32_t digest_kind = ds4_kvstore_le_get32(h + 56);
+    if (digest_kind != DS4_KVSTORE_IDS_DIGEST_NONE &&
+        digest_kind != DS4_KVSTORE_IDS_DIGEST_SHA1_IDS) return false;
+    e->layout_flags = layout_flags;
+    e->parent_tokens = ds4_kvstore_le_get32(h + 52);
+    e->ids_digest_kind = digest_kind;
+    memcpy(e->parent_sha, h + 64, 40);
+    e->parent_sha[40] = '\0';
+    memcpy(e->parent_ids_digest, h + 108, 20);
+    memcpy(e->ids_digest, h + 128, 20);
+    if (layout_flags & DS4_KVSTORE_LAYOUT_LINEAGE) {
+        if (digest_kind != DS4_KVSTORE_IDS_DIGEST_SHA1_IDS || e->parent_tokens == 0u ||
+            !kv_hex40(e->parent_sha)) return false;
+    } else if (e->parent_sha[0] != '\0') {
+        return false;
+    }
     uint8_t tb[4];
     if (fread(tb, 1, sizeof(tb), fp) != sizeof(tb)) return false;
     *text_bytes = ds4_kvstore_le_get32(tb);
@@ -1194,6 +1264,10 @@ bool ds4_kvstore_touch_file(const char *path, uint32_t hits) {
          * unclaimed, and the next startup sweep would delete the checkpoint's
          * whole payload one file at a time. */
         h[3] = (uint8_t)e.version;
+        /* fill_header memsets: the lineage fields are copied back from the entry
+         * this touch just read, or the first load would erase the parent pointer
+         * (docs §22). */
+        kv_header_copy_lineage(h, &e);
         ok = fseek(fp, 0, SEEK_SET) == 0 &&
              fwrite(h, 1, sizeof(h), fp) == sizeof(h);
     }
@@ -1974,6 +2048,7 @@ static void kv_cache_rewrite_trailer(ds4_kvstore *kc, const char *path,
              * `kv cache segment unclaimed` + `the store inventory could not be
              * read` and the disk cache wrote nothing. */
             h[3] = (uint8_t)hdr.version;
+            kv_header_copy_lineage(h, &hdr);
             ok = fseeko(fp, 0, SEEK_SET) == 0 &&
                  fwrite(h, 1, sizeof(h), fp) == sizeof(h) &&
                  fflush(fp) == 0;
@@ -2282,7 +2357,9 @@ static bool kv_segment_write(ds4_kvstore *kc, ds4_session *session,
  * is the one part that changes on every write, and a content name for it would
  * hash 113 MiB to produce a name nothing else can ever reuse. */
 static bool kv_state_write(ds4_kvstore *kc, ds4_session *session,
-                           const char manifest_sha[41], ds4_kvstore_segment *out,
+                           const char manifest_sha[41],
+                           const uint32_t *boundary_rows, uint32_t boundary_count,
+                           ds4_kvstore_segment *out,
                            char *err, size_t errlen) {
     char seed[64];
     snprintf(seed, sizeof(seed), "%sstate", manifest_sha);
@@ -2294,7 +2371,8 @@ static bool kv_state_write(ds4_kvstore *kc, ds4_session *session,
         free(tmp);
         return false;
     }
-    int rc = ds4_session_save_state_payload(session, fp, err, errlen);
+    int rc = ds4_session_save_state_payload(session, fp, boundary_rows, boundary_count,
+                                            err, errlen);
     if (rc == 0 && fflush(fp) != 0) rc = 1;
     if (fclose(fp) != 0) rc = 1;
     if (rc != 0) { unlink(tmp); free(tmp); return false; }
@@ -2360,6 +2438,9 @@ bool ds4_kvstore_store_live_prefix_segments(ds4_kvstore *kc,
                                             const char *cache_text_key,
                                             const ds4_kvstore_trailer_hooks *hooks,
                                             uint32_t segment_tokens,
+                                            const char *parent_sha,
+                                            uint32_t parent_tokens,
+                                            char manifest_sha_out[41],
                                             char *err,
                                             size_t err_len) {
     if (!kc->enabled) return false;
@@ -2437,6 +2518,13 @@ bool ds4_kvstore_store_live_prefix_segments(ds4_kvstore *kc,
     }
     char sha[41];
     ds4_kvstore_sha1_bytes_hex(text, text_len, sha);
+    /* The checkpoint's own id digest (docs §22): SHA-1 over the token ids in
+     * native 4-byte little-endian form -- the same form the conversation id uses.
+     * A child's parent_ids_digest covers its first parent_tokens ids and must equal
+     * the parent's ids_digest, so the claim is checkable against the token list the
+     * state segment carries, not against another header. */
+    uint8_t ids_digest[20];
+    ds4_kvstore_sha1_bytes(store_tokens.v, (size_t)store_tokens.len * sizeof(int), ids_digest);
     char *path = ds4_kvstore_path_for_sha(kc, sha);
     const uint8_t reason_code = ds4_kvstore_reason_code(reason);
 
@@ -2499,21 +2587,64 @@ bool ds4_kvstore_store_live_prefix_segments(ds4_kvstore *kc,
      * 2026-11-30: 27 of 27 writes refused for exactly that amount, and the only writes
      * that passed were the ones with no donor to inherit from.  The frontier range is
      * therefore always rewritten. */
+    /* The donor is the checkpoint this one extends (docs §22): the lineage pointer
+     * the slot carries names it, and the token-id digests prove the claim -- the
+     * two-renderer tail that defeats a byte-prefix text compare cannot break a
+     * digest over ids.  When no claim is verified (a fresh conversation, a fork,
+     * an evicted parent) the byte-prefix search is the fallback it always was. */
     kv_cache_refresh(kc);
-    const int donor = kv_cache_find_donor(kc, text, text_len, model_id, ctx_size, rows);
+    int donor = -1;
+    bool lineage = false;
+    uint8_t parent_ids_digest[20] = {0};
+    if (parent_sha && parent_sha[0] && parent_tokens > 0u && parent_tokens < rows &&
+        kv_hex40(parent_sha)) {
+        ds4_kvstore_sha1_bytes(store_tokens.v, (size_t)parent_tokens * sizeof(int),
+                               parent_ids_digest);
+        for (int i = 0; i < kc->len; i++) {
+            const ds4_kvstore_entry *e = &kc->entry[i];
+            if (e->version != DS4_KVSTORE_VERSION_MANIFEST) continue;
+            if (e->segment_count == 0 || !e->state_sha[0]) continue;
+            if (strncmp(e->sha, parent_sha, 40) != 0 || e->tokens != parent_tokens) continue;
+            if (e->model_id != (uint8_t)model_id || e->ctx_size != (uint32_t)ctx_size) continue;
+            if (e->frame_id != kc->frame_id) continue;
+            if (e->ids_digest_kind != DS4_KVSTORE_IDS_DIGEST_SHA1_IDS) continue;
+            if (memcmp(e->ids_digest, parent_ids_digest, 20) != 0) continue;
+            donor = i;
+            lineage = true;
+            break;
+        }
+    }
+    if (donor < 0)
+        donor = kv_cache_find_donor(kc, text, text_len, model_id, ctx_size, rows);
     /* The donor's identity survives the evict and refresh below, which can
      * renumber the entry array the index was taken against. */
     char donor_sha[DS4_KVSTORE_SEGMENT_NAME] = {0};
-    if (donor >= 0)
+    uint32_t donor_tokens = 0;
+    if (donor >= 0) {
         memcpy(donor_sha, kc->entry[donor].sha, DS4_KVSTORE_SEGMENT_NAME);
+        donor_tokens = kc->entry[donor].tokens;
+    }
     int carry = 0;
     if (donor >= 0) {
         const ds4_kvstore_entry *d = &kc->entry[donor];
-        while (carry < d->segment_count && d->rows[carry].row_end < d->tokens) carry++;
+        if (d->tokens % 4u == 0u && d->segment_count > 0) {
+            /* Row-carriage (docs §22, design §12.7): inherit the donor's frontier
+             * range too and carry the predictor row for its last token in this
+             * checkpoint's own state segment.  The tail then starts exactly at the
+             * donor's edge, block-aligned, with no gap and no overlap -- and the
+             * turn writes only its new rows.  A donor whose frontier is not on the
+             * 4-token block cannot be followed by a block-aligned range start, so
+             * its frontier range is rewritten as before and only the complete ranges
+             * carry. */
+            carry = d->segment_count;
+        } else {
+            while (carry < d->segment_count && d->rows[carry].row_end < d->tokens) carry++;
+        }
     }
-    /* Every carried range is a full segment_tokens wide (the donor's frontier range is
-     * excluded, and that is the only one that may end unaligned), so the cursor stays
-     * on the 4-token block that a new range must start on. */
+    /* Every carried range is a full segment_tokens wide except the donor's frontier
+     * range (only inherited when the boundary is block-aligned, and the boundary
+     * row covers what it lacks), so the cursor stays on the 4-token block that a new
+     * range must start on. */
     uint32_t cursor = carry > 0 ? kc->entry[donor].rows[carry - 1].row_end : 0u;
     /* The plan: inherited ranges, then one range per segment_tokens, then the
      * frontier range to `rows` even when it is unaligned -- the case the engine
@@ -2547,12 +2678,39 @@ bool ds4_kvstore_store_live_prefix_segments(ds4_kvstore *kc,
         new_rows_bytes_est += ds4_session_payload_row_bytes(
             plan.rows[i].row_end - plan.rows[i].row_start);
 
+    /* The boundary list (docs §22): every inherited range that ended at a writer's
+     * own frontier is short by one predictor row (the plain count for its span,
+     * less the boundary row bytes), and that row travels in this checkpoint's own
+     * state segment -- one entry per short inherited range, ascending.  A chain of
+     * aligned frontiers therefore carries several rows, not one: each inherited
+     * short range keeps needing its row. */
+    uint32_t *boundary_list = NULL;
+    uint32_t boundary_count = 0;
+    uint64_t boundary_rows_total = 0;
+    if (carry > 0) {
+        boundary_list = kv_xmalloc((size_t)carry * sizeof(*boundary_list));
+        for (int i = 0; i < carry; i++) {
+            const uint32_t end = plan.rows[i].row_end;
+            const uint64_t plain = ds4_session_payload_row_bytes(end - plan.rows[i].row_start);
+            const uint64_t br = ds4_session_payload_boundary_row_bytes(end);
+            if (br && plan.rows[i].bytes + br == plain) {
+                boundary_list[boundary_count++] = end;
+                boundary_rows_total += br;
+            }
+        }
+    }
+    /* The boundary section's framing (count u32 + one depth u32 per entry) is the
+     * one part that is not payload; the row bytes compensate the short ranges. */
+    const uint64_t boundary_framing = sizeof(uint32_t) +
+        (uint64_t)boundary_count * sizeof(uint32_t);
+
     /* The index names the state segment in its own slot plus one entry per row
      * range.  Its length is decided here because payload_bytes carries it and every
      * size proof downstream reads that field. */
     const uint64_t index_bytes = KV_MANIFEST_INDEX_BASE + DS4_KVSTORE_SEGMENT_NAME +
         (uint64_t)plan.segment_count * KV_MANIFEST_ROW_BYTES;
-    const uint64_t marginal = state_bytes + new_rows_bytes_est;
+    const uint64_t marginal = state_bytes + boundary_framing + boundary_rows_total +
+                              new_rows_bytes_est;
     uint64_t est_file_bytes = 0, est_required_bytes = 0;
     if (!ds4_kvstore_file_size_fits(kc, (uint64_t)text_len, index_bytes + marginal,
                                     trailer_est_bytes, &est_file_bytes, &est_required_bytes)) {
@@ -2604,16 +2762,21 @@ bool ds4_kvstore_store_live_prefix_segments(ds4_kvstore *kc,
     char save_err[160] = {0};
     const double save_t0 = kv_now_sec();
     int new_ranges = 0;
+    uint64_t new_ranges_bytes = 0;
     /* The payload size as the coverage check measured it, for the report line (D-4). */
     uint64_t payload_total_bytes = 0;
     bool ok = true;
     for (int i = carry; ok && i < plan.segment_count; i++) {
         ok = kv_segment_write(kc, session, plan.rows[i].row_start, plan.rows[i].row_end,
                               &plan.rows[i], save_err, sizeof(save_err));
-        if (ok) new_ranges++;
+        if (ok) {
+            new_ranges++;
+            new_ranges_bytes += plan.rows[i].bytes;
+        }
     }
     ds4_kvstore_segment state_seg = {0};
-    if (ok) ok = kv_state_write(kc, session, sha, &state_seg, save_err, sizeof(save_err));
+    if (ok) ok = kv_state_write(kc, session, sha, boundary_list, boundary_count, &state_seg,
+                                save_err, sizeof(save_err));
     if (ok) {
         memcpy(plan.state_sha, state_seg.name, DS4_KVSTORE_SEGMENT_NAME);
         plan.state_bytes = state_seg.bytes;
@@ -2630,12 +2793,17 @@ bool ds4_kvstore_store_live_prefix_segments(ds4_kvstore *kc,
          * second sum here would be exactly the "two computations of one size" defect
          * section 6 bans -- this is the same `covered` the identity was checked with. */
         payload_total_bytes = covered;
-        if (covered != payload_bytes) {
+        /* The boundary section's framing (count u32 + per-entry depth u32) is the one
+         * part that is not payload: state_seg = engine state + framing + boundary
+         * rows, and each short inherited range is short by exactly its boundary row,
+         * so covered == payload + framing (docs §22). */
+        if (covered != payload_bytes + boundary_framing) {
             ok = false;
             if (save_err[0] == '\0')
                 snprintf(save_err, sizeof(save_err),
-                         "segments cover %llu of %llu payload bytes",
-                         (unsigned long long)covered, (unsigned long long)payload_bytes);
+                         "segments cover %llu of %llu payload bytes (boundary framing %llu)",
+                         (unsigned long long)covered, (unsigned long long)payload_bytes,
+                         (unsigned long long)boundary_framing);
         }
     }
 
@@ -2663,6 +2831,13 @@ bool ds4_kvstore_store_live_prefix_segments(ds4_kvstore *kc,
              * a corrupt read. */
             h[3] = (uint8_t)DS4_KVSTORE_VERSION_MANIFEST;
             kv_header_set_frame(h, kc->frame_id);
+            kv_header_set_digests(h, DS4_KVSTORE_IDS_DIGEST_SHA1_IDS, ids_digest);
+            /* parent_tokens names the inherited boundary (the donor's depth) whether or
+             * not the lineage claim was verified: the reader needs it for the boundary
+             * row.  The lineage bit, parent_sha and parent_ids_digest are set only when
+             * the claim held. */
+            if (donor_tokens) ds4_kvstore_le_put32(h + 52, donor_tokens);
+            if (lineage) kv_header_set_parent(h, parent_sha, parent_tokens, parent_ids_digest);
             uint8_t tb[4];
             ds4_kvstore_le_put32(tb, (uint32_t)text_len);
             errno = 0;
@@ -2730,10 +2905,15 @@ bool ds4_kvstore_store_live_prefix_segments(ds4_kvstore *kc,
                 kv_log_name(kc), rows, original_len - store_tokens.len, reason,
                 text_override ? (cache_text_key ? cache_text_key : "visible-transcript") : "token-text",
                 new_ranges, plan.segment_count,
-                (double)(plan.state_bytes + index_len +
+                /* G27: new_bytes is what this call wrote -- the state segment (with
+                 * the boundary row when one was carried), the new ranges it wrote,
+                 * the manifest parts and the trailer.  Before this fix it counted
+                 * state + manifest only, so a 2 GiB write printed as 114 MiB. */
+                (double)(plan.state_bytes + new_ranges_bytes + index_len +
                          DS4_KVSTORE_FIXED_HEADER + 4ull + text_len + trailer_bytes) / (1024.0 * 1024.0),
                 (double)payload_total_bytes / (1024.0 * 1024.0),
                 (kv_now_sec() - save_t0) * 1000.0);
+        if (manifest_sha_out) memcpy(manifest_sha_out, sha, 41);
     }
     free(plan.rows);
     free(text);
@@ -3257,15 +3437,24 @@ static bool kv_manifest_load_payload(ds4_kvstore *kc, ds4_session *session,
         return false;
     }
     uint32_t h[DS4_QWEN4_PAYLOAD_HEADER_FIELDS] = {0};
-    int rc = ds4_session_load_state_payload(session, fp, hdr->state_bytes, h,
-                                            DS4_QWEN4_PAYLOAD_HEADER_FIELDS, err, errlen);
+    /* The boundary list comes from the state segment's own boundary section (docs
+     * §22): one entry per inherited short range.  The capacity is the number of
+     * aligned depths below the checkpoint (rows/4 + 1). */
+    uint32_t boundary_cap = hdr->tokens / 4u + 1u;
+    uint32_t *boundary_rows = kv_xmalloc((size_t)boundary_cap * sizeof(*boundary_rows));
+    uint32_t boundary_count = 0;
+    int rc = ds4_session_load_state_payload(session, fp, hdr->state_bytes,
+                                            h, DS4_QWEN4_PAYLOAD_HEADER_FIELDS,
+                                            boundary_rows, boundary_cap, &boundary_count,
+                                            err, errlen);
     fclose(fp);
     free(sp);
-    if (rc != 0) return false;
+    if (rc != 0) { free(boundary_rows); return false; }
     if (h[7] != hdr->tokens) {
         if (errlen) snprintf(err, errlen,
                              "state segment holds %u rows, the manifest names %u",
                              h[7], hdr->tokens);
+        free(boundary_rows);
         return false;
     }
     for (int i = 0; i < hdr->segment_count; i++) {
@@ -3277,16 +3466,18 @@ static bool kv_manifest_load_payload(ds4_kvstore *kc, ds4_session *session,
             if (errlen)
                 snprintf(err, errlen, "row segment %.40s is absent", hdr->rows[i].name);
             free(p);
+            free(boundary_rows);
             return false;
         }
         rc = ds4_session_load_rows_payload(session, rf, hdr->rows[i].bytes, h,
                                            DS4_QWEN4_PAYLOAD_HEADER_FIELDS,
                                            hdr->rows[i].row_start, hdr->rows[i].row_end,
-                                           err, errlen);
+                                           boundary_rows, boundary_count, err, errlen);
         fclose(rf);
         free(p);
-        if (rc != 0) return false;
+        if (rc != 0) { free(boundary_rows); return false; }
     }
+    free(boundary_rows);
     /* Nothing to position: the manifest holds no payload, so its trailer begins right
      * after its index, which is where the caller already seeked this stream (the
      * version-aware seek in ds4_kvstore_try_load_text_bound).  An earlier version seeked

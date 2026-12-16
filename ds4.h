@@ -722,7 +722,7 @@ int ds4_session_eval_output_head_from_hc(ds4_session *s,
 /* Disk KV payload helpers.  HTTP/agent code owns the outer file header and
  * persistence policy; the engine owns the DS4-specific serialized graph state. */
 #define DS4_SESSION_PAYLOAD_MAGIC UINT32_C(0x34565344) /* "DSV4" */
-#define DS4_SESSION_PAYLOAD_VERSION UINT32_C(2)
+#define DS4_SESSION_PAYLOAD_VERSION UINT32_C(3)
 #define DS4_SESSION_PAYLOAD_U32_FIELDS 13u
 
 /* The shader-library settings that change the numbers a checkpoint holds, packed
@@ -776,16 +776,37 @@ int ds4_session_load_payload(ds4_session *s, FILE *fp, uint64_t payload_bytes, c
  * the session usable: the checkpoint is only resumable once every range is present,
  * which is the caller's bookkeeping.  These entry points are Qwen3.8 only. */
 uint64_t ds4_session_payload_state_bytes(ds4_session *s);
+/* The boundary predictor row a checkpoint carries in its state segment when it
+ * inherited a short range (docs/KV_CHECKPOINT_FORMAT.md §22): the predictor
+ * layer's k+v+ik for token boundary_rows-1 (2,560 bytes on Qwen3.8), plus the one
+ * 4-token block key the donor's frontier range could not hold when boundary_rows
+ * is on the block boundary (256) -- 2,816 bytes, the exact shortfall measured on
+ * the donor's frontier range.  0 for boundary_rows == 0. */
+uint64_t ds4_session_payload_boundary_row_bytes(uint32_t boundary_rows);
 uint64_t ds4_session_payload_row_bytes(uint32_t row_count);
-int ds4_session_save_state_payload(ds4_session *s, FILE *fp, char *err, size_t errlen);
+/* The state segment ends with a boundary section: a u32 count, then per entry a
+ * u32 boundary_rows followed by its row bytes.  Each inherited range that ended
+ * at a writer's own frontier is short by exactly one such row, so the list has
+ * one entry per inherited short range (ascending depths).  A checkpoint with no
+ * inherited short range writes count 0 (4 bytes). */
+int ds4_session_save_state_payload(ds4_session *s, FILE *fp,
+                                   const uint32_t *boundary_rows, uint32_t boundary_count,
+                                   char *err, size_t errlen);
 int ds4_session_save_rows_payload(ds4_session *s, FILE *fp,
                                   uint32_t row_start, uint32_t row_end,
                                   char *err, size_t errlen);
+/* boundary_rows_out receives the depths read from the boundary section (at most
+ * boundary_cap entries); the rows themselves are restored into the predictor
+ * layer.  The row loader needs the list to accept the clipped ranges. */
 int ds4_session_load_state_payload(ds4_session *s, FILE *fp, uint64_t payload_bytes,
-                                   uint32_t *h, size_t h_count, char *err, size_t errlen);
+                                   uint32_t *h, size_t h_count,
+                                   uint32_t *boundary_rows_out, uint32_t boundary_cap,
+                                   uint32_t *boundary_count_out,
+                                   char *err, size_t errlen);
 int ds4_session_load_rows_payload(ds4_session *s, FILE *fp, uint64_t payload_bytes,
                                   const uint32_t *h, size_t h_count,
                                   uint32_t row_start, uint32_t row_end,
+                                  const uint32_t *boundary_rows, uint32_t boundary_count,
                                   char *err, size_t errlen);
 int ds4_session_save_snapshot(ds4_session *s, ds4_session_snapshot *snap, char *err, size_t errlen);
 int ds4_session_load_snapshot(ds4_session *s, const ds4_session_snapshot *snap, char *err, size_t errlen);

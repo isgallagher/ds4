@@ -66115,12 +66115,16 @@ static uint64_t qwen4_payload_row_bytes(uint32_t rows) {
  * plain count says, and every other range reduces to qwen4_payload_row_bytes().
  * The reader of a row segment validates against this, so a segment whose stored
  * length is anything else is a miss rather than a short read into the next tensor. */
-static uint64_t qwen4_payload_row_bytes_range(uint32_t rows, uint32_t mtp_rows,
-                                              uint32_t row_start, uint32_t row_end) {
+static uint64_t qwen4_payload_row_bytes_range_clip(uint32_t rows,
+                                                  uint32_t row_start, uint32_t row_end,
+                                                  uint32_t clip) {
+    /* clip is the predictor layer's row count for this range: mtp_rows normally;
+     * row_end - 1 when the range ends at an inherited boundary (docs §22) -- that
+     * row lives in the state segment's boundary section. */
     uint64_t bytes = 0;
     for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
         if (ds4_qwen4_layer_is_linear(il)) continue;
-        const uint32_t n = ds4_qwen4_layer_is_nextn(il) ? mtp_rows : rows;
+        const uint32_t n = ds4_qwen4_layer_is_nextn(il) ? clip : rows;
         const uint32_t start = row_start > n ? n : row_start;
         const uint32_t end = row_end > n ? n : row_end;
         if (end <= start) continue;
@@ -66129,6 +66133,13 @@ static uint64_t qwen4_payload_row_bytes_range(uint32_t rows, uint32_t mtp_rows,
                  qwen4_payload_block_key_bytes(end - start);
     }
     return bytes + (row_end > row_start ? (uint64_t)(row_end - row_start) * 16u : 0u);
+}
+
+static bool qwen4_boundary_contains(const uint32_t *boundary_rows, uint32_t boundary_count,
+                                    uint32_t rows) {
+    for (uint32_t i = 0; boundary_rows && i < boundary_count; i++)
+        if (boundary_rows[i] == rows) return true;
+    return false;
 }
 
 /* The state segment's own body: the two predictor fields, the pending trunk row
@@ -66148,6 +66159,84 @@ static uint64_t qwen4_payload_state_bytes(bool tail) {
     bytes += qwen4_payload_ple_hist_bytes();
     bytes += (uint64_t)DS4_MAX_PLE_NGRAM * sizeof(uint32_t);
     return bytes + sizeof(uint32_t);          /* mrope delta */
+}
+
+/* The boundary predictor row (docs/KV_CHECKPOINT_FORMAT.md §22).  A donor's
+ * frontier range was written at its own frontier, so its predictor layer holds
+ * rows 0..boundary_rows-2 -- one row short of the row an interior range needs at
+ * a deeper checkpoint, and one 4-token block key short when the boundary sits on
+ * the block boundary.  Measured shortfall on a carried frontier range: 2,816
+ * bytes (2,560 of k+v+ik plus one 256-byte block key).  The new checkpoint's
+ * state segment carries that row, so the inherited ranges stay contiguous. */
+static uint64_t qwen4_payload_boundary_row_bytes(uint32_t boundary_rows) {
+    if (boundary_rows == 0u) return 0u;
+    uint64_t bytes = 2u * (uint64_t)DS4_N_HEAD_KV * DS4_N_HEAD_DIM * 2u +
+                     (uint64_t)DS4_N_INDEXER_HEAD_DIM * sizeof(float);
+    if (boundary_rows % 4u == 0u) bytes += (uint64_t)DS4_N_INDEXER_HEAD_DIM * 2u;
+    return bytes;
+}
+
+static int qwen4_payload_write_boundary_row(ds4_session *s, FILE *fp, uint8_t *buf,
+                                            uint32_t boundary_rows, char *err, size_t errlen) {
+    if (boundary_rows == 0u) return 0;
+    ds4_qwen4_gpu_graph *g = &s->qwen4_graph;
+    const uint32_t rows = (uint32_t)s->checkpoint.len;
+    if (boundary_rows >= rows) {
+        payload_set_err(err, errlen, "boundary predictor row is not below the checkpoint");
+        return 1;
+    }
+    const uint64_t row = boundary_rows - 1u;
+    const uint64_t kv = (uint64_t)DS4_N_HEAD_KV * DS4_N_HEAD_DIM * 2u;
+    const uint64_t ik = (uint64_t)DS4_N_INDEXER_HEAD_DIM * sizeof(float);
+    int rc = 0;
+    for (uint32_t il = 0; rc == 0 && il < DS4_N_LAYER; il++) {
+        if (!ds4_qwen4_layer_is_nextn(il)) continue;
+        rc = payload_write_tensor_span(fp, g->layer_k_cache[il], row * kv, kv,
+                                       buf, DS4_SESSION_IO_CHUNK, err, errlen);
+        if (rc == 0) rc = payload_write_tensor_span(fp, g->layer_v_cache[il], row * kv, kv,
+                                                   buf, DS4_SESSION_IO_CHUNK, err, errlen);
+        if (rc == 0) rc = payload_write_tensor_span(fp, g->layer_ik_cache[il], row * ik, ik,
+                                                   buf, DS4_SESSION_IO_CHUNK, err, errlen);
+        if (rc == 0 && boundary_rows % 4u == 0u) {
+            const uint64_t blk = (uint64_t)DS4_N_INDEXER_HEAD_DIM * 2u;
+            rc = payload_write_tensor_span(fp, g->layer_block_key[il],
+                                           (uint64_t)(boundary_rows / 4u - 1u) * blk, blk,
+                                           buf, DS4_SESSION_IO_CHUNK, err, errlen);
+        }
+    }
+    return rc;
+}
+
+static int qwen4_payload_read_boundary_row(ds4_session *s, FILE *fp, uint8_t *buf,
+                                           uint32_t boundary_rows, uint64_t *remaining,
+                                           char *err, size_t errlen) {
+    if (boundary_rows == 0u) return 0;
+    ds4_qwen4_gpu_graph *g = &s->qwen4_graph;
+    const uint32_t rows = (uint32_t)s->checkpoint.len;
+    if (boundary_rows >= rows) {
+        payload_set_err(err, errlen, "boundary predictor row is not below the checkpoint");
+        return 1;
+    }
+    const uint64_t row = boundary_rows - 1u;
+    const uint64_t kv = (uint64_t)DS4_N_HEAD_KV * DS4_N_HEAD_DIM * 2u;
+    const uint64_t ik = (uint64_t)DS4_N_INDEXER_HEAD_DIM * sizeof(float);
+    int rc = 0;
+    for (uint32_t il = 0; rc == 0 && il < DS4_N_LAYER; il++) {
+        if (!ds4_qwen4_layer_is_nextn(il)) continue;
+        rc = payload_read_tensor_span(fp, g->layer_k_cache[il], row * kv, kv,
+                                      buf, DS4_SESSION_IO_CHUNK, remaining, err, errlen);
+        if (rc == 0) rc = payload_read_tensor_span(fp, g->layer_v_cache[il], row * kv, kv,
+                                                   buf, DS4_SESSION_IO_CHUNK, remaining, err, errlen);
+        if (rc == 0) rc = payload_read_tensor_span(fp, g->layer_ik_cache[il], row * ik, ik,
+                                                   buf, DS4_SESSION_IO_CHUNK, remaining, err, errlen);
+        if (rc == 0 && boundary_rows % 4u == 0u) {
+            const uint64_t blk = (uint64_t)DS4_N_INDEXER_HEAD_DIM * 2u;
+            rc = payload_read_tensor_span(fp, g->layer_block_key[il],
+                                          (uint64_t)(boundary_rows / 4u - 1u) * blk, blk,
+                                          buf, DS4_SESSION_IO_CHUNK, remaining, err, errlen);
+        }
+    }
+    return rc;
 }
 
 /* A row segment's start must sit on the 4-token compressed block, because a pooled
@@ -66424,6 +66513,8 @@ static int qwen4_session_load_payload(ds4_session *s, FILE *fp, const uint32_t *
  * which is why this reads the segment's own bytes rather than a borrowed header. */
 static int qwen4_session_load_state_payload(ds4_session *s, FILE *fp, uint64_t payload_bytes,
                                             uint32_t *h, size_t h_count,
+                                            uint32_t *boundary_rows_out, uint32_t boundary_cap,
+                                            uint32_t *boundary_count_out,
                                             char *err, size_t errlen) {
     if (!s->qwen4_graph_ready) {
         payload_set_err(err, errlen, "Qwen3.8 graph is not ready for restore");
@@ -66492,9 +66583,10 @@ static int qwen4_session_load_state_payload(ds4_session *s, FILE *fp, uint64_t p
         rc = 1;
     }
     /* The two predictor fields above were just consumed, so what remains of the
-     * state segment is the grouped body without them -- the same subtraction the
-     * whole-payload reader makes against tensor_bytes. */
-    if (rc == 0 && remaining != qwen4_payload_state_bytes(tail != 0) - 2u * sizeof(uint32_t)) {
+     * state segment is the grouped body without them, followed by the boundary
+     * section (a u32 count, then per-entry depth + row bytes; docs §22). */
+    if (rc == 0 && remaining < qwen4_payload_state_bytes(tail != 0) - 2u * sizeof(uint32_t) +
+                    sizeof(uint32_t)) {
         payload_set_err(err, errlen, "Qwen3.8 checkpoint state length does not match its layout");
         rc = 1;
     }
@@ -66541,6 +66633,31 @@ static int qwen4_session_load_state_payload(ds4_session *s, FILE *fp, uint64_t p
         rc = payload_read_u32(fp, &v, &remaining, err, errlen);
         if (rc == 0) g->mrope_delta = (int32_t)v;
     }
+    if (rc == 0) {
+        uint32_t count = 0;
+        rc = payload_read_u32(fp, &count, &remaining, err, errlen);
+        if (rc == 0 && count > boundary_cap) {
+            payload_set_err(err, errlen, "boundary section exceeds the caller's capacity");
+            rc = 1;
+        }
+        if (rc == 0 && boundary_count_out) *boundary_count_out = count;
+        for (uint32_t i = 0; rc == 0 && i < count; i++) {
+            uint32_t b = 0;
+            rc = payload_read_u32(fp, &b, &remaining, err, errlen);
+            if (rc == 0 && (b == 0u || b >= rows)) {
+                payload_set_err(err, errlen, "boundary predictor row is not below the checkpoint");
+                rc = 1;
+            }
+            if (rc == 0) {
+                rc = qwen4_payload_read_boundary_row(s, fp, buf, b, &remaining, err, errlen);
+                if (rc == 0 && boundary_rows_out) boundary_rows_out[i] = b;
+            }
+        }
+    }
+    if (rc == 0 && remaining != 0u) {
+        payload_set_err(err, errlen, "Qwen3.8 checkpoint state has trailing bytes");
+        rc = 1;
+    }
     free(buf);
     if (rc != 0) {
         token_vec_free(&new_checkpoint);
@@ -66574,6 +66691,7 @@ static int qwen4_session_load_state_payload(ds4_session *s, FILE *fp, uint64_t p
  * that holds no MTP row writes nothing, exactly as the writer wrote nothing. */
 static int qwen4_session_load_rows_payload(ds4_session *s, FILE *fp, const uint32_t *h,
                                            uint32_t row_start, uint32_t row_end,
+                                           const uint32_t *boundary_rows, uint32_t boundary_count,
                                            uint64_t *remaining, char *err, size_t errlen) {
     if (!s->qwen4_graph_ready) {
         payload_set_err(err, errlen, "Qwen3.8 graph is not ready for restore");
@@ -66603,7 +66721,12 @@ static int qwen4_session_load_rows_payload(ds4_session *s, FILE *fp, const uint3
         payload_set_err(err, errlen, "KV checkpoint predictor prefix or pending row is invalid");
         return 1;
     }
-    if (*remaining != qwen4_payload_row_bytes_range(rows, mtp_rows, row_start, row_end)) {
+    /* A range that ends at an inherited boundary was written at its own writer's
+     * frontier, so its predictor layer holds one row fewer than mtp_rows; that row
+     * is restored from the state segment's boundary section (docs §22). */
+    const uint32_t clip = qwen4_boundary_contains(boundary_rows, boundary_count, row_end) ?
+        row_end - 1u : mtp_rows;
+    if (*remaining != qwen4_payload_row_bytes_range_clip(rows, row_start, row_end, clip)) {
         payload_set_err(err, errlen, "Qwen3.8 checkpoint row segment length does not match its range");
         return 1;
     }
@@ -66615,7 +66738,7 @@ static int qwen4_session_load_rows_payload(ds4_session *s, FILE *fp, const uint3
     int rc = 0;
     for (uint32_t il = 0; rc == 0 && il < DS4_N_LAYER; il++) {
         if (ds4_qwen4_layer_is_linear(il)) continue;
-        const uint32_t n = ds4_qwen4_layer_is_nextn(il) ? mtp_rows : rows;
+        const uint32_t n = ds4_qwen4_layer_is_nextn(il) ? clip : rows;
         const uint32_t start = row_start > n ? n : row_start;
         const uint32_t end = row_end > n ? n : row_end;
         if (end <= start) continue;
@@ -67037,7 +67160,18 @@ uint64_t ds4_session_payload_state_bytes(ds4_session *s) {
 #endif
 }
 
-int ds4_session_save_state_payload(ds4_session *s, FILE *fp, char *err, size_t errlen) {
+uint64_t ds4_session_payload_boundary_row_bytes(uint32_t boundary_rows) {
+#ifdef DS4_HAS_QWEN4_GPU
+    return qwen4_payload_boundary_row_bytes(boundary_rows);
+#else
+    (void)boundary_rows;
+    return 0;
+#endif
+}
+
+int ds4_session_save_state_payload(ds4_session *s, FILE *fp,
+                                   const uint32_t *boundary_rows, uint32_t boundary_count,
+                                   char *err, size_t errlen) {
     if (!s || !fp) {
         payload_set_err(err, errlen, "invalid state payload save");
         return 1;
@@ -67094,6 +67228,17 @@ int ds4_session_save_state_payload(ds4_session *s, FILE *fp, char *err, size_t e
     if (payload_write_bytes(fp, s->logits, (uint64_t)DS4_N_VOCAB * sizeof(float), err, errlen) != 0) return 1;
     uint8_t *buf = xmalloc(DS4_SESSION_IO_CHUNK);
     int rc = qwen4_payload_write_body(s, fp, buf, 0u, 0u, true, err, errlen);
+    if (rc == 0) rc = payload_write_u32(fp, boundary_count, err, errlen);
+    for (uint32_t i = 0; rc == 0 && i < boundary_count; i++) {
+        const uint32_t b = boundary_rows ? boundary_rows[i] : 0u;
+        if (b == 0u || b >= rows) {
+            payload_set_err(err, errlen, "boundary predictor row is not below the checkpoint");
+            rc = 1;
+            break;
+        }
+        rc = payload_write_u32(fp, b, err, errlen);
+        if (rc == 0) rc = qwen4_payload_write_boundary_row(s, fp, buf, b, err, errlen);
+    }
     free(buf);
     return rc;
 #endif
@@ -67136,7 +67281,10 @@ int ds4_session_save_rows_payload(ds4_session *s, FILE *fp, uint32_t row_start, 
 }
 
 int ds4_session_load_state_payload(ds4_session *s, FILE *fp, uint64_t payload_bytes,
-                                   uint32_t *h, size_t h_count, char *err, size_t errlen) {
+                                   uint32_t *h, size_t h_count,
+                                   uint32_t *boundary_rows_out, uint32_t boundary_cap,
+                                   uint32_t *boundary_count_out,
+                                   char *err, size_t errlen) {
     if (!s || !fp || !h || h_count < DS4_QWEN4_PAYLOAD_HEADER_FIELDS) {
         payload_set_err(err, errlen, "invalid state payload load");
         return 1;
@@ -67153,13 +67301,16 @@ int ds4_session_load_state_payload(ds4_session *s, FILE *fp, uint64_t payload_by
     payload_set_err(err, errlen, "graph backend support is not compiled in");
     return 1;
 #else
-    return qwen4_session_load_state_payload(s, fp, payload_bytes, h, h_count, err, errlen);
+    return qwen4_session_load_state_payload(s, fp, payload_bytes, h, h_count,
+                                            boundary_rows_out, boundary_cap,
+                                            boundary_count_out, err, errlen);
 #endif
 }
 
 int ds4_session_load_rows_payload(ds4_session *s, FILE *fp, uint64_t payload_bytes,
                                   const uint32_t *h, size_t h_count,
                                   uint32_t row_start, uint32_t row_end,
+                                  const uint32_t *boundary_rows, uint32_t boundary_count,
                                   char *err, size_t errlen) {
     if (!s || !fp || !h || h_count < DS4_QWEN4_PAYLOAD_HEADER_FIELDS) {
         payload_set_err(err, errlen, "invalid row payload load");
@@ -67178,7 +67329,9 @@ int ds4_session_load_rows_payload(ds4_session *s, FILE *fp, uint64_t payload_byt
     return 1;
 #else
     uint64_t remaining = payload_bytes;
-    return qwen4_session_load_rows_payload(s, fp, h, row_start, row_end, &remaining, err, errlen);
+    return qwen4_session_load_rows_payload(s, fp, h, row_start, row_end,
+                                           boundary_rows, boundary_count,
+                                           &remaining, err, errlen);
 #endif
 }
 

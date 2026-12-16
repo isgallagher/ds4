@@ -117,8 +117,14 @@ uint64_t ds4_session_payload_state_bytes(ds4_session *s) {
 uint64_t ds4_session_payload_row_bytes(uint32_t row_count) {
     return (uint64_t)row_count * TQTDK_ROW_BYTES;
 }
-int ds4_session_save_state_payload(ds4_session *s, FILE *fp, char *err, size_t errlen) {
-    (void)err; (void)errlen;
+uint64_t ds4_session_payload_boundary_row_bytes(uint32_t boundary_rows) {
+    (void)boundary_rows;
+    return 0;
+}
+int ds4_session_save_state_payload(ds4_session *s, FILE *fp,
+                                   const uint32_t *boundary_rows, uint32_t boundary_count,
+                                   char *err, size_t errlen) {
+    (void)err; (void)errlen; (void)boundary_rows; (void)boundary_count; (void)boundary_rows;
     const uint32_t h[4] = { 1, 2, 3, 4 };
     if (fwrite(h, 1, sizeof(h), fp) != sizeof(h)) return 0;
     if (s->tokens.len &&

@@ -8,13 +8,23 @@
 #include <stdint.h>
 #include <stdio.h>
 
-#define DS4_KVSTORE_FIXED_HEADER 48u
-/* Compartment checkpoints (M25 step 2).  A version-3 envelope is a *manifest*: the
- * same 48-byte header and the same key text, followed by a segment index instead of
+#define DS4_KVSTORE_FIXED_HEADER 1024u
+/* Compartment checkpoints (M25 step 2).  A version-4 envelope is a *manifest*: the
+ * same 1 KiB header and the same key text, followed by a segment index instead of
  * a payload.  payload_bytes carries the index length, so the existing size proof in
- * ds4_kvstore_read_entry_file stays true.  An older server reads version 3 as an
- * unsupported version and treats the file as a miss, never as a corrupt read. */
-#define DS4_KVSTORE_VERSION_MANIFEST 3u
+ * ds4_kvstore_read_entry_file stays true.  An older server reads version 4 as an
+ * unsupported version and treats the file as a miss, never as a corrupt read.
+ * Version 3 was the 48-byte manifest; version 2 the 48-byte whole payload.
+ * docs/KV_CHECKPOINT_FORMAT.md §3 and §22. */
+#define DS4_KVSTORE_VERSION_MANIFEST 4u
+/* Header bytes 48-49 carry the header's own size; the reader asserts it equals
+ * this constant, so a build/layout mismatch is a miss at the first byte. */
+#define DS4_KVSTORE_HEADER_BYTES 1024u
+/* layout_flags (bytes 50-51): bit 0 = the lineage fields are present.  Rest
+ * required zero on read. */
+#define DS4_KVSTORE_LAYOUT_LINEAGE (1u << 0)
+#define DS4_KVSTORE_IDS_DIGEST_NONE 0u
+#define DS4_KVSTORE_IDS_DIGEST_SHA1_IDS 1u
 #define DS4_KVSTORE_MAX_ROW_SEGMENTS 4096u
 #define DS4_KVSTORE_SEGMENT_NAME 41u
 /* The decided range size (design 5.1): 32,768 tokens is about 1.08 GiB at this
@@ -97,6 +107,18 @@ typedef struct {
      * frame this process computed plus the model, quant and context the rows were
      * produced under. 0 means "written before the frame existed". */
     uint32_t frame_id;
+    /* Header bytes 50-147 (v4, docs §22).  layout_flags bit 0 = lineage present;
+     * parent_tokens = the depth this checkpoint inherited rows from (the donor's
+     * depth, the carry cursor; 0 = none); ids_digest_kind 1 = the two digests are
+     * SHA-1 over the token-id list in 4-byte little-endian form.  parent_ids_digest
+     * covers this checkpoint's first parent_tokens ids and must equal the parent's
+     * ids_digest; ids_digest covers its own full id list. */
+    uint16_t layout_flags;
+    uint32_t parent_tokens;
+    uint32_t ids_digest_kind;
+    char parent_sha[DS4_KVSTORE_SEGMENT_NAME];
+    uint8_t parent_ids_digest[20];
+    uint8_t ids_digest[20];
     uint8_t ext_flags;
     uint64_t created_at;
     uint64_t last_used;
@@ -394,6 +416,9 @@ bool ds4_kvstore_store_live_prefix_segments(ds4_kvstore *kc,
                                             const char *cache_text_key,
                                             const ds4_kvstore_trailer_hooks *hooks,
                                             uint32_t segment_tokens,
+                                            const char *parent_sha,
+                                            uint32_t parent_tokens,
+                                            char manifest_sha_out[41],
                                             char *err,
                                             size_t err_len);
 

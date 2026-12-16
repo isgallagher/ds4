@@ -270,7 +270,7 @@ int main(int argc, char **argv) {
         check(ds4_kvstore_store_live_prefix_segments(&store, engine, session,
               now_tokens, now_tokens->len, "near-tail", seg_key,
               DS4_KVSTORE_EXT_RESPONSES_VISIBLE, "responses-prompt", &hooks,
-              DS4_KVSTORE_SEGMENT_TOKENS, err, sizeof(err)), err);
+              DS4_KVSTORE_SEGMENT_TOKENS, NULL, 0u, NULL, err, sizeof(err)), err);
         ds4_session *from_segments = NULL;
         check(!ds4_session_create(&from_segments, engine, 262144), "segment store session");
         ds4_tokens seg_effective = {0};
@@ -308,7 +308,7 @@ int main(int argc, char **argv) {
                   ds4_session_payload_row_bytes(rows_total - split_at),
               "row byte count does not add across a segment boundary");
         FILE *fp = fresh_file(state_path);
-        check(!ds4_session_save_state_payload(session, fp, err, sizeof(err)), err);
+        check(!ds4_session_save_state_payload(session, fp, NULL, 0u, err, sizeof(err)), err);
         check(!fclose(fp), "state segment close");
         fp = fresh_file(seg_a);
         check(!ds4_session_save_rows_payload(session, fp, 0u, split_at, err, sizeof(err)), err);
@@ -347,42 +347,42 @@ int main(int argc, char **argv) {
         fp = fopen(scratch, "rb");
         check(fp != NULL, "trailing state open");
         check(ds4_session_load_state_payload(probe, fp, state_bytes + 1u, header,
-              DS4_QWEN4_PAYLOAD_HEADER_FIELDS, err, sizeof(err)) != 0,
+              DS4_QWEN4_PAYLOAD_HEADER_FIELDS, NULL, 0u, NULL, err, sizeof(err)) != 0,
               "a state segment with a trailing byte was accepted");
         check(!fclose(fp), "trailing state close");
         copy_prefix(seg_a, scratch, seg_a_bytes - 1u);
         fp = fopen(scratch, "rb");
         check(fp != NULL, "truncated segment open");
         check(ds4_session_load_state_payload(probe, fp, state_bytes, header,
-              DS4_QWEN4_PAYLOAD_HEADER_FIELDS, err, sizeof(err)) != 0,
+              DS4_QWEN4_PAYLOAD_HEADER_FIELDS, NULL, 0u, NULL, err, sizeof(err)) != 0,
               "a state load was answered from a row segment");
         check(!fclose(fp), "row segment reopen");
         fp = fopen(scratch, "rb");
         check(fp != NULL, "row segment reopen");
         check(ds4_session_load_rows_payload(probe, fp,
               seg_a_bytes - 1u, header,
-              DS4_QWEN4_PAYLOAD_HEADER_FIELDS, 0u, split_at, err, sizeof(err)) != 0,
+              DS4_QWEN4_PAYLOAD_HEADER_FIELDS, 0u, split_at, NULL, 0u, err, sizeof(err)) != 0,
               "a truncated row segment was accepted");
         check(!fclose(fp), "truncated segment close");
         fp = fopen(seg_a, "rb");
         check(fp != NULL, "wrong-range segment open");
         check(ds4_session_load_rows_payload(probe, fp, seg_a_bytes, header,
-              DS4_QWEN4_PAYLOAD_HEADER_FIELDS, 0u, split_at - 4u, err, sizeof(err)) != 0,
+              DS4_QWEN4_PAYLOAD_HEADER_FIELDS, 0u, split_at - 4u, NULL, 0u, err, sizeof(err)) != 0,
               "a row segment was accepted for a range it does not hold");
         check(!fclose(fp), "wrong-range segment close");
         fp = fopen(seg_b, "rb");
         check(fp != NULL, "frontier segment open");
         check(ds4_session_load_rows_payload(probe, fp, seg_b_bytes + 4u, header,
-              DS4_QWEN4_PAYLOAD_HEADER_FIELDS, split_at, rows_total, err, sizeof(err)) != 0,
+              DS4_QWEN4_PAYLOAD_HEADER_FIELDS, split_at, rows_total, NULL, 0u, err, sizeof(err)) != 0,
               "a frontier row segment was accepted at the wrong length");
         check(!fclose(fp), "frontier segment close");
         check(ds4_session_load_rows_payload(probe, NULL, 0u, header,
-              DS4_QWEN4_PAYLOAD_HEADER_FIELDS, 1u, 2u, err, sizeof(err)) != 0,
+              DS4_QWEN4_PAYLOAD_HEADER_FIELDS, 1u, 2u, NULL, 0u, err, sizeof(err)) != 0,
               "an off-boundary row range was accepted");
         /* A conversation stops at any row count, so the frontier end is allowed to
          * stay unaligned while an interior boundary may not. */
         check(ds4_session_load_rows_payload(probe, NULL, 0u, header,
-              DS4_QWEN4_PAYLOAD_HEADER_FIELDS, split_at, rows_total - 1u, err, sizeof(err)) != 0,
+              DS4_QWEN4_PAYLOAD_HEADER_FIELDS, split_at, rows_total - 1u, NULL, 0u, err, sizeof(err)) != 0,
               "an unaligned interior row end was accepted");
         ds4_session_free(probe);
 
@@ -391,20 +391,20 @@ int main(int argc, char **argv) {
         fp = fopen(state_path, "rb");
         check(fp != NULL, "state segment open");
         check(!ds4_session_load_state_payload(rebuilt, fp, state_bytes, header,
-              DS4_QWEN4_PAYLOAD_HEADER_FIELDS, err, sizeof(err)), err);
+              DS4_QWEN4_PAYLOAD_HEADER_FIELDS, NULL, 0u, NULL, err, sizeof(err)), err);
         check(!fclose(fp), "state segment close");
         check(header[7] == rows_total, "state header row count");
         fp = fopen(seg_b, "rb");
         check(fp != NULL, "row segment b open");
         check(!ds4_session_load_rows_payload(rebuilt, fp,
               seg_b_bytes, header,
-              DS4_QWEN4_PAYLOAD_HEADER_FIELDS, split_at, rows_total, err, sizeof(err)), err);
+              DS4_QWEN4_PAYLOAD_HEADER_FIELDS, split_at, rows_total, NULL, 0u, err, sizeof(err)), err);
         check(!fclose(fp), "row segment b close");
         fp = fopen(seg_a, "rb");
         check(fp != NULL, "row segment a open");
         check(!ds4_session_load_rows_payload(rebuilt, fp,
               seg_a_bytes, header,
-              DS4_QWEN4_PAYLOAD_HEADER_FIELDS, 0u, split_at, err, sizeof(err)), err);
+              DS4_QWEN4_PAYLOAD_HEADER_FIELDS, 0u, split_at, NULL, 0u, err, sizeof(err)), err);
         check(!fclose(fp), "row segment a close");
         /* The production section above already wrote this path; the fresh-file
          * save demands a new one, so reset it before the rebuild rewrites it. */

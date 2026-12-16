@@ -46,34 +46,53 @@ directory on this box, with the line quoted. Claims marked **inference** are min
   the SHA-1 of the key text (a v2 checkpoint or a v3 manifest), the SHA-1 of the file's own
   bytes (a v3 row segment), or the SHA-1 of `"<manifest sha>" ++ "state"` (a v3 state segment).
 
-## 3. The envelope — 48 bytes, every indexed file
+## 3. The envelope — 1,024 bytes (v4), every indexed file
 
-`ds4_kvstore_fill_header` (ds4_kvstore.c:405) writes it; `kv_read_header_impl`
-(ds4_kvstore.c:655) reads it. Integers are little-endian.
+`ds4_kvstore_fill_header` (ds4_kvstore.c) writes it; `kv_read_header_impl` reads it.
+Integers are little-endian. **v4 (2026-12-16): the envelope is 1,024 bytes** — offsets 0-47
+unchanged from v3, the lineage fields at 48-147, and 876 bytes named reserved and
+required zero on read (so a later field is a row here plus a version bump, never a
+leftover byte). The reader asserts `header_bytes` equals `DS4_KVSTORE_FIXED_HEADER`
+(1,024), every reserved byte is zero, and `layout_flags`/`ids_digest_kind` carry only
+the named bits — a layout mismatch is a miss at the first byte, never a wrong parse.
 
 | Off | Size | Field | Notes |
 |---|---|---|---|
 | 0 | 3 | magic `KVC` | a file without it is not an envelope (see §10: segments have no magic) |
-| 3 | 1 | **version** | `2` = whole payload, `3` = manifest (`DS4_KVSTORE_VERSION_MANIFEST`, ds4_kvstore.h:17). Anything else is refused at read. |
-| 4 | 1 | routed-expert `quant_bits` | supported set: 2,4,5,6,8 (ds4_kvstore.c:439) |
-| 5 | 1 | reason | `cold`1 `continued`2 `evict`3 `shutdown`4 `agent-system`5 `agent-session`6 `near-tail`7 (ds4_kvstore.h:38-47, `ds4_kvstore_reason_code` :171). **Descriptive only: it decides nothing about eviction since C10.** |
-| 6 | 1 | `ext_flags` | bit 0 tool map, 1 responses-visible, 2 thinking-visible, 3 session title, 4 vision identity (ds4_kvstore.h:28-36). Bit 1 or 2 selects the key kind the log prints (ds4_kvstore.c:183) **and, since the single-kind ruling of 2026-12-14, whether the checkpoint is written at all, whether a restore may land on it, and whether the boot sweep keeps it — §21. The predicate is `ds4_kvstore_key_is_client_replay` (ds4_kvstore.c:189).** |
+| 3 | 1 | **version** | `2` = whole payload, `4` = manifest (`DS4_KVSTORE_VERSION_MANIFEST`). Anything else is refused at read (`3` was the 48-byte manifest; the sweep removes it). |
+| 4 | 1 | routed-expert `quant_bits` | supported set: 2,4,5,6,8 |
+| 5 | 1 | reason | `cold`1 `continued`2 `evict`3 `shutdown`4 `agent-system`5 `agent-session`6 `near-tail`7. **Descriptive only: it decides nothing about eviction since C10.** |
+| 6 | 1 | `ext_flags` | bit 0 tool map, 1 responses-visible, 2 thinking-visible, 3 session title, 4 vision identity, 5 conversation id. Bit 1 or 2 selects the key kind the log prints **and, since the single-kind ruling, whether the checkpoint is written at all, whether a restore may land on it, and whether the boot sweep keeps it — §21.** |
 | 7 | 1 | `model_id` | |
 | 8 | 4 | **tokens** | the frontier, in tokens |
-| 12 | 4 | hits | re-stamped on every load (`ds4_kvstore_touch_file`, :749) |
+| 12 | 4 | hits | re-stamped on every load (`ds4_kvstore_touch_file`) |
 | 16 | 4 | ctx_size | inside the frame digest, so `--ctx` is part of a checkpoint's identity |
-| 20 | 1 | `KV_CACHE_PAYLOAD_ABI` | the payload *shape* version |
+| 20 | 1 | `KV_CACHE_PAYLOAD_ABI` | the payload *shape* version (3 since the boundary row, §22) |
 | 21 | 3 | **frame id** | 24-bit provenance digest (§11) |
 | 24 | 8 | created_at | |
 | 32 | 8 | last_used | the eviction clock (§9) |
-| 40 | 8 | `payload_bytes` | **v2: the payload body length. v3: the segment-index length.** One field, two meanings, chosen by the version byte. This is what keeps `ds4_kvstore_read_entry_file`'s size proof true for both. |
+| 40 | 8 | `payload_bytes` | **v2: the payload body length. v4: the segment-index length.** One field, two meanings, chosen by the version byte. |
+| 48 | 2 | `header_bytes` | 1,024 (`DS4_KVSTORE_HEADER_BYTES`); the reader asserts equality |
+| 50 | 2 | `layout_flags` | bit 0 = lineage present (`DS4_KVSTORE_LAYOUT_LINEAGE`); rest required zero |
+| 52 | 4 | `parent_tokens` | the depth this checkpoint inherited rows from (the donor's depth, the carry cursor; 0 = no donor) |
+| 56 | 4 | `ids_digest_kind` | 0 = no digests, 1 = SHA-1 over the token-id list in native 4-byte little-endian form |
+| 60 | 4 | reserved | zero |
+| 64 | 41 | `parent_sha` | the parent manifest's sha, 40 hex + NUL (3 pad); empty when no lineage |
+| 108 | 20 | `parent_ids_digest` | SHA-1 over this checkpoint's first `parent_tokens` ids — must equal the parent's `ids_digest` |
+| 128 | 20 | `ids_digest` | SHA-1 over this checkpoint's own full id list |
+| 148 | 876 | reserved | **named reserved, required zero on read** |
 
 After the envelope: a 4-byte `text_bytes`, the key text, then the body (§4 or §5), then the
 trailer. The trailer is a sequence of sections located by `ext_flags` bits
-(`kv_trailer_write`, ds4_kvstore.c:1435) and it is **read from the file's current position**
-after the payload (`hooks->load`, ds4_kvstore.c:2813). The position rule is therefore part of
-the format, and it was a defect (§13, D-3 — fixed 2026-11-30, and the fix is now proven by a
-field load that completed with its trailer read).
+(`kv_trailer_write`) and it is **read from the file's current position** after the payload
+(`hooks->load`). The position rule is therefore part of the format, and it was a defect
+(§13, D-3 — fixed 2026-11-30).
+
+**The three writers of a published header** (store, `ds4_kvstore_touch_file`,
+`kv_cache_rewrite_trailer`) all copy the lineage fields back from the entry they just read:
+`fill_header` memsets, so a re-stamp that forgets them erases the lineage on the first
+load — the §19 failure class. One assertion per re-stamp path in
+`tests/test_kvstore_near_tail.c` (`lineage_case`: write, touch, re-read, fields unchanged).
 
 ## 4. Version 2 — the whole-payload checkpoint
 
@@ -133,7 +152,7 @@ Body order for Qwen4, exactly once:
   Any claim that per-range files concatenate to a v2 file is false. This was written into
   the design as an acceptance criterion and it was wrong (§13, D-1's history).
 
-## 5. Version 3 — the compartment checkpoint
+## 5. Version 4 — the compartment checkpoint (v3 was the 48-byte manifest; v4 the 1 KiB one)
 
 Three kinds of file, one checkpoint. The envelope is version 3 only on the **manifest**; the
 two segment kinds carry **no envelope at all**.
@@ -174,7 +193,11 @@ the token list, the logits row, the two predictor fields, the pending row, every
 layer's state and conv history, the PLE conv history, the n-gram context, the mRoPE delta**.
 No attention rows. No `pos3`.
 
-Its size is `ds4_session_payload_state_bytes` (ds4.c:66501) and it is **measured** at
+**v4 adds the boundary section (§22)**: a u32 count, then per entry a u32
+`boundary_rows` and the predictor layer's boundary row for token `boundary_rows-1`
+(2,560 bytes, plus the one 256-byte block key when `boundary_rows % 4 == 0`). The
+engine part's size is `ds4_session_payload_state_bytes` (ds4.c:66501); the segment is
+that plus the section (4 + 4·count + Σ row bytes). and it is **measured** at
 119,597,152 bytes for a 131,072-token checkpoint (`3a881aa4….kv`, store directory, 23:31).
 
 ### 5.3 The row segment
@@ -215,11 +238,18 @@ is 1,118,303,488 — short by **2,816**, which is one predictor row (2,560 of k+
 
 ## 6. The coverage identity
 
-One equation defines a correct compartment checkpoint:
+One equation defines a correct compartment checkpoint (v4, with the boundary section §22):
 
 ```
-state_bytes  +  Σ (bytes of each row range's file)  ==  ds4_session_payload_bytes(session)
+state_seg_bytes  +  Σ (bytes of each row range's file)  ==  ds4_session_payload_bytes(session)
+                                                             +  boundary_framing
 ```
+
+`state_seg_bytes` is the engine state plus the boundary section; each inherited range that
+ended at a writer's own frontier is short by exactly its boundary row, which the section
+carries, so the rows and the section cancel and the one part left over is the section's
+framing: `boundary_framing = 4 + 4·count` (the count u32 and one depth u32 per entry). A
+checkpoint with no inherited short range writes `count = 0` (framing 4).
 
 It is enforced at publish time, against the **sizes on disk**, not against a formula
 (ds4_kvstore.c:2050-2067). A write that fails it publishes nothing: every range this call
@@ -391,6 +421,8 @@ An invariant with no running test is listed in §13 as a defect, not as done.
 | I-15 | **The conversation id is an index, not the rule.** The resume path never consults it; a wrong or missing id costs a missed retirement, never a wrong load. | §18, and T-14's fail-closed cases |
 | I-16 | **Retirement is idempotent and row-safe.** Retiring a manifest never unlinks a range another manifest names, and retiring the same manifest twice frees bytes the first time only. | §18, T-14 |
 | I-17 | **The bill is the disk.** A claim stands for bytes this store owns on disk; a claim whose file is gone is a bug, not a margin. | §20 — `bytes_held`, the room check and the eviction order all read that number, so an untrue bill is an untrue eviction policy. T-14 asserts `bytes_held + manifests x KV_CONV_ID_TOTAL == directory bytes` |
+| I-18 | **The lineage claim is verified against the parent's own `ids_digest` before a carry uses it** (docs §22): the child's `parent_ids_digest` is the SHA-1 of its first `parent_tokens` token ids and must equal the parent's `ids_digest`, so the claim is checkable against the token list the state segment carries, never against another header. | `lineage_case` in `tests/test_kvstore_near_tail.c` — a donor found by lineage with non-prefix key texts, a touch keeping the fields, and a claim naming nothing refused (the control) |
+| I-19 | **A published header re-stamped by touch or trailer rewrite keeps its lineage fields.** `fill_header` memsets, so a re-stamp that forgets them erases the pointer on the first load. | `lineage_case` — write, `ds4_kvstore_touch_file`, re-read, the fields unchanged |
 
 ## 13. Defects open today
 
@@ -1101,6 +1133,73 @@ extends it, and a deeper head that extends the frontier — the rung is never ma
 an ordinary reason, is. Two mutations, two reds. The target rule is covered in `ds4_test --server`
 (`test_kv_cache_continued_uses_aligned_frontiers`) with the 219,836-token resume case; reverting the
 rule turns two assertions red.
+
+---
+
+## 22. The lineage pointer and the boundary rows — the delta tail (2026-12-16, v4)
+
+**What it is for.** A per-turn checkpoint at 122,530 tokens used to write 56,994 rows
+(1.8 GiB) because the donor search demanded a byte-prefix text match and fell back to
+the last ladder rung (§12.2 of the private design).  The lineage pointer names the
+checkpoint this one extends directly, and row-carriage keeps the inherited ranges
+contiguous, so a turn writes only its new rows.
+
+### 22.1 The lineage fields (header bytes 48-147, §3)
+
+- `ids_digest` (kind 1) = SHA-1 over the checkpoint's own token-id list, native 4-byte
+  little-endian form — the same form the conversation id uses.
+- `parent_sha` + `parent_tokens` + `parent_ids_digest` (`layout_flags` bit 0): the parent
+  manifest's sha, its depth, and the SHA-1 over this checkpoint's first `parent_tokens`
+  ids.  The claim is verified by comparing `parent_ids_digest` with the parent's own
+  `ids_digest` from the inventory — no file read, no text compare.  The two-renderer
+trailing mismatch cannot break a digest over ids.
+- `parent_tokens` is written whenever a donor was used (the carry cursor), whether or
+  not the lineage claim held; the lineage bit and the digests only when it did.
+- **Who declares it.** The slot records the manifest sha and depth of the checkpoint it
+  last loaded from disk or last wrote; the next store declares them as `parent_sha` /
+  `parent_tokens`.  A fork or a new conversation fails the digest and falls back to the
+  byte-prefix search — no stale claim is trusted.
+
+### 22.2 The donor
+
+1. The claim verified (the parent entry in the inventory, same model/ctx/frame, tokens ==
+   `parent_tokens`, kind 1, `ids_digest == parent_ids_digest`) → that entry is the donor.
+2. Otherwise the byte-prefix text search (`kv_cache_find_donor`) as before.
+
+### 22.3 Row-carriage and the boundary rows
+
+- **A donor whose frontier depth is 4-aligned**: inherit its frontier range too (all
+  ranges carry) and carry the predictor row for its last token in this checkpoint's own
+  state segment.  The tail starts exactly at the donor's edge — block-aligned, no gap,
+  no overlap — and the turn writes only its new rows.
+- **A donor whose frontier is not 4-aligned**: the tail cannot start on its edge (a range
+  start must be on the 4-token block), so the frontier range is rewritten as before and
+  only the complete ranges carry.
+- **The boundary list accumulates.** Any inherited range that ended at a writer's own
+  frontier is short by one predictor row (2,560 bytes k+v+ik, plus the 256-byte block
+  key when the boundary is aligned — 2,816).  A chain of aligned frontiers carries one
+  row per inherited short range, so the state segment's boundary section is a list, not
+  one row: `count u32`, then per entry `boundary_rows u32` + the row.  The store builds
+  the list by comparing each carried range's stored bytes with the plain count for its
+  span (`bytes + boundary_row_bytes(end) == plain`).
+- The reader restores each boundary row into the predictor layer at `boundary_rows-1`,
+  and the row loader accepts an inherited range ending at a boundary with its predictor
+  layer clipped at `boundary_rows-1` instead of `mtp_rows`.
+- **The payload ABI goes 2 → 3** (the state layout changed) and `DS4_SESSION_PAYLOAD_VERSION`
+  2 → 3; the envelope version goes 3 → 4 (§3).  The startup sweep removes the old files
+  on the first boot (a cache, ruled worthless).
+
+### 22.4 Tests
+
+- `lineage_case` (`tests/test_kvstore_near_tail.c`): a donor found by lineage where
+  neither key text is a prefix of the other; the ids digests equal; a touch keeps the
+  fields; a claim naming nothing is refused and every range is rewritten (the control).
+- `compartment_case`: the aligned chain inherits the donor's frontier range and writes
+  one new range per step (`save_rows_calls` 4 → 5 → 6); the coverage identity holds with
+  the framing; the shallow head's frontier range stays on disk (named by the two that
+  remain).
+- `retire_rule_case`: an unaligned head keeps an exclusive frontier range, which leaves
+  with its state; an aligned head keeps none.
 
 ---
 

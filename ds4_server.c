@@ -10524,6 +10524,13 @@ struct server_slot {
      * that measure is never behind the prompt and the conversation silently
      * keeps no checkpoint (design 5.1, REQ-9). */
     int neartail_last_store_tokens;
+    /* The manifest this conversation's tokens extend (docs §22): the sha and depth
+     * of the checkpoint this slot last loaded from disk or last wrote.  The next
+     * store declares them as parent_sha/parent_tokens; the store verifies the claim
+     * against the parent's own token-id digest before it carries rows from it, so a
+     * stale claim (a fork, a new conversation) is rejected rather than trusted. */
+    char parent_sha[41];
+    uint32_t parent_tokens;
     /* The rung-key refusal is a per-conversation fact, not a per-attempt one.  The
      * ladder's target rule re-tries on every progress callback, so one conversation
      * whose session runs ahead of the client's replay printed 6,039 identical lines
@@ -12374,6 +12381,7 @@ static bool kv_cache_store_live_prefix_text(server *s, server_slot *slot,
      * skipped (`kv cache skipped ... because the engine reports no compartment
      * layout (payload=67437024 state=0)`) and the model held no checkpoint at all. */
     bool ok;
+    char manifest_sha[41] = {0};
     if (ds4_engine_is_qwen4(s->engine)) {
         ok = ds4_kvstore_store_live_prefix_segments(&s->kv, s->engine,
                                                     slot->session,
@@ -12383,6 +12391,8 @@ static bool kv_cache_store_live_prefix_text(server *s, server_slot *slot,
                                                     cache_text_key,
                                                     &hooks,
                                                     DS4_KVSTORE_SEGMENT_TOKENS,
+                                                    slot->parent_sha, slot->parent_tokens,
+                                                    manifest_sha,
                                                     err, sizeof(err));
     } else {
         ok = ds4_kvstore_store_live_prefix_text(&s->kv, s->engine,
@@ -12396,6 +12406,11 @@ static bool kv_cache_store_live_prefix_text(server *s, server_slot *slot,
     }
     pthread_mutex_unlock(&s->kv_mu);
     pthread_mutex_unlock(&s->inference_mu);
+    if (ok && manifest_sha[0]) {
+        /* The checkpoint just written is the parent the next store extends. */
+        memcpy(slot->parent_sha, manifest_sha, 41);
+        slot->parent_tokens = (uint32_t)store_len;
+    }
     return ok;
 }
 
@@ -12837,6 +12852,19 @@ static int kv_cache_try_load_text(server *s, server_slot *slot,
     if (loaded > 0) {
         if (loaded_path_out && lr.path) *loaded_path_out = xstrdup(lr.path);
         if (loaded_ext_flags_out) *loaded_ext_flags_out = lr.ext_flags;
+        /* The loaded manifest is the parent the next store extends (docs §22).
+         * A whole-payload file (v2, no manifest) has no lineage: the sha parse
+         * fails and the parent is cleared. */
+        const char *base = lr.path ? strrchr(lr.path, '/') : NULL;
+        base = base ? base + 1 : lr.path;
+        char msha[41];
+        if (base && ds4_kvstore_sha_hex_name(base, msha)) {
+            memcpy(slot->parent_sha, msha, 41);
+            slot->parent_tokens = (uint32_t)loaded;
+        } else {
+            slot->parent_sha[0] = '\0';
+            slot->parent_tokens = 0;
+        }
     } else if (loaded_path_out && lr.path) {
         /* I-13: zero loaded, but a candidate refused and handed its path up. The
          * caller excludes that file and searches below `lr.rejected_depth` instead
@@ -13751,8 +13779,12 @@ static void log_decode_progress(req_kind kind, int prompt_tokens, int completion
  * 2026-12-13 on a live turn: `gen=833 … finish=tool_calls 43.832s` (19 t/s if divided
  * naively) against the engine's own `chunk=38.72 t/s avg=38.46 t/s`. A rate printed over
  * the wrong window is worse than no rate, so the window is a parameter here. */
-static double decode_rate(int completion, double decode_t0) {
-    const double elapsed = now_sec() - decode_t0;
+static double decode_rate(int completion, double decode_t0, double decode_end) {
+    /* G27: the window is frozen where the sampling loop ends (decode_end), not at the
+     * print -- since the post-answer move the store sits before the finish line, so a
+     * print-time now_sec() charged the checkpoint write to the decode rate (measured
+     * ~20 % low on long turns, up to 2x on short ones). */
+    const double elapsed = decode_end - decode_t0;
     return elapsed > 0.0 ? (double) completion / elapsed : 0.0;
 }
 
@@ -16396,6 +16428,7 @@ decode_again:
         if (stop_decode) break;
     }
     server_generation_leave(s);
+    const double decode_end = now_sec();   /* G27: the decode window ends here */
 
     /* The client replays this assistant turn and render_chat_prompt_text()
      * closes it with the model's end token.  Without that token in the live KV
@@ -16876,7 +16909,7 @@ decode_again:
                        final_finish,
                        err,
                        now_sec() - t0,
-                       decode_rate(completion, decode_t0));
+                       decode_rate(completion, decode_t0, decode_end));
         } else {
             server_log(DS4_LOG_GENERATION, DS4_LOG_LVL_INFO,
                        "ds4-server: chat ctx=%s gen=%d%s%s finish=%s %.3fs decode=%.2f t/s",
@@ -16886,7 +16919,7 @@ decode_again:
                        flags,
                        final_finish,
                        now_sec() - t0,
-                       decode_rate(completion, decode_t0));
+                       decode_rate(completion, decode_t0, decode_end));
         }
     } else {
         char flags[80];
@@ -16907,7 +16940,7 @@ decode_again:
                        final_finish,
                        err,
                        now_sec() - t0,
-                       decode_rate(completion, decode_t0));
+                       decode_rate(completion, decode_t0, decode_end));
         } else {
             server_log(DS4_LOG_GENERATION, DS4_LOG_LVL_INFO,
                        "ds4-server: %s ctx=%s gen=%d%s%s finish=%s %.3fs decode=%.2f t/s",
@@ -16918,7 +16951,7 @@ decode_again:
                        flags,
                        final_finish,
                        now_sec() - t0,
-                       decode_rate(completion, decode_t0));
+                       decode_rate(completion, decode_t0, decode_end));
         }
     }
     free(parsed_content);
@@ -25341,7 +25374,9 @@ static void test_kv_cache_cold_store_suppresses_duplicate_continued_boundary(voi
 
 static void test_kv_cache_file_size_must_fit_budget(void) {
     kv_disk_cache kc = {0};
-    kc.budget_bytes = 1100;
+    /* 1 KiB envelope (docs §3): fixed = 1024 + 4 = 1028, and the budget reserves 1 %
+     * headroom above the serialized size. */
+    kc.budget_bytes = 2080;
 
     TEST_ASSERT(kv_cache_file_size_fits(&kc, 100, 930, 0, NULL, NULL));
     TEST_ASSERT(!kv_cache_file_size_fits(&kc, 100, 938, 0, NULL, NULL));
@@ -27567,6 +27602,10 @@ static void test_vision_identity_trailer(void) {
      * the trailer starts where the fixed header says it must. */
     fp = tmpfile();
     TEST_ASSERT(fp != NULL);
+    uint8_t hdrbytes[KV_CACHE_FIXED_HEADER] = { 0 };
+    TEST_ASSERT(fwrite(hdrbytes, 1, sizeof(hdrbytes), fp) == sizeof(hdrbytes));
+    uint8_t tb0[4] = { 0 };
+    TEST_ASSERT(fwrite(tb0, 1, sizeof(tb0), fp) == sizeof(tb0));
     TEST_ASSERT(fwrite(junk, 1, sizeof(junk), fp) == sizeof(junk));
     ctx.vision = true;
     ctx.image_count = 2;
@@ -27574,11 +27613,11 @@ static void test_vision_identity_trailer(void) {
     TEST_ASSERT(kv_vision_section_write(&ctx, fp, &written));
     memset(&hdr, 0, sizeof(hdr));
     hdr.ext_flags = DS4_KVSTORE_EXT_VISION_IDENTITY;
-    hdr.payload_bytes = 0;
-    const uint64_t fake_map = (uint64_t)sizeof(junk);
-    /* The 64 bytes above stand in for a tool map whose length a reader cannot
-     * know: the footer locates the section by its own size, which is why the
-     * section is found at all without consulting the map. */
+    hdr.payload_bytes = sizeof(junk);
+    const uint64_t fake_map = KV_CACHE_FIXED_HEADER + 4ull + sizeof(junk);
+    /* The header + text length + 64 bytes above stand in for a tool map whose
+     * length a reader cannot know: the footer locates the section by its own
+     * size, which is why the section is found at all without consulting the map. */
     TEST_ASSERT((uint64_t)ftell(fp) == fake_map + written);
     want.images = spans;
     want.image_count = 2;

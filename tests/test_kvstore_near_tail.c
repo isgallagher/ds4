@@ -400,16 +400,32 @@ static int rows_start, rows_end;
 uint64_t ds4_session_payload_state_bytes(ds4_session *s) {
     return 4ull + 4ull * s->tokens.len + 16ull;
 }
+uint64_t ds4_session_payload_boundary_row_bytes(uint32_t boundary_rows) {
+    return boundary_rows ? (uint64_t)mock_pred_row : 0ull;
+}
 uint64_t ds4_session_payload_row_bytes(uint32_t n) {
     return (uint64_t)mock_row_rate * n;
 }
-int ds4_session_save_state_payload(ds4_session *s, FILE *f, char *err, size_t cap) {
+int ds4_session_save_state_payload(ds4_session *s, FILE *f,
+                                   const uint32_t *boundary_rows, uint32_t boundary_count,
+                                   char *err, size_t cap) {
     (void)err; (void)cap;
     save_state_calls++;
     uint32_t n = (uint32_t)s->tokens.len;
     assert(fwrite(&n, 4, 1, f) == 1);
     assert(fwrite(s->tokens.v, 4, n, f) == n);
     assert(fwrite(s->state, 4, 4, f) == 4);
+    /* The boundary section (docs §22): a count, then per entry the depth and its
+     * predictor row. */
+    assert(fwrite(&boundary_count, 4, 1, f) == 1);
+    for (uint32_t i = 0; i < boundary_count; i++) {
+        const uint32_t b = boundary_rows[i];
+        assert(b > 0u && b < n);
+        assert(fwrite(&b, 4, 1, f) == 1);
+        uint8_t *row = calloc(1, mock_pred_row ? (size_t)mock_pred_row : 1u);
+        assert(row && fwrite(row, 1, (size_t)mock_pred_row, f) == (size_t)mock_pred_row);
+        free(row);
+    }
     return 0;
 }
 int ds4_session_save_rows_payload(ds4_session *s, FILE *f, uint32_t a, uint32_t b,
@@ -436,13 +452,16 @@ int ds4_session_save_rows_payload(ds4_session *s, FILE *f, uint32_t a, uint32_t 
     if (fail_rows_short) assert(fwrite("x", 1, 1, f) == 1);
     return 0;
 }
-int ds4_session_load_state_payload(ds4_session *s, FILE *f, uint64_t bytes, uint32_t *h,
-                                   size_t h_count, char *err, size_t cap) {
+int ds4_session_load_state_payload(ds4_session *s, FILE *f, uint64_t bytes,
+                                   uint32_t *h, size_t h_count,
+                                   uint32_t *boundary_rows_out, uint32_t boundary_cap,
+                                   uint32_t *boundary_count_out,
+                                   char *err, size_t cap) {
     (void)err; (void)cap;
     load_state_calls++;
     assert(h_count >= DS4_QWEN4_PAYLOAD_HEADER_FIELDS);
     uint32_t n = 0;
-    if (fread(&n, 4, 1, f) != 1 || bytes != 4ull + 4ull * n + 16ull) return 1;
+    if (fread(&n, 4, 1, f) != 1) return 1;
     s->tokens.len = 0;
     for (uint32_t i = 0; i < n; i++) {
         int x;
@@ -450,17 +469,37 @@ int ds4_session_load_state_payload(ds4_session *s, FILE *f, uint64_t bytes, uint
         ds4_tokens_push(&s->tokens, x);
     }
     if (fread(s->state, 4, 4, f) != 4) return 1;
+    uint32_t count = 0;
+    if (fread(&count, 4, 1, f) != 1 || count > boundary_cap) return 1;
+    if (bytes != 4ull + 4ull * n + 16ull + 4ull + 4ull * count + (uint64_t)count * mock_pred_row) return 1;
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t b = 0;
+        if (fread(&b, 4, 1, f) != 1 || b == 0u || b >= n) return 1;
+        uint8_t *row = malloc((size_t)mock_pred_row + 1u);
+        const int ok = row && fread(row, 1, (size_t)mock_pred_row, f) == (size_t)mock_pred_row;
+        free(row);
+        if (!ok) return 1;
+        if (boundary_rows_out) boundary_rows_out[i] = b;
+    }
+    if (boundary_count_out) *boundary_count_out = count;
     for (size_t i = 0; i < h_count; i++) h[i] = 0;
     h[7] = n;
     return 0;
 }
 int ds4_session_load_rows_payload(ds4_session *s, FILE *f, uint64_t bytes, const uint32_t *h,
                                   size_t h_count, uint32_t a, uint32_t b,
+                                  const uint32_t *boundary_rows, uint32_t boundary_count,
                                   char *err, size_t cap) {
     (void)err; (void)cap; (void)h_count;
     load_rows_calls++;
     const uint64_t full = (uint64_t)mock_row_rate * (b - a);
-    const uint64_t want = (b == (uint32_t)s->tokens.len) ? full - mock_pred_row : full;
+    /* A range that ended at its writer's own frontier lacks the predictor row; the
+     * inherited short ranges ended at a boundary in the state segment's list (docs
+     * §22), and this checkpoint's own frontier range ends at its rows. */
+    bool clipped = b == (uint32_t)s->tokens.len;
+    for (uint32_t i = 0; !clipped && boundary_rows && i < boundary_count; i++)
+        clipped = boundary_rows[i] == b;
+    const uint64_t want = clipped ? full - mock_pred_row : full;
     if (bytes != want) return 1;
     if ((uint32_t)s->tokens.len != h[7]) return 1;      /* the state comes first */
     for (uint32_t i = a; (uint64_t)(i - a) * 8u + 8u <= want; i++) {
@@ -507,7 +546,8 @@ static bool store_seg(ds4_kvstore *k, ds4_engine *e, ds4_session *s, const char 
                                                            "cold", text,
                                                            DS4_KVSTORE_EXT_RESPONSES_VISIBLE,
                                                            "responses-prompt", NULL,
-                                                           seg_tokens, err, sizeof(err));
+                                                           seg_tokens, NULL, 0u, NULL,
+                                                           err, sizeof(err));
     (void)err;
     return ok;
 }
@@ -550,6 +590,7 @@ static void compartment_case(ds4_engine *e) {
         assert(!ds4_kvstore_store_live_prefix_segments(&k, e, &shallow, &shallow.tokens,
                                                       shallow.tokens.len, "continued",
                                                       NULL, 0, NULL, NULL, 128u,
+                                                      NULL, 0u, NULL,
                                                       werr, sizeof(werr)));
         assert(kv_file_count(dir) == f0);
     }
@@ -564,31 +605,37 @@ static void compartment_case(ds4_engine *e) {
     char shallow_state[DS4_KVSTORE_SEGMENT_NAME];
     memcpy(shallow_state, k.entry[si].state_sha, sizeof(shallow_state));
 
-    /* The next frontier of the same conversation inherits the ranges strictly below its
-     * donor's frontier and writes two: the donor's frontier range and the new one.  The
-     * frontier range is rewritten on purpose -- it holds no predictor row for its last
-     * token, which was legal when it WAS the conversation's last token and is a hole now
-     * that the conversation is deeper.  This is the assertion that the field paid 27 of 27
-     * refused writes for: with that range inherited, every checkpoint with a donor came up
-     * exactly one predictor row short of the payload and published nothing. */
+    /* The next frontier of the same conversation inherits the donor's frontier range
+     * too (docs §22, row-carriage): the predictor row for its last token travels in
+     * this checkpoint's state segment, so the ranges stay contiguous and the turn
+     * writes only its new rows.  The shallow frontier is 512 tokens -- on the
+     * 4-token block -- so its last range is inherited and one new range [512,640)
+     * is written. */
     assert(store_seg(&k, e, &mid, "foo-bar", 128));
-    assert(save_rows_calls == 6);
-    assert(kv_file_count(dir) == 10);
+    assert(save_rows_calls == 5);
+    assert(kv_file_count(dir) == 9);
     assert(store_seg(&k, e, &deep, "foo-bar-baz-qux", 128));
-    assert(save_rows_calls == 8);
-    assert(kv_file_count(dir) == 14);
+    assert(save_rows_calls == 6);
+    assert(kv_file_count(dir) == 12);
     char *mid_p = key_path(&k, "foo-bar"), *deep_p = key_path(&k, "foo-bar-baz-qux");
     kv_cache_refresh(&k);
     const int mi = entry_index(&k, mid_p);
     assert(k.entry[mi].segment_count == 5);
-    for (int i = 0; i < 3; i++) assert(!strcmp(k.entry[mi].rows[i].name, shared[i]));
-    assert(strcmp(k.entry[mi].rows[3].name, shared[3]) != 0);   /* the donor's frontier range, rewritten */
+    for (int i = 0; i < 4; i++) assert(!strcmp(k.entry[mi].rows[i].name, shared[i]));
+    assert(k.entry[mi].rows[4].row_start == 512 && k.entry[mi].rows[4].row_end == 640);
+    assert(k.entry[mi].parent_tokens == 512);
+    assert(k.entry[mi].layout_flags == 0);      /* no lineage claim: no parent sha passed */
     const int di = entry_index(&k, deep_p);
     assert(k.entry[di].segment_count == 6);
-    for (int i = 0; i < 3; i++) assert(!strcmp(k.entry[di].rows[i].name, shared[i]));
-    assert(strcmp(k.entry[di].rows[3].name, shared[3]) != 0);
+    for (int i = 0; i < 4; i++) assert(!strcmp(k.entry[di].rows[i].name, shared[i]));
+    assert(!strcmp(k.entry[di].rows[4].name, k.entry[mi].rows[4].name));
+    assert(k.entry[di].rows[5].row_start == 640 && k.entry[di].rows[5].row_end == 768);
+    assert(k.entry[di].parent_tokens == 640);
     /* Coverage of every checkpoint, measured against the bytes on disk: the rule above is
      * what makes this hold at the second frontier and beyond, not only at the first. */
+    /* The boundary section's framing (4 + 4 per inherited short range) is the one
+     * part of a state segment that is not payload (docs §22); each short range is
+     * short by its boundary row, which the state carries. */
     const ds4_session *which[3] = { &shallow, &mid, &deep };
     char *paths[3] = { shallow_p, mid_p, deep_p };
     for (int c = 0; c < 3; c++) {
@@ -596,14 +643,27 @@ static void compartment_case(ds4_engine *e) {
         assert(ix >= 0);
         const ds4_kvstore_entry *en = &k.entry[ix];
         uint64_t sum = en->state_bytes;
-        for (int i = 0; i < en->segment_count; i++) sum += en->rows[i].bytes;
-        assert(sum == ds4_session_payload_bytes((ds4_session *)which[c]));
+        uint64_t short_count = 0;
+        for (int i = 0; i < en->segment_count; i++) {
+            sum += en->rows[i].bytes;
+            const uint64_t plain = ds4_session_payload_row_bytes(
+                en->rows[i].row_end - en->rows[i].row_start);
+            const uint64_t br = ds4_session_payload_boundary_row_bytes(en->rows[i].row_end);
+            /* The checkpoint's own frontier range is short by design (it is the
+             * payload's own missing predictor row); only inherited short ranges
+             * have a boundary entry. */
+            if (br && en->rows[i].row_end != en->tokens && en->rows[i].bytes + br == plain)
+                short_count++;
+        }
+        assert(sum == ds4_session_payload_bytes((ds4_session *)which[c]) +
+                      4ull + 4ull * short_count);
     }
-    /* Coverage: the segments of a checkpoint are its payload, once each. */
+    /* Coverage: the segments of a checkpoint are its payload, once each, plus the
+     * boundary section's framing. */
     uint64_t covered = k.entry[di].state_bytes;
     for (int i = 0; i < k.entry[di].segment_count; i++) covered += k.entry[di].rows[i].bytes;
-    assert(covered == ds4_session_payload_bytes(&deep));
-    assert(k.entry[di].checkpoint_bytes == ds4_session_payload_bytes(&deep) +
+    assert(covered == ds4_session_payload_bytes(&deep) + 4ull + 4ull * 2ull);
+    assert(k.entry[di].checkpoint_bytes == ds4_session_payload_bytes(&deep) + 4ull + 4ull * 2ull +
            DS4_KVSTORE_FIXED_HEADER + 4ull + strlen("foo-bar-baz-qux") +
            k.entry[di].index_bytes);
     /* Billing: what the store sums is what the directory holds.  A segment two
@@ -634,14 +694,13 @@ static void compartment_case(ds4_engine *e) {
         assert(access(p, F_OK) == 0);        /* still named by the two that remain */
         free(p);
     }
+    /* The shallowest checkpoint's frontier range is inherited by the two that remain,
+     * so it stays on disk; only its own state file leaves with its manifest. */
     {
-        /* The shallowest checkpoint's frontier range was never inherited, so nothing else
-         * named it and it leaves with its manifest.  Reference counting is what this file
-         * exists to test, and this is the case the old shared-everything assumption hid. */
         char name[64];
         snprintf(name, sizeof(name), "%s.kv", shared[3]);
         char *p = ds4_kvstore_path_join(dir, name);
-        assert(access(p, F_OK) != 0);
+        assert(access(p, F_OK) == 0);        /* still named by the two that remain */
         free(p);
     }
     {
@@ -857,8 +916,13 @@ static void retire_rule_case(ds4_engine *e) {
     uint8_t id[20];
     for (int i = 0; i < 20; i++) id[i] = (uint8_t)(0x5a + i * 7);
     ds4_session a = {0}, b = {0}, c = {0}, f = {0};
-    for (int i = 0; i < 1024; i++) ds4_tokens_push(&a.tokens, i % 26);
-    for (int i = 0; i < 2048; i++) ds4_tokens_push(&b.tokens, i % 26);
+    /* 1022 and 2046, not 1024 and 2048: an unaligned frontier range cannot be
+     * inherited (the tail cannot start on it), so it stays exclusive to the head that
+     * wrote it -- the ranges this case exists to prove leave with the retired head
+     * (docs §22, row-carriage: an aligned frontier range is inherited by the deeper
+     * head, so a retired head keeps no exclusive range). */
+    for (int i = 0; i < 1022; i++) ds4_tokens_push(&a.tokens, i % 26);
+    for (int i = 0; i < 2046; i++) ds4_tokens_push(&b.tokens, i % 26);
     for (int i = 0; i < 3072; i++) ds4_tokens_push(&c.tokens, i % 26);
     for (int i = 0; i < 2560; i++) ds4_tokens_push(&f.tokens, i % 26);
     f.tokens.v[1500] = 999;   /* the fork: diverges from the chain at 1500 */
@@ -879,21 +943,25 @@ static void retire_rule_case(ds4_engine *e) {
                                                   "cold", "foo",
                                                   DS4_KVSTORE_EXT_RESPONSES_VISIBLE,
                                                   "responses-prompt", &hooks, 128,
+                                                  NULL, 0u, NULL,
                                                   err, sizeof(err)));
     assert(ds4_kvstore_store_live_prefix_segments(&k, e, &b, &b.tokens, b.tokens.len,
                                                   "cold", "foo-bar",
                                                   DS4_KVSTORE_EXT_RESPONSES_VISIBLE,
                                                   "responses-prompt", &hooks, 128,
+                                                  NULL, 0u, NULL,
                                                   err, sizeof(err)));
     assert(ds4_kvstore_store_live_prefix_segments(&k, e, &c, &c.tokens, c.tokens.len,
                                                   "cold", "foo-bar-baz",
                                                   DS4_KVSTORE_EXT_RESPONSES_VISIBLE,
                                                   "responses-prompt", &hooks, 128,
+                                                  NULL, 0u, NULL,
                                                   err, sizeof(err)));
     assert(ds4_kvstore_store_live_prefix_segments(&k, e, &f, &f.tokens, f.tokens.len,
                                                   "cold", "foo-bar-FORK",
                                                   DS4_KVSTORE_EXT_RESPONSES_VISIBLE,
                                                   "responses-prompt", &hooks, 128,
+                                                  NULL, 0u, NULL,
                                                   err, sizeof(err)));
     kv_cache_refresh(&k);
     const char *keys[4] = {"foo", "foo-bar", "foo-bar-baz", "foo-bar-FORK"};
@@ -951,9 +1019,9 @@ static void retire_rule_case(ds4_engine *e) {
     ds4_kvstore_evict(&k, NULL, 0, NULL);
     char p[320];
     snprintf(p, sizeof(p), "%s/%s.kv", dir, state_sha[0]);
-    assert(access(p, F_OK) != 0);   /* the 1024 head's state is gone */
+    assert(access(p, F_OK) != 0);   /* the 1022 head's state is gone */
     snprintf(p, sizeof(p), "%s/%s.kv", dir, state_sha[1]);
-    assert(access(p, F_OK) != 0);   /* the 2048 head's state is gone */
+    assert(access(p, F_OK) != 0);   /* the 2046 head's state is gone */
     snprintf(p, sizeof(p), "%s/%s.kv", dir, state_sha[2]);
     assert(access(p, F_OK) == 0);   /* the deepest head keeps its state */
     snprintf(p, sizeof(p), "%s/%s.kv", dir, state_sha[3]);
@@ -1133,6 +1201,7 @@ static void rung_protection_case(ds4_engine *e) {
                                                   "continued", "rung",
                                                   DS4_KVSTORE_EXT_RESPONSES_VISIBLE,
                                                   "responses-prompt", &hooks, 128,
+                                                  NULL, 0u, NULL,
                                                   err, sizeof(err)));
     char *rung_p = key_path(&k, "rung");
     kv_cache_refresh(&k);
@@ -1149,6 +1218,7 @@ static void rung_protection_case(ds4_engine *e) {
                                                   "rung-deeper",
                                                   DS4_KVSTORE_EXT_RESPONSES_VISIBLE,
                                                   "responses-prompt", &hooks, 128,
+                                                  NULL, 0u, NULL,
                                                   err, sizeof(err)));
     assert(entry_superseded_at(&k, rung_p) == 0);
 
@@ -1159,6 +1229,7 @@ static void rung_protection_case(ds4_engine *e) {
                                                   "rung-deeper-zoom",
                                                   DS4_KVSTORE_EXT_RESPONSES_VISIBLE,
                                                   "responses-prompt", &hooks, 128,
+                                                  NULL, 0u, NULL,
                                                   err, sizeof(err)));
     char *frontier_p = key_path(&k, "rung-deeper");
     assert(entry_superseded_at(&k, rung_p) == 0);
@@ -1828,6 +1899,122 @@ static void unreadable_candidate_names_itself_case(ds4_engine *e){
     free(short_p);free(mid_p);free(deep_p);
 }
 
+/* The lineage pointer (docs §22): a manifest names the checkpoint it extends by
+ * sha, depth and the token-id digests, and the next store carries rows from it
+ * without asking a text question.  A re-stamp (touch) keeps the fields; a wrong
+ * claim is refused and the byte-prefix fallback decides. */
+static void lineage_case(ds4_engine *e) {
+    mock_row_rate = 8;
+    mock_pred_row = 3;
+    save_state_calls = save_rows_calls = load_state_calls = load_rows_calls = 0;
+    ds4_session p = {0}, c = {0};
+    for (int i = 0; i < 512; i++) ds4_tokens_push(&p.tokens, i % 26);
+    for (int i = 0; i < 640; i++) ds4_tokens_push(&c.tokens, i % 26);
+    uint32_t state[4] = {0x80000000, 0x3f800001, 0x7f7fffff, 0x00000001};
+    memcpy(p.state, state, sizeof(state));
+    memcpy(c.state, state, sizeof(state));
+    char dir[256];
+    strcpy(dir, "/tmp/ds4-kvstore-lineage-XXXXXX");
+    assert(mkdtemp(dir));
+    ds4_kvstore k = {0};
+    assert(ds4_kvstore_open(&k, dir, 1024, false, ds4_kvstore_default_options(),
+                            "kvstore-lineage", NULL, NULL));
+    char err[160], msha[41] = {0};
+    /* Parent, key text "alpha": the manifest carries its own ids_digest (kind 1). */
+    assert(ds4_kvstore_store_live_prefix_segments(&k, e, &p, &p.tokens, p.tokens.len,
+                                                  "cold", "alpha",
+                                                  DS4_KVSTORE_EXT_RESPONSES_VISIBLE,
+                                                  "responses-prompt", NULL, 128,
+                                                  NULL, 0u, msha, err, sizeof(err)));
+    char *p_p = key_path(&k, "alpha");
+    kv_cache_refresh(&k);
+    const int pi = entry_index(&k, p_p);
+    assert(k.entry[pi].version == DS4_KVSTORE_VERSION_MANIFEST);
+    assert(k.entry[pi].ids_digest_kind == DS4_KVSTORE_IDS_DIGEST_SHA1_IDS);
+    assert(k.entry[pi].layout_flags == 0u && k.entry[pi].parent_tokens == 0u);
+    assert(!strcmp(k.entry[pi].sha, msha));
+    uint8_t want_digest[20];
+    ds4_kvstore_sha1_bytes(p.tokens.v, (size_t)p.tokens.len * sizeof(int), want_digest);
+    assert(!memcmp(k.entry[pi].ids_digest, want_digest, 20));
+    /* Child, key text "beta": NOT a prefix of the parent's text, so only the lineage
+     * pointer can find the donor.  The claim names the parent's sha and depth. */
+    char csha[41] = {0};
+    assert(ds4_kvstore_store_live_prefix_segments(&k, e, &c, &c.tokens, c.tokens.len,
+                                                  "near-tail", "beta",
+                                                  DS4_KVSTORE_EXT_RESPONSES_VISIBLE,
+                                                  "responses-prompt", NULL, 128,
+                                                  msha, 512u, csha, err, sizeof(err)));
+    char *c_p = key_path(&k, "beta");
+    kv_cache_refresh(&k);
+    const int ci = entry_index(&k, c_p);
+    const int pi2 = entry_index(&k, p_p);   /* the child's store refreshed the array */
+    assert(k.entry[ci].layout_flags == DS4_KVSTORE_LAYOUT_LINEAGE);
+    assert(k.entry[ci].parent_tokens == 512u);
+    assert(!strcmp(k.entry[ci].parent_sha, msha));
+    assert(k.entry[ci].ids_digest_kind == DS4_KVSTORE_IDS_DIGEST_SHA1_IDS);
+    uint8_t want_parent[20];
+    ds4_kvstore_sha1_bytes(c.tokens.v, 512u * sizeof(int), want_parent);
+    assert(!memcmp(k.entry[ci].parent_ids_digest, want_parent, 20));
+    assert(!memcmp(k.entry[ci].parent_ids_digest, k.entry[pi2].ids_digest, 20));
+    /* The donor came by lineage: the parent's ranges are all inherited and the child
+     * writes only its tail [512,640).  The text search alone would find nothing. */
+    assert(k.entry[ci].segment_count == 5);
+    for (int i = 0; i < 4; i++)
+        assert(!strcmp(k.entry[ci].rows[i].name, k.entry[pi2].rows[i].name));
+    assert(k.entry[ci].rows[4].row_start == 512 && k.entry[ci].rows[4].row_end == 640);
+    /* A re-stamp keeps the lineage: touch the manifest and read it back. */
+    assert(ds4_kvstore_touch_file(k.entry[ci].path, 7));
+    ds4_kvstore_entry re = {0};
+    uint32_t tb = 0;
+    FILE *rf = fopen(k.entry[ci].path, "rb");
+    assert(rf && ds4_kvstore_read_header(rf, &re, &tb));
+    fclose(rf);
+    assert(re.layout_flags == DS4_KVSTORE_LAYOUT_LINEAGE);
+    assert(re.parent_tokens == 512u && !strcmp(re.parent_sha, msha));
+    assert(!memcmp(re.parent_ids_digest, want_parent, 20));
+    assert(!memcmp(re.ids_digest, k.entry[ci].ids_digest, 20));
+    assert(re.ids_digest_kind == DS4_KVSTORE_IDS_DIGEST_SHA1_IDS);
+    ds4_kvstore_entry_free(&re);
+    /* A claim naming nothing is refused: no lineage, and with no text-prefix donor
+     * the child rewrites every range -- the control that the digest decides it. */
+    ds4_session w = {0};
+    for (int i = 0; i < 768; i++) ds4_tokens_push(&w.tokens, i % 26);
+    memcpy(w.state, state, sizeof(state));
+    char bad_sha[41];
+    memcpy(bad_sha, msha, 41);
+    bad_sha[0] = bad_sha[0] == '0' ? '1' : '0';
+    char werr[160] = {0};
+    assert(ds4_kvstore_store_live_prefix_segments(&k, e, &w, &w.tokens, w.tokens.len,
+                                                  "near-tail", "gamma",
+                                                  DS4_KVSTORE_EXT_RESPONSES_VISIBLE,
+                                                  "responses-prompt", NULL, 128,
+                                                  bad_sha, 512u, NULL, werr, sizeof(werr)));
+    char *w_p = key_path(&k, "gamma");
+    kv_cache_refresh(&k);
+    const int wi = entry_index(&k, w_p);
+    assert(k.entry[wi].layout_flags == 0u);
+    assert(k.entry[wi].parent_tokens == 0u);
+    assert(k.entry[wi].segment_count == 6);   /* every range rewritten, no donor */
+    free(p_p); free(c_p); free(w_p);
+    ds4_tokens_free(&p.tokens);
+    ds4_tokens_free(&c.tokens);
+    ds4_tokens_free(&w.tokens);
+    ds4_kvstore_close(&k);
+    DIR *d = opendir(dir);
+    assert(d);
+    struct dirent *de;
+    while ((de = readdir(d))) {
+        if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+        char q[400];
+        snprintf(q, sizeof(q), "%s/%s", dir, de->d_name);
+        assert(!unlink(q));
+    }
+    closedir(d);
+    assert(!rmdir(dir));
+    mock_row_rate = 0;
+    mock_pred_row = 0;
+}
+
 int main(void){
     strcpy(fixture_dir,"/tmp/ds4-kvstore-tail-XXXXXX");
     assert(mkdtemp(fixture_dir));
@@ -2076,10 +2263,10 @@ int main(void){
     for(int reason=0;reason<=DS4_KVSTORE_REASON_AGENT_SESSION;reason++){
         FILE *f=tmpfile();
         assert(f);
-        uint8_t h[48],tb[4];
+        uint8_t h[DS4_KVSTORE_FIXED_HEADER],tb[4];
         ds4_kvstore_fill_header(h,0,4,(uint8_t)reason,0,512,0,262144,1,1,0);
         ds4_kvstore_le_put32(tb,0);
-        assert(fwrite(h,1,48,f)==48&&fwrite(tb,1,4,f)==4);
+        assert(fwrite(h,1,sizeof(h),f)==sizeof(h)&&fwrite(tb,1,4,f)==4);
         rewind(f);
         ds4_kvstore_entry ent={
             0
@@ -2331,7 +2518,7 @@ int main(void){
          * of header + text length + body, plus the 14-byte junk file. */
         char expect[64];
         snprintf(expect, sizeof(expect), "freed=%llu bytes",
-                 (unsigned long long)(5ull * (52ull + pad) + 14ull));
+                 (unsigned long long)(5ull * (DS4_KVSTORE_FIXED_HEADER + 4ull + pad) + 14ull));
         assert(strstr(sweep_log_buf, expect));
         ds4_kvstore_close(&sk);
 
@@ -2412,6 +2599,7 @@ int main(void){
     retire_rule_case(&e);
     rung_protection_case(&e);
     unreadable_candidate_names_itself_case(&e);
+    lineage_case(&e);
     assert(!rmdir(fixture_dir));
     puts("KV checkpoint store fixture PASS (mock payload; no model oracle)");
     return 0;

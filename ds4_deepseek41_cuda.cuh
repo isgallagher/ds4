@@ -24,7 +24,9 @@ __device__ static float dsv41_bf16(float x) {
     return __uint_as_float(bits & 0xffff0000u);
 }
 
-#ifndef __HIP_PLATFORM_AMD__
+#ifdef __HIP_PLATFORM_AMD__
+#include "rocm/ds4_rocm_v41.cuh"
+#else
 extern "C" int ds4_gpu_dsv41_norm(ds4_gpu_tensor *out, const ds4_gpu_tensor *x,
         const void *map, uint64_t size, uint64_t offset,
         uint32_t width, uint32_t rows, float eps) {
@@ -703,9 +705,11 @@ extern "C" int ds4_gpu_dsv41_indexer_scores_packed(ds4_gpu_tensor *, const ds4_g
                                                    const ds4_gpu_tensor *, const ds4_gpu_tensor *,
                                                    const ds4_gpu_tensor *, uint32_t, uint32_t,
                                                    uint32_t, uint32_t, uint32_t, uint32_t) { return 0; }
+#ifndef __HIP_PLATFORM_AMD__
 extern "C" int ds4_gpu_dsv41_project_pair_q8(ds4_gpu_tensor *, ds4_gpu_tensor *, const void *, uint64_t,
                                              uint64_t, uint64_t, uint32_t, uint32_t, uint32_t,
                                              const ds4_gpu_tensor *) { return 0; }
+#endif
 extern "C" int ds4_gpu_dsv41_shared_swiglu(ds4_gpu_tensor *, ds4_gpu_tensor *, ds4_gpu_tensor *, const void *,
                                            uint64_t, uint64_t, uint64_t, uint32_t, uint32_t,
                                            const ds4_gpu_tensor *, float, uint32_t) { return 0; }
@@ -850,7 +854,26 @@ extern "C" int ds4_gpu_dsv41_projection_rows(ds4_gpu_tensor *out, const void *mo
     if (!width || !outputs || !rows || rows > 8192u || !model_map ||
         !dsv41_has_floats(in, (uint64_t)width * rows) ||
         !dsv41_has_floats(out, (uint64_t)outputs * rows)) return 0;
-#ifndef __HIP_PLATFORM_AMD__
+#ifdef __HIP_PLATFORM_AMD__
+    const bool index = width == 5120u && (outputs == 32u || outputs == 512u) && rows >= 32u;
+    const bool engram = width == 6144u && outputs == 25600u && rows >= 2u && rows <= 6u;
+    if ((index || engram) && ds4_rocm_is_gfx1151()) {
+        const uint64_t bytes = (uint64_t)width * outputs * sizeof(__half);
+        if (!cuda_model_range_fits(model_size, weight_offset, bytes)) return 0;
+        const __half *w = (const __half *)cuda_model_range_ptr(
+            model_map, weight_offset, bytes, "V4.1 batched F16 projection");
+        if (!w) return 0;
+        if (engram)
+            v41_engram_projection((float *)out->ptr, w, (const float *)in->ptr, rows);
+        else if (outputs == 32u)
+            v41_launch_f16_sharedx_token_reuse<4, 512>(
+                (float *)out->ptr, w, (const float *)in->ptr, width, outputs, rows);
+        else
+            v41_launch_f16_sharedx_token_reuse<4, 128>(
+                (float *)out->ptr, w, (const float *)in->ptr, width, outputs, rows);
+        return cuda_ok(cudaGetLastError(), "V4.1 batched F16 projection");
+    }
+#else
     if (rows > 1u && outputs <= 128u && g_cublas_ready && !g_quality_mode &&
         !getenv("DS4_CUDA_SERIAL_F16_MATMUL") && !getenv("DS4_CUDA_NO_F16_CUBLAS_ONE") &&
         !getenv("DS4_CUDA_SERIAL_ROUTER") && !getenv("DS4_CUDA_F16_SMALL_OUT")) {

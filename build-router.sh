@@ -22,7 +22,7 @@
 
 set -euo pipefail
 
-LLAMA_CONTRACT_REF="cbd157412"   # master, 2026-12-11 — the pin this was designed against
+LLAMA_CONTRACT_REF="7b923e60"   # tag v1.2.0, 2026-12-16 — the release the owner named
 LLAMA_SRC="${LLAMA_SRC:-$HOME/repos/llama.cpp-upstream}"
 # BUILD_DIR is not scratch. The link line at the bottom of this script passes
 # -Wl,-rpath,"$BUILD_DIR/bin", so the finished ds4-router loads its three dylibs out of
@@ -46,6 +46,12 @@ die() { printf 'REFUSING: %s\n' "$*" >&2; exit 1; }
 [ -d "$LLAMA_SRC/.git" ] || die "no llama.cpp checkout at $LLAMA_SRC"
 git -C "$LLAMA_SRC" cat-file -e "${LLAMA_CONTRACT_REF}^{commit}" 2>/dev/null \
   || die "pin $LLAMA_CONTRACT_REF is not in $LLAMA_SRC — fetch it, do not move the pin silently"
+# The build reads the checkout's working tree (cmake -S $LLAMA_SRC), not the pin
+# object, so the pin is a claim until HEAD matches it: a checkout left on the old pin
+# builds another llama.cpp while this script prints the new pin. Refuse, do not warn.
+PIN_SHA="$(git -C "$LLAMA_SRC" rev-parse --verify "${LLAMA_CONTRACT_REF}^{commit}")"
+HEAD_SHA="$(git -C "$LLAMA_SRC" rev-parse --verify HEAD)"
+[ "$HEAD_SHA" = "$PIN_SHA" ] || die "the llama.cpp checkout at $LLAMA_SRC is at $HEAD_SHA, not at pin $LLAMA_CONTRACT_REF ($PIN_SHA) — check it out there (git -C $LLAMA_SRC checkout $LLAMA_CONTRACT_REF), never edit their tree"
 
 # ADR-004's acceptance line, checked before and after
 DIRTY_BEFORE="$(git -C "$LLAMA_SRC" status --porcelain | wc -l | tr -d ' ')"

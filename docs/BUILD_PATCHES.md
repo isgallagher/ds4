@@ -9,6 +9,39 @@ deterministic for a given (upstream commit + patch set).
 This file is the runbook for changing that contract. Read it before editing
 `build.sh`, `patches/`, or swapping the running server.
 
+## The contract on pin 893c405 (2026-12-16) — 37 commits, taken by merge, nothing to resolve
+
+The pin moved `9954874 → 893c405`: **37 upstream commits**, the V4.1 SSD-prefill and
+ROCm improvements the owner asked for. Upstream touched 10 files between the pins;
+**two of them are in the 18 paths the contract carries** (`ds4.c`, `ds4_metal.m`), and
+`git merge-tree --write-tree` reported a clean tree — the merge (`282e741`) agreed,
+auto-merging both. **Coverage was proved on lines, not on files:** our added lines at
+the old base against our added lines at the new base — **13,655 out, 13,655 in, 0
+lost**. The patch is regenerated as **`patches/0021-contract-on-893c405.patch`, 17,422
+lines, 18 files**, and the superseded file is kept at `patches/archive/9954874/`.
+
+**Verification, run on the new pin (2026-12-16 23:46-23:59).** 1 `./build.sh` → exit 0,
+`applied (clean)`, "built from upstream 893c405… + 1 contract patch (17422 lines)",
+binary `8a30b23397c6b66c`, `codesign -v` silent, previous kept at
+`~/.ds4/bin/ds4-server.2026-12-16-2346` (`2f9b0aa110d3a6ef`). 2 **byte-identity 18/18**
+in a throwaway worktree at `893c405` + the new patch, compared against the tested tree.
+3 `./ds4_test --server` → `server: OK`, `ds4 tests: ok`; `test-kvstore-near-tail` →
+`PASS`; `test-qwen-tool-disk-key` → the documented red at `read_published:238`.
+Standing strings: `kv cache discarded reason` **0**, `entry kept` **1**,
+`DS4_KV_DISK_DIR` **1**. `CHECK=1 ./start-qwen38-512k.sh` and
+`CHECK=1 ./start-qwen4-35b-1m.sh` → `SEAM OK`. `router-shim-seam` PASS=5 FAIL=0 skip=2;
+`router-residency-check` PASS=7 FAIL=0; `router-stub-run.sh SELFTEST=1` **16 PASS**;
+`./build-router.sh` `their tree : still clean`. **The branch carries the pin, so the
+move made `contract/893c405`; `contract/9954874` is kept as the previous pin.**
+
+**The llama.cpp contract moved to v1.2.0 in the same pass** (`LLAMA_CONTRACT_REF`
+`cbd157412 → 7b923e60`, the tag's commit, 167 commits). `build-router.sh` now refuses
+a checkout whose HEAD is not the pin — the build reads the working tree (`cmake -S
+$LLAMA_SRC`), so the pin was only a claim until this gate. Built router digest
+`2ea6457b2258f07b`, the dylibs in `~/.ds4/build/llama-router/bin` at `1.3.0`, tree clean.
+The router's `server-models.cpp` is unchanged between the two pins; the shim's macros
+and state names are unchanged. **Live smoke owed after the detached restart.**
+
 ## The contract on pin 9954874 (2026-12-14) — one commit, taken by merge, nothing to resolve
 
 The pin moved `68112aa → 9954874`: **one upstream commit**, "Download DeepSeek V4.1
@@ -298,13 +331,14 @@ tracker order does not contain them both.
 | Artifact | Path | Notes |
 |---|---|---|
 | Build script | `~/repos/ds4/build.sh` | resolve → patch → build → install → re-sign |
-| **Contract commit** | `CONTRACT_REF` in `build.sh` (today **`9954874`**, moved 2026-12-14 from `68112aa` — one commit, "Download DeepSeek V4.1 Flash 1214 for Q2 and MXFP4", taken by merge `64f2ab4` and touched by no conflict; before that `68112aa` on 2026-12-11, before that `b3f5018`) | the upstream commit the whole patch set is verified on; it is the **default**, so a plain `./build.sh` never builds an unverified tree |
+| **Contract commit** | `CONTRACT_REF` in `build.sh` (today **`893c405`**, moved 2026-12-16 from `9954874` — 37 commits, V4.1 SSD-prefill and ROCm improvements, taken by merge `282e741`, auto-merging `ds4.c` and `ds4_metal.m`, 0 lines lost; before that `9954874` on 2026-12-14, `68112aa` on 2026-12-11, `b3f5018`) | the upstream commit the whole patch set is verified on; it is the **default**, so a plain `./build.sh` never builds an unverified tree |
 | Upstream PR patches | `patches/upstream/` | stored verbatim diffs, pinned by the SHAs above |
 | Our patches | `patches/` | `0001`…`0004`, `0006`…`0020` (0005 is archived), numbered; next free is `0021` — and the standing rule (owner, 2026-11-26) is to **extend the patch whose concern it belongs to rather than mint a new number for every discrete change** |
 | Archived patch | `patches/archive/` | kept for the record, never applied |
 | Upstream repo | `origin` = `git@github.com:antirez/ds4` (SSH — unusable on this box, see §Fetch) | upstream branch is **`main`**, not `master` |
+| llama.cpp contract | `LLAMA_CONTRACT_REF` in `build-router.sh` (today **`7b923e60`**, tag `v1.2.0`, moved 2026-12-16 from `cbd157412`; the checkout `~/repos/llama.cpp-upstream` must be on it — the script refuses a mismatch) | the pin the router/shim is built against; llama.cpp is never edited (ADR-004) |
 | Fix branch | `fix/responses-replay-status-tolerance` (**local only** — removed from the fork 2026-11-11: its commit metadata carried machine-default emails and the fork is public) | carries `build.sh` + `patches/` + docs; the local branch is the record/fallback; never push it again. **This class recurred 2026-12-11 on the PR branch below — the lesson is that the scan has to cover commit *metadata*, not only file content** |
-| **Live contract branch** | `contract/9954874` (fork `isgallagher/ds4`) | the current pin; the running server builds from this branch. **The branch name carries the pin, so a pin move makes a branch** — `contract/68112aa` is the previous pin and `contract/b3f5018` the one before, both kept for the record |
+| **Live contract branch** | `contract/893c405` (fork `isgallagher/ds4`) | the current pin; the running server builds from this branch. **The branch name carries the pin, so a pin move makes a branch** — `contract/9954874` is the previous pin, `contract/68112aa` and `contract/b3f5018` the ones before, all kept for the record |
 | ~~PR branch (clean artifact)~~ | `pr/responses-fork-heal` — **RETIRED 2026-12-11**: PR #1194 closed, branch deleted from the fork | Its head commit carried `committer <user>@<machine-hostname>` (a git default, from before `user.email` was set in this repo). Sequence used, in order: rebuild the commit object with **only** the `committer` line replaced (tree, parents, author, message bytes verified identical), force-push so the PR's commit list went clean, then close and delete. **Residual, measured:** the old commit is still served by direct SHA (HTTP 200 on both repos) because GitHub keeps a closed PR's object snapshot, but the PR page renders no old SHA and no hostname, so it is reachable only by someone who already has the 40 characters. **The rule that follows: check `git log --format='%ae %ce'` for the machine hostname before any branch goes to the fork, and set `user.email` in a fresh clone on day one.** |
 | Running server | `pgrep -f "ds4-server --ctx"` | one server at a time on this box |
 | Debug launcher | `~/.ds4/fc-debug/start-probe-trace.sh` | probe env + `--trace`, capture home `~/.ds4/fc-debug/` |

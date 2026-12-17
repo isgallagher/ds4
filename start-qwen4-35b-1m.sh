@@ -2,8 +2,8 @@
 # Qwen4-35B-A3B — 1,048,576 context, vision on, MTP on, streamed experts.
 #
 # This is the repo's own launcher for the second profile: ~/repos/ds4, contract on
-# upstream 68112aa. The binary here carries the full local contract (one generated
-# patch, patches/0021-contract-on-68112aa.patch), so the per-turn near-tail frontier,
+# upstream 893c405. The binary here carries the full local contract (one generated
+# patch, patches/0021-contract-on-893c405.patch), so the per-turn near-tail frontier,
 # the log gate and --kv-cache-evict-order all exist and are used below.
 #
 # A copy of this file also sits in the clean clone at ~/repos/ds4-upstream, written

@@ -341,6 +341,16 @@ char *ds4_kvstore_render_tokens_text(ds4_engine *engine,
                                      size_t *out_len);
 bool ds4_kvstore_byte_prefix_match(const char *text, size_t text_len,
                                    const char *prefix, size_t prefix_len);
+/* A replay fork is either a tokenization drift or a content fork.  BPE is many-to-one:
+ * the model can sample a valid-but-non-canonical tokenization of a substring, and the
+ * client's fresh re-tokenization of the same text differs from the stored ids from that
+ * point on (2026-10-09 capture: three tokens for steam/logs against two).  Or the text
+ * itself differs (a client replay that dropped a word the engine sampled, 2026-12-13).
+ * The KV rows belong to the stored ids, so the text decides which one this is: true
+ * when the stored token history renders to a byte prefix of prompt_text. */
+bool ds4_kvstore_token_text_prefix_agrees(ds4_engine *engine,
+                                          const ds4_tokens *stored,
+                                          const char *prompt_text);
 /* The cached bytes have already been verified as a prefix of prompt_text. */
 size_t ds4_kvstore_text_suffix_offset(const char *cached_text, const char *prompt_text,
                                       size_t prefix_bytes, uint8_t ext_flags,

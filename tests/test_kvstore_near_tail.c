@@ -2015,6 +2015,24 @@ static void lineage_case(ds4_engine *e) {
     mock_pred_row = 0;
 }
 
+/* The drift classifier: the stored token history's rendered text against the
+ * prompt text.  The mock token_text maps id -> 'a' + id%26, so [0,1,2] renders
+ * "abc".  Same text with a longer prompt is the tokenization drift (accept the
+ * stored ids); a differing byte is a content fork (reject). */
+static void drift_text_case(ds4_engine *e) {
+    ds4_tokens stored = {0};
+    ds4_tokens_push(&stored, 0);
+    ds4_tokens_push(&stored, 1);
+    ds4_tokens_push(&stored, 2);
+    assert(ds4_kvstore_token_text_prefix_agrees(e, &stored, "abcdef"));
+    assert(!ds4_kvstore_token_text_prefix_agrees(e, &stored, "abdcef"));
+    assert(!ds4_kvstore_token_text_prefix_agrees(e, &stored, "ab"));
+    assert(!ds4_kvstore_token_text_prefix_agrees(e, &stored, NULL));
+    ds4_tokens empty = {0};
+    assert(!ds4_kvstore_token_text_prefix_agrees(e, &empty, "abc"));
+    ds4_tokens_free(&stored);
+}
+
 int main(void){
     strcpy(fixture_dir,"/tmp/ds4-kvstore-tail-XXXXXX");
     assert(mkdtemp(fixture_dir));
@@ -2600,6 +2618,7 @@ int main(void){
     rung_protection_case(&e);
     unreadable_candidate_names_itself_case(&e);
     lineage_case(&e);
+    drift_text_case(&e);
     assert(!rmdir(fixture_dir));
     puts("KV checkpoint store fixture PASS (mock payload; no model oracle)");
     return 0;

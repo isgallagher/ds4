@@ -1688,6 +1688,25 @@ bool ds4_kvstore_byte_prefix_match(const char *text, size_t text_len,
            (prefix_len == 0 || memcmp(text, prefix, prefix_len) == 0);
 }
 
+bool ds4_kvstore_token_text_prefix_agrees(ds4_engine *engine,
+                                          const ds4_tokens *stored,
+                                          const char *prompt_text) {
+    if (!engine || !stored || !prompt_text || stored->len <= 0) return false;
+    const size_t plen = strlen(prompt_text);
+    size_t off = 0;
+    for (int i = 0; i < stored->len; i++) {
+        size_t n = 0;
+        char *piece = ds4_token_text(engine, stored->v[i], &n);
+        if (!piece) return false;
+        const bool bad = off + n > plen ||
+                         (n != 0 && memcmp(piece, prompt_text + off, n) != 0);
+        free(piece);
+        if (bad) return false;
+        off += n;
+    }
+    return off > 0;
+}
+
 size_t ds4_kvstore_text_suffix_offset(const char *cached_text, const char *prompt_text,
                                       size_t prefix_bytes, uint8_t ext_flags,
                                       const ds4_tokens *exact_prefix,

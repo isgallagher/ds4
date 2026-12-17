@@ -15638,8 +15638,13 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
                  * checkpoints and accepts only short freshly tokenized ones -
                  * the opposite of what recovery wants, and on a multi-session
                  * server it repeats on every client switch, because no
-                 * conversation keeps the slot long enough to converge. */
-                if (responses_fork_heal &&
+                 * conversation keeps the slot long enough to converge.
+                 * The guard runs for every visible-keyed load on a Responses
+                 * request, not only when the live slot also forked: a fresh
+                 * slot (old_pos 0, e.g. the first request after a restart)
+                 * has no live compare to warn it, and a fork hidden in the
+                 * reasoning the key omits passes the key match. */
+                if (responses_protocol && !multimodal &&
                     (disk_cache_ext_flags & (KV_EXT_RESPONSES_VISIBLE |
                                              KV_EXT_THINKING_VISIBLE)) &&
                     /* A payload that names its images was keyed by this
@@ -15656,6 +15661,28 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
                         ds4_session_common_prefix(slot->session, &j->req.prompt);
                     pthread_mutex_unlock(&s->inference_mu);
                     if (loaded_common < disk_cached) {
+                        /* Tokenization drift or a content fork.  BPE is
+                         * many-to-one: the KV holds the tokenization the engine
+                         * sampled, and the client's fresh re-tokenization of the
+                         * same text can differ from it (2026-10-09 capture: three
+                         * tokens for steam/logs against two).  Or the text itself
+                         * differs -- a client replay that dropped a word the
+                         * engine sampled (2026-12-13 capture).  The KV rows belong
+                         * to the stored ids, so the text decides: when the stored
+                         * token history renders to a byte prefix of the prompt
+                         * text, the payload is the same transcript in another BPE
+                         * spelling and the turn continues from it; when the text
+                         * differs, nothing deeper than loaded_common is resumable
+                         * from any file and the walk searches below the fork. */
+                        const bool drift = j->req.prompt_text &&
+                            ds4_kvstore_token_text_prefix_agrees(
+                                s->engine, ds4_session_tokens(slot->session),
+                                j->req.prompt_text);
+                        if (drift) {
+                            server_log(DS4_LOG_KVCACHE, DS4_LOG_LVL_INFO,
+                                       "ds4-server: responses disk checkpoint tokenization drift RESPPROTO loaded=%d common=%d prompt=%d; accepting the stored token history (the text agrees)",
+                                       disk_cached, loaded_common, j->req.prompt.len);
+                        } else {
                         /* The two histories agree for loaded_common tokens and
                          * diverge inside this payload, so nothing deeper than that
                          * point can be resumed from any file: it is the ceiling for
@@ -15698,6 +15725,7 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
                         ds4_tokens_free(&effective_prompt);
                         disk_cached = 0;
                         retry_shorter = can_retry;
+                        }
                     }
                 }
                 if (disk_cached > 0) {

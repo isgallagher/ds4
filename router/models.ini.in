@@ -86,12 +86,16 @@ stop-timeout = 180
 [qwen3.8-flash-next]
 model = @HOME@/repos/ds4/gguf/Qwen3.8-Flash-Next-Q4.gguf
 ctx-size = 524288
-# THE resident model, as of 2026-12-14: this is the one the agent on this box runs on, so
-# the box comes up serving it and his first turn pays no cold load. Move this line to
-# another section to move residency — and move it, do not copy it: two `true` values at
-# --models-max 1 mean the router exits at startup (see the note above). It still idles out
-# on the service timer like every other model.
-load-on-startup = true
+# NOT resident, as of the owner's ruling 2026-12-16: "I want only the ds4-router to run on
+# startup, but I don't want any models to auto load." So the box boots with the router
+# listening and nothing in RAM, and the first request for this model pays the load: 11.3 s
+# to wake from the idle unload (design §9.5), ~92 s cold from a boot — measured today on
+# the direct 512k job, spawned 16:53:20 and `listening` at 16:54:52.
+# Autoload stays ON. That is the flag that makes this request queue and load instead of
+# dying at the front door with a 400 in 1 ms — see serve-router.sh and gap G15.
+# To move residency, move this line to another section — and move it, do not copy it: two
+# `true` values at --models-max 1 mean the router exits at startup (see the note above).
+load-on-startup = false
 # one instance, five names: the variants resolve here, so the suffix still reaches the
 # engine and still selects the thinking mode it names. See the header note.
 alias = qwen3.8-flash-next-chat, qwen3.8-flash-next-reasoner, qwen3.8-flash-next-no-think, qwen3.8-flash-next-nothink

@@ -14,7 +14,9 @@
 # build (CF_ENUM in CoreFoundation, -Welaborated-enum-base) — the same class as
 # ds4's residency-API failure. So we pass /usr/bin/clang and /usr/bin/clang++.
 # Measured cost on this box: configure 7 s, server target 128 s at -j6, 184 units.
-# The artifact is a stub executable plus ~25 MB of dylibs, not one static binary.
+# The artifact is a stub executable plus ~25 MB of dylibs, not one static binary. The
+# dylibs are a RUNTIME dependency and they live under BUILD_DIR, which the link step
+# bakes into the binary as its rpath — see the note at the BUILD_DIR default.
 #
 # Nothing here loads a model or binds a port. Build only.
 
@@ -22,7 +24,15 @@ set -euo pipefail
 
 LLAMA_CONTRACT_REF="cbd157412"   # master, 2026-12-11 — the pin this was designed against
 LLAMA_SRC="${LLAMA_SRC:-$HOME/repos/llama.cpp-upstream}"
-BUILD_DIR="${BUILD_DIR:-/tmp/llama-ds4-build}"
+# BUILD_DIR is not scratch. The link line at the bottom of this script passes
+# -Wl,-rpath,"$BUILD_DIR/bin", so the finished ds4-router loads its three dylibs out of
+# this directory every time it starts. The old default was /tmp/llama-ds4-build and macOS
+# wipes /tmp on boot: measured 2026-12-16, the first boot after a reboot died in dyld
+# (`Library not loaded: @rpath/libllama-server-impl.dylib`), launchd exit -6 with
+# `last exit reason = OS_REASON_DYLD`, 277 successive crashes, and no copy of the dylibs
+# anywhere else on the box. Neither `codesign -v` in serve-router.sh nor ./ds4srv doctor
+# sees it — a stub whose dependencies are gone still verifies. Build where it survives.
+BUILD_DIR="${BUILD_DIR:-$HOME/.ds4/build/llama-router}"
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 OUT="$REPO/ds4-router"
 JOBS="${JOBS:-6}"

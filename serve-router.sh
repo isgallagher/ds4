@@ -80,6 +80,23 @@ export DS4_ROUTER_BIN="$BIN"
 [ -x "$BIN" ] || { echo "$(date '+%F %T') refusing to serve: $BIN does not exist (run ./build-router.sh)" >&2; exit 1; }
 codesign -v "$BIN" || { echo "$(date '+%F %T') refusing to serve: $BIN does not verify" >&2; exit 1; }
 
+# A signature proves the file is intact. It does not prove its dependencies exist, and a
+# stub that cannot load still starts, still prints its banner from this script, and then
+# dies in dyld — where KeepAlive brings it back on the throttle timer. Measured 2026-12-16,
+# the first boot after a reboot: 277 crash entries, `last exit reason = OS_REASON_DYLD`,
+# `Library not loaded: @rpath/libllama-server-impl.dylib`, because the rpath named
+# /tmp/llama-ds4-build/bin and macOS wipes /tmp on boot. Ask the binary instead: the dry-run
+# probe reads no table, binds no port, loads no model, and answers only if dyld reached
+# main(). The same probe is in ./ds4srv doctor and ./build-router.sh.
+if ! DS4_ROUTER_TABLE=/nonexistent/table DS4_SHIM_DRY_RUN=1 "$BIN" --alias probe --port 1 2>&1 |
+       grep -q 'no model table at /nonexistent/table'; then
+    echo "$(date '+%F %T') refusing to serve: $BIN does not load — dyld refused it" >&2
+    otool -L "$BIN" 2>/dev/null | awk '/@rpath/{print "    needs " $1}' >&2
+    otool -l "$BIN" 2>/dev/null | awk '/LC_RPATH/{f=1} f&&/path/{print "    rpath " $2 " — does that directory exist? /tmp is wiped on boot"; f=0}' >&2
+    echo "$(date '+%F %T')   fix: cd $REPO && ./build-router.sh   (BUILD_DIR is a runtime dependency, not scratch)" >&2
+    exit 1
+fi
+
 # The two rendered config files. They are built artifacts of tracked templates
 # (router/models.ini.in, router/models.table.in) — the repo carries @HOME@ because it
 # is public, and neither llama.cpp's preset parser nor the shim expands ~ or $HOME, so

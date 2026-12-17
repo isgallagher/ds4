@@ -64,14 +64,31 @@ claimants=$(awk '
 n=$(printf '%s\n' "$claimants" | sed '/^$/d' | wc -l | tr -d ' ')
 
 if [ "$n" = "0" ]; then
-  bad "no section claims residency — the box boots empty and the first request pays a cold load"
+  # Owner's ruling 2026-12-16: "I want only the ds4-router to run on startup, but I don't
+  # want any models to auto load." Booting empty is the product, so this line was a FAIL
+  # until today and is an OK now. The other two arms are unchanged and still matter: one
+  # resident model stays legal, and more claims than slots stays a door that never opens.
+  ok "no section claims residency — the box boots with nothing in RAM and the first request pays the load (owner, 2026-12-16)"
 elif [ "$n" -gt "$MODELS_MAX" ]; then
   bad "$n sections claim load-on-startup with --models-max $MODELS_MAX — the router will NOT start. Sections: $(echo $claimants)"
 else
   ok "exactly one section claims residency: $(echo $claimants)"
 fi
 
+# The service idle timer, read once because both arms below need it.
+svc=$(awk '!/^\s*#/ && $1=="[*]" {for (i=2;i<=NF;i++) if ($i ~ /^IDLE_UNLOAD_MIN=/) {split($i,a,"="); print a[2]}}' "$TABLE" | head -1)
+
 resident=$(printf '%s\n' "$claimants" | sed '/^$/d' | head -1)
+if [ -z "$resident" ]; then
+  # Nothing is resident, so the timer's job changes and does not disappear: whatever the
+  # first request loads has to leave again, or an empty boot becomes a full box that never
+  # empties. This is the assertion that replaces the per-resident-row check below.
+  if [ -z "$svc" ] || [ "$svc" = "0" ]; then
+    bad "no model is resident and models.table's service row arms no idle unload (IDLE_UNLOAD_MIN=${svc:-unset}) — the first model a request loads holds its weights forever"
+  else
+    ok "nothing resident at boot; the service row still unloads whatever loads after ${svc} idle minutes"
+  fi
+fi
 if [ -n "$resident" ]; then
   row=$(awk -v n="$resident" '!/^\s*#/ && $1==n {print; exit}' "$TABLE")
   # The idle timer is a SERVICE setting and the resident model is NOT exempt (owner,
@@ -80,7 +97,7 @@ if [ -n "$resident" ]; then
   # after it's been idle for 15 minutes"). So the assertion is the opposite of the one this
   # check carried on 2026-12-14, which demanded the resident row be exempt — my inference,
   # and it changed a value he had already ruled.
-  svc=$(awk '!/^\s*#/ && $1=="[*]" {for (i=2;i<=NF;i++) if ($i ~ /^IDLE_UNLOAD_MIN=/) {split($i,a,"="); print a[2]}}' "$TABLE" | head -1)
+  # The service row is read above, before the residency branch.
   idle=$(printf '%s\n' "$row" | tr ' ' '\n' | sed -n 's/^IDLE_UNLOAD_MIN=//p')
   eff=${idle:-${svc:-}}
   if [ -z "$row" ]; then
@@ -133,7 +150,9 @@ if [ "$fail" = 0 ]; then
   fi
   # their own line, verbatim: `load_startup: (startup) loading model <name>`
   startup_named="$(grep -a "load_startup:" "$EVID/run.txt" | sed -n 's/.*loading model //p' | sort -u)"
-  if [ "$startup_named" = "$resident" ]; then
+  if [ -z "$resident" ] && [ -z "$startup_named" ]; then
+    ok "the router named no startup load at all — nothing is resident, which is the ruling"
+  elif [ "$startup_named" = "$resident" ]; then
     ok "the router's own startup line names the resident model and nobody else: $startup_named"
   else
     bad "the startup load named [$(echo $startup_named)] instead of [$resident] — the key is not being read as intended"
@@ -141,6 +160,18 @@ if [ "$fail" = 0 ]; then
   fi
   if grep -q "weights missing or short" "$EVID/run.txt"; then
     ok "every child was refused at the shim's weights gate — nothing was mapped"
+  elif [ -z "$resident" ]; then
+    # Nothing resident means nothing spawns at startup, so there is no child left to be
+    # refused: the line this check looked for cannot exist. Corrected in place 2026-12-16
+    # when the owner ruled "I don't want any models to auto load" — the assertion is
+    # swapped for the one that still bites, that NO child started at all. A resident model
+    # that failed to start would print a [shim] line, and a start that mapped weights would
+    # trip run_router's own abort, so this arm is not a passing lane.
+    if grep -q '\[shim\]' "$EVID/run.txt"; then
+      bad "nothing is resident yet a child started: $(grep -m1 '\[shim\]' "$EVID/run.txt" | cut -c1-120)"
+    else
+      ok "no child started at all — with nothing resident the weights-free run is empty by construction ($(grep -c '\[shim\]' "$EVID/run.txt") shim lines)"
+    fi
   else
     bad "the weights-free run produced no weights refusal — the redirect did not take effect"
   fi

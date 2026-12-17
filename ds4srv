@@ -433,9 +433,52 @@ do_doctor() {
             || { say "  launcher MISSING or not executable: $LAUNCHER"; bad=1; }
     fi
     if codesign -v "$BIN" 2>/dev/null; then
-        say "  binary verifies $(digest "$BIN")"
+        say "  binary verifies   $(digest "$BIN")"
     else
         say "  binary does NOT verify — the serve script will refuse to start it"; bad=1
+    fi
+    # A signed stub whose dylibs are gone still verifies, and then dies in dyld.
+    # Measured 2026-12-16, the first boot after a reboot: ds4-router's LC_RPATH named
+    # /tmp/llama-ds4-build/bin, macOS wipes /tmp on boot, and launchd logged 277
+    # successive crashes with `last exit reason = OS_REASON_DYLD` while every line above
+    # this one stayed green. codesign proves the file is intact, not that its
+    # dependencies exist, so ask the binary itself. The probe is build-router.sh's own:
+    # it reads no table, binds no port, loads no model, and prints that line only if dyld
+    # got as far as main().
+    if [ "$JOB" = router ]; then
+        local probe rpath
+        rpath=$(otool -l "$BIN" 2>/dev/null | awk '/LC_RPATH/{f=1} f&&/path/{print $2; f=0}')
+        probe=$(DS4_ROUTER_TABLE=/nonexistent/table DS4_SHIM_DRY_RUN=1 "$BIN" --alias probe --port 1 2>&1 </dev/null || true)
+        if ! printf '%s' "$probe" | grep -q 'no model table at /nonexistent/table'; then
+            say "  binary does NOT load — dyld refused it: $(printf '%s' "$probe" | grep -m1 'Library not loaded' || printf '%s' "${probe:0:140}")"
+            bad=1
+        elif [ -z "$rpath" ]; then
+            say "  binary loads      but it has no LC_RPATH — where do the dylibs come from?"; bad=1
+        else
+            case "$rpath" in
+              /tmp/*|/var/folders/*|/private/tmp/*|/private/var/folders/*)
+                say "  binary loads      but its rpath is $rpath — /tmp is wiped on boot, so the next reboot kills this job. Rebuild with BUILD_DIR=<a path that survives>"
+                bad=1 ;;
+              *) say "  binary loads      rpath $rpath survives a reboot" ;;
+            esac
+        fi
+        # One door, one job at boot. Both ds4 jobs carried RunAtLoad=true, so a reboot
+        # raced them for 8080 (2026-12-16): the direct 512k job won, kept serving the
+        # agent, and the router crash-looped behind a busy port. The owner's ruling the
+        # same day — only the router starts itself. `./ds4srv stop` only boots a job out
+        # for the CURRENT boot; the installed plist is what a reboot reads, so this is the
+        # check that a retirement actually survived one.
+        local lp lab conflict=0
+        for lp in "$HOME/Library/LaunchAgents"/com.ds4.serve-*.plist; do
+            [ -f "$lp" ] || continue
+            lab=$(basename "$lp" .plist)
+            [ "$lab" = "$LABEL" ] && continue
+            plutil -extract RunAtLoad raw "$lp" 2>/dev/null | grep -q true || continue
+            say "  boot conflict     $lab is installed with RunAtLoad=true — it starts at login and takes $PORT from this job. Set it false in launchd/ and re-run ./ds4srv JOB=${lab#com.ds4.serve-} install"
+            conflict=1
+        done
+        [ "$conflict" = 1 ] && bad=1
+        [ "$conflict" = 0 ] && say "  boot ownership      no other installed com.ds4.serve-* job is RunAtLoad"
     fi
     # The seam gate: the launcher's own argv against the real binary. It runs the
     # parser and stops at the instance lock, so it is safe with a server up.
@@ -543,7 +586,19 @@ do_uninstall() {
 do_start() {
     guard_box_free || return 1
     if target_loaded; then
-        say "$LABEL is already loaded; ./ds4srv restart to roll onto the installed binary"
+        # `loaded` and `running` are two different facts once a plist sets
+        # RunAtLoad=false — the 512k job is loaded at login on purpose (owner's boot
+        # ruling, 2026-12-16: only the router starts itself) and never spawns until asked.
+        # Before this branch, `start` on that job printed "already loaded" and returned 0
+        # while nothing listened on 8080 — a verb that reports success and does nothing is
+        # worse than one that refuses. do_restart already handles the no-pid case: it
+        # re-runs the box guard and kickstarts, which starts a loaded job that has no pid.
+        if [ -z "$(job_pid)" ]; then
+            say "$LABEL is loaded but not running — starting it"
+            do_restart
+            return $?
+        fi
+        say "$LABEL is already running (pid $(job_pid)); ./ds4srv restart rolls onto the installed binary"
         return 0
     fi
     [ -f "$PLIST_DST" ] || { say "not installed yet — running ./ds4srv install"; do_install; return $?; }

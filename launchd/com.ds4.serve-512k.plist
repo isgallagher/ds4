@@ -42,8 +42,14 @@
   <key>WorkingDirectory</key>
   <string>@HOME@/repos/ds4</string>
 
+  <!-- RunAtLoad = false, owner's ruling 2026-12-16: "I want only the ds4-router to run
+       on startup, but I don't want any models to auto load." Both jobs carried
+       RunAtLoad=true, so a reboot raced them for 8080 and this one won: the agent kept
+       working and the router crash-looped against a busy port. The job stays LOADED at
+       login, so the fallback is one command away — `JOB=512k ./ds4srv start` now starts a
+       loaded-but-unspawned job (ds4srv grew that branch the same day). -->
   <key>RunAtLoad</key>
-  <true/>
+  <false/>
 
   <key>KeepAlive</key>
   <true/>

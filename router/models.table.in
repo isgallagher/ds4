@@ -110,11 +110,18 @@ qwen4-35b-a3b          @HOME@/repos/ds4/start-qwen4-35b-1m.sh  KV_GB=96 SESSIONS
 #   NO vision path here, on purpose: the encoder is the INI's mmproj key and the shim
 #               translates it to ds4's --vision (ds4_shim.cpp). A row that also set
 #               VISION_FILE would lose anyway — the model definition outranks the row.
-#   MTP off, ladder off: speculation is a Qwen thing here, and a rung on a streamed model
-#               writes the whole payload while the frontier checkpoint already carries.
+#   MTP off: speculation is a Qwen thing here.
+#   CONTINUED=65536 — the rung ladder ON (owner, 2026-12-16: "it should also do the
+#               previous checkpoint method of creating on every X prefill tokens as
+#               well").  A rung is a checkpoint written inside a turn at every X prefill
+#               tokens; on this family (no compartments yet) it is a whole-payload file
+#               (~0.4 GiB at 65k, ~4.5 GiB at 700k), so the interval is per-box and this
+#               row carries it (ds4_shim.cpp reads CONTINUED, default = the family's).
+#               The rung guard (G28) refuses when the session runs ahead of the client's
+#               replay; the log's rung-key-not-a-render-prefix lines say whether they land.
 #   NO PROFILE= yet: ~/.ds4/serve/ has no v41 pointer, so the shim resolves the repo build
 #               and prints the fallback line. Add PROFILE=<job> when the profile is seeded.
 #               ./router-redeploy.sh P3 proves this child by the digest of the bytes it
 #               runs, since no pointer resolves it; the redeploy governs it only when the
 #               repo build's bytes equal the candidate (./build.sh installs to that path).
-deepseek-v4.1-flash     ds4-server  KV_GB=32 SESSIONS=1 WEIGHTS_MIN_GB=330
+deepseek-v4.1-flash     ds4-server  KV_GB=32 SESSIONS=1 WEIGHTS_MIN_GB=330 CONTINUED=65536

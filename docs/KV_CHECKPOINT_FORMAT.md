@@ -1203,6 +1203,84 @@ trailing mismatch cannot break a digest over ids.
 
 ---
 
+## 23. The ds41 compartment layout — delta checkpoints for DeepSeek V4.1 Flash (designed 2026-12-16, owner's pushback)
+
+**The pushback.** "I'm going to push back a bit on the design change thing. the original
+design/intent for the new kv checkpoint file format was to support delta/incremental
+files." Right — the compartment format (manifest + state + row ranges + lineage pointer
++ boundary rows) IS the delta format, and V4.1 was writing whole-payload v2 files because
+`ds4_session_payload_state_bytes` / `ds4_session_payload_row_bytes` return 0 for every
+family but Qwen4 (`ds4.c`). Each V4.1 frontier is the whole conversation (~6.4 KiB per
+token — ~5 GiB at 768k). This section is the ds41 layout that makes the same delta tail
+apply to V4.1.
+
+### 23.1 The ds41 payload today (`ds41_save_payload`, ds4.c)
+
+Header 13 u32 (tag `0x413431`, h[11] = `DS4_N_VOCAB` = 128,320), token list `4·pos`,
+logits `4·N_VOCAB` = 513,280, then the state spans (`ds41_state_spans`):
+
+| Span | Size | Grows? |
+|---|---|---|
+| `window[0..39]` | `min(pos,128) · 512 · 4` = up to 262,144 each (10.5 MB total) | no (bounded at 128) |
+| `compressed[0..2]` | `floor(pos/2) · 512 · 4` = 2,048 per entry | yes — one entry per **2 tokens** |
+| `compressed[3]` | `pos · 512 · 4` = 2,048 per entry | yes — one entry per token |
+| `index_cache[0..2]` | `floor(pos/2) · 128 · 4` = 512 per entry | yes |
+| `index_cache[3]` | `pos · 128 · 4` = 512 per entry | yes |
+| `previous_kv[i]`, `previous_score[i]` (i<3, pos odd) | 512 · 4 each → 12,288 total | only when pos is odd |
+
+The growing part is `compressed` + `index_cache` = **6,400 bytes per token** (owners 0..2:
+3 × 2,560 / 2 tokens = 3,840; owner 3: 2,560). Measured: the 8,811-token payload is
+67,437,024 B, the 768k frontiers in the store are ~5 GiB.
+
+### 23.2 The split
+
+- **State segment**: header + token list + logits + `window` spans + `previous` pairs.
+  `ds41_payload_state_bytes(pos)` = 52 + 4·pos + 4·N_VOCAB + 40·min(pos,128)·2,048 +
+  (pos odd ? 12,288 : 0) — ~14 MB at 768k (bounded apart from the token list).
+- **Row range [start, end)** (`start` even, `end ≤ pos`, `end` odd only at the checkpoint's
+  own frontier): for owners 0..2 the compressed and index entries
+  `[start/2, floor(end/2))`; for owner 3 the entries `[start, end)`.
+  `ds41_payload_row_bytes(start, end)` = (floor(end/2) − start/2) · 7,680 + (end − start) ·
+  2,560 — 6,400 per token; a full 32,768-token range is ~209.7 MB.
+- **Alignment**: a range's start must be **even** — the 2-token compressed pair boundary
+  (the ds41 analogue of Qwen4's 4-token block). The end may be odd only at the frontier.
+
+### 23.3 The frontier range and the donor
+
+- **No boundary row for ds41.** The entries are indexed by absolute token position and do
+  not change with the checkpoint's depth, so a range written at its own frontier is
+  complete at any deeper checkpoint (Qwen4's predictor row is what made its frontier range
+  short). The boundary section stays count 0 for ds41.
+- **The donor's frontier range is inherited only when its depth is even.** An odd
+  frontier splits the 2-token pair (pos-1, pos): the frontier range holds owners 0..2's
+  entries up to floor(pos/2)-1 and owner 3's entry pos-1, and the next range would have
+  to start at pos-1 (even) to hold the pair — a one-token overlap. So an odd donor rewrites
+  its frontier range (the tail starts at its start, even), the same rule as Qwen4's
+  unaligned boundary.
+- **The lineage pointer and the donor search are family-agnostic** — the fields (§22) and
+  the token-id digests do not depend on the family; the store's carry is the same code.
+- **The coverage identity** is §6 without the boundary framing: `state_seg + Σ ranges ==
+  payload`.
+
+### 23.4 The dispatch
+
+- `kv_cache_store_live_prefix_text` sends **Qwen4 and ds41** to
+  `ds4_kvstore_store_live_prefix_segments`; every other family keeps the whole-payload
+  writer.
+- `ds4_session_payload_state_bytes`, `ds4_session_payload_row_bytes`,
+  `ds4_session_save_state_payload`, `ds4_session_save_rows_payload`,
+  `ds4_session_load_state_payload`, `ds4_session_load_rows_payload` each gain a ds41
+  branch (`ds4_session_is_ds41(s)`), the way the qwen4 branches already exist.
+- The ds41 payload header's version word is `DS4_SESSION_PAYLOAD_VERSION` (3) — the
+  compartment loader validates it like the qwen4 one; the envelope stays v4, ABI 3.
+- **The gate is the field proof** (the engine's ds41 branches need a loaded ds41 graph;
+  no model-free fixture builds one): on the V4.1 child a `reason=near-tail` store with
+  `segments=a/b` where `a` is the new ranges only (one range per turn when the donor's
+  frontier is even) and `size_total` is the whole checkpoint; a restart loads it
+  (`kv cache hit text … load=`).
+
+---
+
 ## 🔗 Related
 
 - `docs/LOG_LEVELS.md` — the level design the diagnostic in §17 depends on

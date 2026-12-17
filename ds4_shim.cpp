@@ -362,6 +362,13 @@ std::vector<std::string> build_engine_argv(const std::string & bin, const std::s
                                            const family & fam, const std::string & kv_dir) {
     const int sessions   = env_int("SESSIONS", 1);
     const int kv_gb      = env_int("KV_GB", 32);
+    /* The rung ladder's interval: a row knob, defaulting to the family's value (0 =
+     * off).  Owner, 2026-12-16: "it should also do the previous checkpoint method of
+     * creating on every X prefill tokens as well" — a rung is a checkpoint written
+     * inside a turn at every X prefill tokens, and it is family-agnostic
+     * (kv_cache_store_rung).  On a streamed family without compartments the rung is
+     * a whole-payload file, so the value is per-box, not a property of the family. */
+    const int continued  = env_int("CONTINUED", fam.continued);
     const int min_tokens = env_int("KV_MIN_TOKENS", 4096);
     const int cold_max   = env_int("KV_COLD_MAX", ctx.empty() ? 0 : std::atoi(ctx.c_str()));
     const int chunk      = env_int("PREFILL_CHUNK", 8192);
@@ -393,7 +400,7 @@ std::vector<std::string> build_engine_argv(const std::string & bin, const std::s
     a.push_back("--kv-disk-space-mb");       a.push_back(std::to_string(kv_gb * 1024));
     a.push_back("--kv-cache-min-tokens");    a.push_back(std::to_string(min_tokens));
     a.push_back("--kv-cache-cold-max-tokens"); a.push_back(std::to_string(cold_max));
-    a.push_back("--kv-cache-continued-interval-tokens"); a.push_back(std::to_string(fam.continued));
+    a.push_back("--kv-cache-continued-interval-tokens"); a.push_back(std::to_string(continued));
     a.push_back("--kv-cache-reject-different-quant");
     a.push_back("--kv-cache-evict-order=" + evict);
     return a;

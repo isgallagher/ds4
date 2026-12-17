@@ -53,6 +53,35 @@ client re-render loaded=267669 common=172243 prompt=267870; file kept, searching
 the fork` → the session rebuilt 267,870 tokens in 794.8 s at 337 t/s. G18 recurrence,
 cause not established.
 
+**Verification record, 2026-12-17 (session 52) — the resume fork is classified on text:
+a tokenization drift reuses the stored token history (`e147580`, regen `b5968b8`; binary
+`d9749d78e19c98e9`).** The restart's resume at 00:43:03 forked (`loaded=267669
+common=172243 prompt=267870`) and the guard rejected the payload on token ids; the turn
+rebuilt 267,870 tokens in 794.8 s. **Evidence:** the divergence at 172,243 is 271 tokens
+into turn 31's generated thinking span (`prompt=171972 out=1406`, 23:39:05 MST — the
+session file's usage maps exactly to the log's `chat ctx=171972..172022:50`); the payload
+was written 00:42:04 (267,669 tokens, `responses-visible` key, key text 919,113 bytes
+matched the request as a byte prefix) and evicted 07:40:57, so the stored ids are gone and
+the shape is unclassified for this instance. Two shapes exist in the record: a
+tokenization drift — same text, different ids, the KV holds the sampled non-canonical
+tokenization (2026-10-09 capture: three tokens for `steam/logs` against two) — and a
+client replay that dropped a word the engine sampled (2026-12-13 capture: ` if`).
+**The fix:** `ds4_kvstore_token_text_prefix_agrees` renders the stored token history and
+compares it byte-wise with `prompt_text`; same text → accept the payload and continue
+from its ids (`responses disk checkpoint tokenization drift`), text differs → keep the
+reject and search below the fork. The guard now runs for every visible-keyed Responses
+load, not only when the live slot also forked: a fresh slot has no live compare to warn
+it. **Gates:** `./build.sh` applied clean, 17,495 lines, 18 files, binary
+`d9749d78e19c98e9`, `codesign -v` silent, previous kept at
+`~/.ds4/bin/ds4-server.2026-12-17-1049` (`cd4b451c64bd96dd`); byte-identity 18/18;
+`./ds4_test --server` → `server: OK`, `ds4 tests: ok`; `test-kvstore-near-tail` → `PASS`
+with the new `drift_text_case` (mutation dropping the mismatch check turns it red at
+`abdcef`); `test-qwen-tool-disk-key` → the documented red at `read_published:238`;
+strings 0/1/1; `CHECK=1` SEAM OK both launchers; `router-shim-seam` PASS=5 FAIL=0;
+`router-residency-check` PASS=7 FAIL=0; `build-router.sh` tree clean. **Field proof owed:**
+the next resume fork on a drift accepts instead of rebuilding; a content fork keeps the
+rebuild. The binary is installed; the detached restart puts it live.
+
 ## The contract on pin 9954874 (2026-12-14) — one commit, taken by merge, nothing to resolve
 
 The pin moved `68112aa → 9954874`: **one upstream commit**, "Download DeepSeek V4.1

@@ -40,7 +40,18 @@ a checkout whose HEAD is not the pin — the build reads the working tree (`cmak
 $LLAMA_SRC`), so the pin was only a claim until this gate. Built router digest
 `2ea6457b2258f07b`, the dylibs in `~/.ds4/build/llama-router/bin` at `1.3.0`, tree clean.
 The router's `server-models.cpp` is unchanged between the two pins; the shim's macros
-and state names are unchanged. **Live smoke owed after the detached restart.**
+and state names are unchanged.
+
+**Live smoke, run after the detached restart (2026-12-17 00:42:49; receipt
+`~/.ds4/router/restart-fire-2026-12-16-2330.log`).** Router pid 47350, digest
+`2ea6457b2258f07b`; the warm completion loaded `deepseek-v4.1-flash` in 6 s;
+`JOB=router ./ds4srv doctor` prints `binary verifies 2ea6457b2258f07b` and
+`binary loads`. The V4.1 child 47436 (00:42:57) runs the new engine: its sweep reads
+`version=4 payload_abi=3 frame=e077f3 removed=0 kept=21`. **The resume forked:**
+`kv cache hit text tokens=267669 load=244.2 ms` → `responses disk checkpoint forks from
+client re-render loaded=267669 common=172243 prompt=267870; file kept, searching below
+the fork` → the session rebuilt 267,870 tokens in 794.8 s at 337 t/s. G18 recurrence,
+cause not established.
 
 ## The contract on pin 9954874 (2026-12-14) — one commit, taken by merge, nothing to resolve
 

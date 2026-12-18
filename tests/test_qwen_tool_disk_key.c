@@ -117,6 +117,10 @@ uint64_t ds4_session_payload_state_bytes(ds4_session *s) {
 uint64_t ds4_session_payload_row_bytes(uint32_t row_count) {
     return (uint64_t)row_count * TQTDK_ROW_BYTES;
 }
+uint32_t ds4_session_payload_row_align(ds4_session *s) {
+    (void)s;
+    return 4u;
+}
 uint64_t ds4_session_payload_boundary_row_bytes(uint32_t boundary_rows) {
     (void)boundary_rows;
     return 0;

@@ -406,6 +406,10 @@ uint64_t ds4_session_payload_boundary_row_bytes(uint32_t boundary_rows) {
 uint64_t ds4_session_payload_row_bytes(uint32_t n) {
     return (uint64_t)mock_row_rate * n;
 }
+uint32_t ds4_session_payload_row_align(ds4_session *s) {
+    (void)s;
+    return 4u;
+}
 int ds4_session_save_state_payload(ds4_session *s, FILE *f,
                                    const uint32_t *boundary_rows, uint32_t boundary_count,
                                    char *err, size_t cap) {
@@ -2033,6 +2037,101 @@ static void drift_text_case(ds4_engine *e) {
     ds4_tokens_free(&stored);
 }
 
+/* The lineage tree's removal rule (design §14): a node leaves only with its whole
+ * subtree, so a root with a child keeps its state through the retire rule and
+ * survives eviction until its last child is gone.  The root here is a precomputed
+ * context: the child extends its text (so the byte-prefix retire predicate would
+ * mark it) and names it as its parent (so the tree says it has a child). */
+static void tree_case(ds4_engine *e) {
+    mock_row_rate = 8;
+    mock_pred_row = 3;
+    uint8_t id[20];
+    for (int i = 0; i < 20; i++) id[i] = (uint8_t)(0x3a + i * 5);
+    ds4_session root = {0}, child = {0};
+    for (int i = 0; i < 512; i++) ds4_tokens_push(&root.tokens, i % 26);
+    for (int i = 0; i < 640; i++) ds4_tokens_push(&child.tokens, i % 26);
+    uint32_t state[4] = {0x80000000, 0x3f800001, 0x7f7fffff, 0x00000001};
+    memcpy(root.state, state, sizeof(state));
+    memcpy(child.state, state, sizeof(state));
+    char dir[256];
+    strcpy(dir, "/tmp/ds4-kvstore-tree-XXXXXX");
+    assert(mkdtemp(dir));
+    ds4_kvstore k = {0};
+    assert(ds4_kvstore_open(&k, dir, 1024, false, ds4_kvstore_default_options(),
+                            "kvstore-tree", NULL, NULL));
+    const ds4_kvstore_trailer_hooks hooks = {
+        .ud = (void *)id,
+        .extra_ext_flags = DS4_KVSTORE_EXT_CONVERSATION_ID,
+        .serialized_size = retire_id_size,
+        .write = retire_id_write,
+    };
+    char err[160], msha[41] = {0};
+    assert(ds4_kvstore_store_live_prefix_segments(&k, e, &root, &root.tokens, root.tokens.len,
+                                                  "cold", "alpha",
+                                                  DS4_KVSTORE_EXT_RESPONSES_VISIBLE,
+                                                  "responses-prompt", &hooks, 128,
+                                                  NULL, 0u, msha, err, sizeof(err)));
+    assert(ds4_kvstore_store_live_prefix_segments(&k, e, &child, &child.tokens, child.tokens.len,
+                                                  "near-tail", "alpha-beta",
+                                                  DS4_KVSTORE_EXT_RESPONSES_VISIBLE,
+                                                  "responses-prompt", &hooks, 128,
+                                                  msha, 512u, NULL, err, sizeof(err)));
+    char *root_p = key_path(&k, "alpha");
+    char *child_p = key_path(&k, "alpha-beta");
+    kv_cache_refresh(&k);
+    const int ri = entry_index(&k, root_p);
+    const int ci = entry_index(&k, child_p);
+    assert(k.entry[ci].layout_flags == DS4_KVSTORE_LAYOUT_LINEAGE);
+    assert(!strcmp(k.entry[ci].parent_sha, msha));
+    assert(k.entry[ci].segment_count == 5);
+    /* The child's text extends the root's, so the byte-prefix predicate alone would
+     * mark the root superseded; the tree says the root has a child and it keeps its
+     * state.  The store-path mark is skipped for the same reason. */
+    assert(k.entry[ri].superseded == 0);
+    char root_state[DS4_KVSTORE_SEGMENT_NAME];
+    memcpy(root_state, k.entry[ri].state_sha, sizeof(root_state));
+    assert(root_state[0]);
+    k.superseded_cold = true;
+    ds4_kvstore_evict(&k, NULL, 0, NULL);   /* the boot half derives: the root stays */
+    kv_cache_refresh(&k);
+    assert(k.entry[entry_index(&k, root_p)].superseded == 0);
+    /* Read the child once so its exit rank is above the root's (the root's
+     * last-used is its creation second, the child's is now + one read): without
+     * the tree filter the root would be the lowest-ranked victim, so the case
+     * depends on the filter it claims to test. */
+    assert(ds4_kvstore_touch_file(child_p, 1));
+    kv_cache_refresh(&k);
+    /* Eviction: the child is the leaf and leaves first; the root keeps its state
+     * and its manifest. */
+    k.budget_bytes = k.bytes_held - 1;
+    ds4_kvstore_evict(&k, NULL, 0, NULL);
+    char p[400];
+    snprintf(p, sizeof(p), "%s/%s.kv", dir, root_state);
+    assert(access(p, F_OK) == 0);          /* the root's state survives its child */
+    assert(access(root_p, F_OK) == 0);     /* the root is still the spawn point */
+    assert(access(child_p, F_OK) != 0);    /* the child is the leaf that left */
+    /* With its last child gone the root is a leaf; now it leaves. */
+    kv_cache_refresh(&k);
+    k.budget_bytes = k.bytes_held - 1;
+    ds4_kvstore_evict(&k, NULL, 0, NULL);
+    assert(access(root_p, F_OK) != 0);
+    free(root_p); free(child_p);
+    ds4_tokens_free(&root.tokens);
+    ds4_tokens_free(&child.tokens);
+    ds4_kvstore_close(&k);
+    DIR *d = opendir(dir);
+    assert(d);
+    struct dirent *de;
+    while ((de = readdir(d))) {
+        if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+        char q[400];
+        snprintf(q, sizeof(q), "%s/%s", dir, de->d_name);
+        assert(!unlink(q));
+    }
+    closedir(d);
+    assert(!rmdir(dir));
+}
+
 int main(void){
     strcpy(fixture_dir,"/tmp/ds4-kvstore-tail-XXXXXX");
     assert(mkdtemp(fixture_dir));
@@ -2619,6 +2718,7 @@ int main(void){
     unreadable_candidate_names_itself_case(&e);
     lineage_case(&e);
     drift_text_case(&e);
+    tree_case(&e);
     assert(!rmdir(fixture_dir));
     puts("KV checkpoint store fixture PASS (mock payload; no model oracle)");
     return 0;

@@ -66026,6 +66026,340 @@ static uint64_t ds41_payload_body_bytes(ds41_gpu_graph *g, uint32_t pos) {
     return bytes;
 }
 
+/* The ds41 compartment layout (docs/KV_CHECKPOINT_FORMAT.md §23): the state
+ * segment holds the header, the token list, the logits row, the 40 bounded
+ * attention windows and the unfinished-pair fields; a row range holds the
+ * compressed and index entries of its tokens.  A range's start must sit on the
+ * 2-token compressed pair -- the ds41 analogue of Qwen4's 4-token block -- and
+ * its end may stay odd only at the checkpoint's own frontier, where the
+ * unfinished pair lives in the state segment's previous_kv/previous_score. */
+#define DS41_PAYLOAD_TAG 0x413431u
+
+static uint64_t ds41_payload_state_bytes(uint32_t pos) {
+    const uint32_t raw = pos < 128u ? pos : 128u;
+    uint64_t bytes = (uint64_t)DS4_SESSION_PAYLOAD_U32_FIELDS * sizeof(uint32_t);
+    bytes += (uint64_t)pos * sizeof(uint32_t);
+    bytes += (uint64_t)DS4_N_VOCAB * sizeof(float);
+    bytes += (uint64_t)40u * raw * 512u * 4u;
+    if (pos & 1u) bytes += (uint64_t)3u * 2u * 512u * 4u;
+    return bytes;
+}
+
+/* A range's bytes as the writer emits them: owners 0..2 hold one compressed and
+ * one index entry per 2-token pair (3 x (2,048 + 512) = 7,680 a pair); owner 3
+ * holds one of each per token (2,048 + 512 = 2,560).  An odd end at the frontier
+ * leaves the unfinished pair out of owners 0..2 -- it lives in the state
+ * segment's previous fields -- so the count is the writer's own. */
+static uint64_t ds41_payload_row_bytes_range(uint32_t start, uint32_t end) {
+    const uint64_t pairs = (uint64_t)(end / 2u) - (uint64_t)(start / 2u);
+    return pairs * 7680u + (uint64_t)(end - start) * 2560u;
+}
+
+static bool ds41_payload_row_range_ok(uint32_t rows_total, uint32_t start, uint32_t end) {
+    return start <= end && end <= rows_total && start % 2u == 0u &&
+           (end % 2u == 0u || end == rows_total);
+}
+
+/* The bf16 scorer view of the index keys, built from the row segments as they
+ * load.  The whole-payload loader converts the whole live index once
+ * (ds41_index_bf16_restore); a compartment load arrives one range at a time and
+ * in any order, so each range converts its own entries into the shared view and
+ * the check flag accumulates -- the state load zeroes it -- so index_bf16_ok is
+ * true only when every loaded key is bf16-exact.  A key that is not exact makes
+ * the scorer read the f32 cache instead. */
+static void ds41_index_bf16_restore_range(ds41_gpu_graph *g,
+                                          uint32_t row_start, uint32_t row_end) {
+    g->index_bf16_ok = false;
+#ifdef __APPLE__
+    if (!g->index_bf16_flag) return;
+    for (uint32_t i = 0; i < 4; i++) {
+        const uint32_t first = i < 3u ? row_start / 2u : row_start;
+        const uint32_t last = i < 3u ? row_end / 2u : row_end;
+        if (last <= first) continue;
+        if (!ds4_gpu_dsv41_index_keys_bf16(g->index_bf16[i], g->index_cache[i],
+                                           first, last - first, g->index_bf16_flag)) return;
+    }
+    uint32_t flag = 1;
+    if (!ds4_gpu_synchronize() ||
+        !ds4_gpu_tensor_read(g->index_bf16_flag, 0, &flag, sizeof(flag))) return;
+    g->index_bf16_ok = flag == 0;
+    if (flag) fprintf(stderr, "ds4: V4.1 restored index keys are not bf16-exact; decode scores the f32 keys\n");
+#else
+    (void)g; (void)row_start; (void)row_end;
+#endif
+}
+
+static int ds41_session_save_state_payload(ds4_session *s, FILE *fp,
+                                           uint32_t boundary_count,
+                                           char *err, size_t errlen) {
+    ds41_gpu_graph *g = &s->ds41_graph;
+    const uint32_t rows = (uint32_t)s->checkpoint.len;
+    if (!s->ds41_graph_ready || !g->valid || g->pos != rows) {
+        payload_set_err(err, errlen, "V4.1 graph has no complete frontier to save");
+        return 1;
+    }
+    if (boundary_count != 0u) {
+        payload_set_err(err, errlen, "V4.1 checkpoint carries no boundary rows");
+        return 1;
+    }
+    if (!ds4_gpu_synchronize()) {
+        payload_set_err(err, errlen, "failed to synchronize accelerator before V4.1 snapshot");
+        return 1;
+    }
+    const uint32_t h[DS4_SESSION_PAYLOAD_U32_FIELDS] = {
+        DS4_SESSION_PAYLOAD_MAGIC, DS4_SESSION_PAYLOAD_VERSION,
+        g->ctx, 1, 128, 128, g->ctx + 1u, g->pos, 40, 512, 128, DS4_N_VOCAB, DS41_PAYLOAD_TAG
+    };
+    for (uint32_t i = 0; i < DS4_SESSION_PAYLOAD_U32_FIELDS; i++)
+        if (payload_write_u32(fp, h[i], err, errlen)) return 1;
+    for (int i = 0; i < s->checkpoint.len; i++)
+        if (payload_write_u32(fp, (uint32_t)s->checkpoint.v[i], err, errlen)) return 1;
+    if (payload_write_bytes(fp, s->logits, (uint64_t)DS4_N_VOCAB * sizeof(float), err, errlen))
+        return 1;
+    uint8_t *buf = xmalloc(DS4_SESSION_IO_CHUNK);
+    int rc = 0;
+    const uint32_t raw = rows < 128u ? rows : 128u;
+    for (uint32_t il = 0; rc == 0 && il < 40; il++)
+        rc = payload_write_tensor_span(fp, g->window[il], 0, (uint64_t)raw * 512u * 4u,
+                                       buf, DS4_SESSION_IO_CHUNK, err, errlen);
+    if (rows & 1u) {
+        for (uint32_t i = 0; rc == 0 && i < 3; i++) {
+            rc = payload_write_tensor_span(fp, g->previous_kv[i], 0, 512u * 4u,
+                                           buf, DS4_SESSION_IO_CHUNK, err, errlen);
+            if (rc == 0)
+                rc = payload_write_tensor_span(fp, g->previous_score[i], 0, 512u * 4u,
+                                               buf, DS4_SESSION_IO_CHUNK, err, errlen);
+        }
+    }
+    if (rc == 0) rc = payload_write_u32(fp, 0u, err, errlen);   /* boundary count: none for ds41 */
+    free(buf);
+    return rc;
+}
+
+static int ds41_session_save_rows_payload(ds4_session *s, FILE *fp,
+                                          uint32_t row_start, uint32_t row_end,
+                                          char *err, size_t errlen) {
+    ds41_gpu_graph *g = &s->ds41_graph;
+    const uint32_t rows = (uint32_t)s->checkpoint.len;
+    if (!s->ds41_graph_ready || !g->valid || g->pos != rows) {
+        payload_set_err(err, errlen, "V4.1 graph has no complete frontier to save");
+        return 1;
+    }
+    if (!ds41_payload_row_range_ok(rows, row_start, row_end)) {
+        payload_set_err(err, errlen, "V4.1 payload row segment start is not on a pair boundary");
+        return 1;
+    }
+    if (row_end == row_start) return 0;
+    if (!ds4_gpu_synchronize()) {
+        payload_set_err(err, errlen, "failed to synchronize accelerator before V4.1 snapshot");
+        return 1;
+    }
+    uint8_t *buf = xmalloc(DS4_SESSION_IO_CHUNK);
+    int rc = 0;
+    for (uint32_t i = 0; rc == 0 && i < 4; i++) {
+        const uint32_t first = i < 3u ? row_start / 2u : row_start;
+        const uint32_t last = i < 3u ? row_end / 2u : row_end;
+        if (last <= first) continue;
+        const uint64_t n = (uint64_t)(last - first);
+        rc = payload_write_tensor_span(fp, g->compressed[i], (uint64_t)first * 512u * 4u,
+                                       n * 512u * 4u, buf, DS4_SESSION_IO_CHUNK, err, errlen);
+        if (rc == 0)
+            rc = payload_write_tensor_span(fp, g->index_cache[i], (uint64_t)first * 128u * 4u,
+                                           n * 128u * 4u, buf, DS4_SESSION_IO_CHUNK, err, errlen);
+    }
+    free(buf);
+    return rc;
+}
+
+static int ds41_session_load_state_payload(ds4_session *s, FILE *fp, uint64_t payload_bytes,
+                                           uint32_t *h, size_t h_count,
+                                           uint32_t *boundary_rows_out, uint32_t boundary_cap,
+                                           uint32_t *boundary_count_out,
+                                           char *err, size_t errlen) {
+    (void)boundary_rows_out;
+    (void)boundary_cap;
+    if (!s->ds41_graph_ready) {
+        payload_set_err(err, errlen, "V4.1 graph is not ready for restore");
+        return 1;
+    }
+    if (h_count < DS4_QWEN4_PAYLOAD_HEADER_FIELDS) {
+        payload_set_err(err, errlen, "state payload header is too small");
+        return 1;
+    }
+    ds41_gpu_graph *g = &s->ds41_graph;
+    uint64_t remaining = payload_bytes;
+    uint32_t raw[DS4_SESSION_PAYLOAD_U32_FIELDS];
+    for (uint32_t i = 0; i < DS4_SESSION_PAYLOAD_U32_FIELDS; i++) {
+        if (payload_read_u32(fp, &raw[i], &remaining, err, errlen) != 0) return 1;
+    }
+    if (raw[0] != DS4_SESSION_PAYLOAD_MAGIC || raw[1] != DS4_SESSION_PAYLOAD_VERSION) {
+        payload_set_err(err, errlen, "unsupported session payload version");
+        return 1;
+    }
+    if (raw[12] != DS41_PAYLOAD_TAG || raw[3] != 1 || raw[4] != 128 || raw[5] != 128 ||
+        raw[6] != raw[2] + 1u || raw[8] != 40 || raw[9] != 512 || raw[10] != 128 ||
+        raw[11] != DS4_N_VOCAB || raw[2] == 0 || raw[2] > 1048576u) {
+        payload_set_err(err, errlen, "KV checkpoint was written by a different model family or shape");
+        return 1;
+    }
+    const uint32_t rows = raw[7];
+    if (!rows || rows >= g->ctx || rows >= raw[2] || rows > (uint32_t)s->ctx_size) {
+        payload_set_err(err, errlen, "KV checkpoint is longer than this session's context");
+        return 1;
+    }
+    /* The segment's own size decides its layout before any tensor is touched:
+     * the state plus the boundary count u32 that carries 0 for ds41 (docs §23.3). */
+    if (payload_bytes != ds41_payload_state_bytes(rows) + sizeof(uint32_t)) {
+        payload_set_err(err, errlen, "V4.1 checkpoint state length does not match its layout");
+        return 1;
+    }
+    token_vec new_checkpoint = {0};
+    int rc = 0;
+    for (uint32_t i = 0; i < rows; i++) {
+        uint32_t tok = 0;
+        if (payload_read_u32(fp, &tok, &remaining, err, errlen) != 0) { rc = 1; break; }
+        if (tok >= DS4_N_VOCAB) {
+            payload_set_err(err, errlen, "KV checkpoint token id is outside the vocabulary");
+            rc = 1;
+            break;
+        }
+        token_vec_push(&new_checkpoint, (int)tok);
+    }
+    if (rc == 0 && !ds4_gpu_synchronize()) rc = 1;
+    if (rc == 0) {
+        /* From the first tensor write onward, failure must leave no reusable checkpoint. */
+        s->checkpoint_valid = false;
+        g->valid = false;
+        rc = payload_read_bytes(fp, s->logits, (uint64_t)DS4_N_VOCAB * sizeof(float),
+                                &remaining, err, errlen);
+        if (rc == 0 && !ds4_gpu_tensor_write(g->logits, 0, s->logits,
+                                             (uint64_t)DS4_N_VOCAB * sizeof(float))) {
+            payload_set_err(err, errlen, "failed to restore V4.1 device logits");
+            rc = 1;
+        }
+    }
+    uint8_t *buf = rc == 0 ? xmalloc(DS4_SESSION_IO_CHUNK) : NULL;
+    if (rc == 0) {
+        const uint32_t raw_n = rows < 128u ? rows : 128u;
+        for (uint32_t il = 0; rc == 0 && il < 40; il++)
+            rc = payload_read_tensor_span(fp, g->window[il], 0, (uint64_t)raw_n * 512u * 4u,
+                                          buf, DS4_SESSION_IO_CHUNK, &remaining, err, errlen);
+        if (rows & 1u) {
+            for (uint32_t i = 0; rc == 0 && i < 3; i++) {
+                rc = payload_read_tensor_span(fp, g->previous_kv[i], 0, 512u * 4u,
+                                              buf, DS4_SESSION_IO_CHUNK, &remaining, err, errlen);
+                if (rc == 0)
+                    rc = payload_read_tensor_span(fp, g->previous_score[i], 0, 512u * 4u,
+                                                  buf, DS4_SESSION_IO_CHUNK, &remaining, err, errlen);
+            }
+        }
+    }
+    if (rc == 0) {
+        uint32_t count = 0;
+        rc = payload_read_u32(fp, &count, &remaining, err, errlen);
+        if (rc == 0 && count != 0u) {
+            payload_set_err(err, errlen, "V4.1 checkpoint boundary section is not empty");
+            rc = 1;
+        }
+    }
+    if (rc == 0 && remaining != 0u) {
+        payload_set_err(err, errlen, "V4.1 checkpoint state has trailing bytes");
+        rc = 1;
+    }
+    free(buf);
+    if (rc != 0) {
+        token_vec_free(&new_checkpoint);
+        ds41_graph_reset(g);
+        s->checkpoint.len = 0;
+        return 1;
+    }
+    ds41_graph_reset(g);
+    for (uint32_t i = 0; i < 3 && i < rows; i++)
+        g->history.tail[i] = (int32_t)g->token_map[new_checkpoint.v[rows - 1u - i]];
+    g->pos = rows;
+    /* The bf16 view of the index keys is built by the row segments as they load
+     * (ds41_index_bf16_restore_range); the flag it accumulates starts zeroed here. */
+    g->index_bf16_ok = false;
+#ifdef __APPLE__
+    if (g->index_bf16_flag) {
+        const uint32_t zero = 0;
+        (void)ds4_gpu_tensor_write(g->index_bf16_flag, 0, &zero, sizeof(zero));
+    }
+#endif
+    token_vec_free(&s->checkpoint);
+    s->checkpoint = new_checkpoint;
+    s->checkpoint_valid = true;
+    for (uint32_t i = 0; i < DS4_SESSION_PAYLOAD_U32_FIELDS; i++) h[i] = raw[i];
+    h[13] = 0u;
+    h[14] = 0u;
+    if (boundary_count_out) *boundary_count_out = 0u;
+    return 0;
+}
+
+static int ds41_session_load_rows_payload(ds4_session *s, FILE *fp, const uint32_t *h,
+                                          uint32_t row_start, uint32_t row_end,
+                                          uint64_t *remaining, char *err, size_t errlen) {
+    if (!s->ds41_graph_ready) {
+        payload_set_err(err, errlen, "V4.1 graph is not ready for restore");
+        return 1;
+    }
+    ds41_gpu_graph *g = &s->ds41_graph;
+    const uint32_t rows = h[7];
+    if (h[12] != DS41_PAYLOAD_TAG || h[3] != 1 || h[4] != 128 || h[5] != 128 ||
+        h[6] != h[2] + 1u || h[8] != 40 || h[9] != 512 || h[10] != 128 ||
+        h[11] != DS4_N_VOCAB || h[2] == 0 || h[2] > 1048576u) {
+        payload_set_err(err, errlen, "KV checkpoint was written by a different model family or shape");
+        return 1;
+    }
+    if (!rows || rows >= g->ctx || rows >= h[2] || rows > (uint32_t)s->ctx_size) {
+        payload_set_err(err, errlen, "KV checkpoint is longer than this session's context");
+        return 1;
+    }
+    if (!ds41_payload_row_range_ok(rows, row_start, row_end)) {
+        payload_set_err(err, errlen, "V4.1 checkpoint row segment start is not on a pair boundary");
+        return 1;
+    }
+    if (!s->checkpoint_valid || g->pos != rows || (uint32_t)s->checkpoint.len != rows) {
+        payload_set_err(err, errlen, "V4.1 row segment requires the state segment first");
+        return 1;
+    }
+    if (*remaining != ds41_payload_row_bytes_range(row_start, row_end)) {
+        payload_set_err(err, errlen, "V4.1 checkpoint row segment length does not match its range");
+        return 1;
+    }
+    if (row_end == row_start) return 0;
+    if (!ds4_gpu_synchronize()) {
+        payload_set_err(err, errlen, "failed to synchronize accelerator before V4.1 restore");
+        return 1;
+    }
+    uint8_t *buf = xmalloc(DS4_SESSION_IO_CHUNK);
+    int rc = 0;
+    for (uint32_t i = 0; rc == 0 && i < 4; i++) {
+        const uint32_t first = i < 3u ? row_start / 2u : row_start;
+        const uint32_t last = i < 3u ? row_end / 2u : row_end;
+        if (last <= first) continue;
+        const uint64_t n = (uint64_t)(last - first);
+        rc = payload_read_tensor_span(fp, g->compressed[i], (uint64_t)first * 512u * 4u,
+                                      n * 512u * 4u, buf, DS4_SESSION_IO_CHUNK, remaining, err, errlen);
+        if (rc == 0)
+            rc = payload_read_tensor_span(fp, g->index_cache[i], (uint64_t)first * 128u * 4u,
+                                          n * 128u * 4u, buf, DS4_SESSION_IO_CHUNK, remaining, err, errlen);
+    }
+    free(buf);
+    if (rc == 0 && *remaining != 0u) {
+        payload_set_err(err, errlen, "V4.1 checkpoint row segment has trailing bytes");
+        rc = 1;
+    }
+    if (rc != 0) {
+        ds41_graph_reset(g);
+        s->checkpoint_valid = false;
+        s->checkpoint.len = 0;
+        return 1;
+    }
+    ds41_index_bf16_restore_range(g, row_start, row_end);
+    return 0;
+}
+
 static int ds41_save_payload(ds4_session *s, FILE *fp, char *err, size_t errlen) {
     ds41_gpu_graph *g = &s->ds41_graph;
     if (!s->ds41_graph_ready || !g->valid || g->pos != (uint32_t)s->checkpoint.len ||
@@ -67352,6 +67686,10 @@ int ds4_session_save_payload(ds4_session *s, FILE *fp, char *err, size_t errlen)
  * from that same sequence.  Row ranges are half-open and land on the 4-token
  * compressed block.  The state load hands back the header the row loads need. */
 uint64_t ds4_session_payload_row_bytes(uint32_t row_count) {
+#ifdef DS4_HAS_DEEPSEEK41_GPU
+    if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_DEEPSEEK41)
+        return (uint64_t)row_count * 6400u;
+#endif
 #ifdef DS4_HAS_QWEN4_GPU
     return qwen4_payload_row_bytes(row_count);
 #else
@@ -67360,8 +67698,32 @@ uint64_t ds4_session_payload_row_bytes(uint32_t row_count) {
 #endif
 }
 
+/* The block a row range's start must sit on, per family layout: Qwen3.8's
+ * 4-token compressed block, ds41's 2-token pair.  0 for a family with no
+ * compartment layout.  The store asks the layout rather than the model family,
+ * so the carry rule and the segment-size check are the same code for both. */
+uint32_t ds4_session_payload_row_align(ds4_session *s) {
+#ifdef DS4_HAS_DEEPSEEK41_GPU
+    if (ds4_session_is_ds41(s)) return 2u;
+#endif
+#ifdef DS4_HAS_QWEN4_GPU
+    if (ds4_session_is_qwen4(s)) return 4u;
+#else
+    (void)s;
+#endif
+    return 0u;
+}
+
 uint64_t ds4_session_payload_state_bytes(ds4_session *s) {
-    if (!s || s->distributed || !ds4_session_is_qwen4(s)) return 0;
+    if (!s || s->distributed) return 0;
+#ifdef DS4_HAS_DEEPSEEK41_GPU
+    if (ds4_session_is_ds41(s)) {
+        if (!s->ds41_graph_ready || !s->ds41_graph.valid || !s->checkpoint_valid ||
+            s->ds41_graph.pos != (uint32_t)s->checkpoint.len) return 0;
+        return ds41_payload_state_bytes((uint32_t)s->checkpoint.len);
+    }
+#endif
+    if (!ds4_session_is_qwen4(s)) return 0;
 #ifdef DS4_HAS_QWEN4_GPU
     if (!s->qwen4_graph_ready || !s->checkpoint_valid) return 0;
     if (s->qwen4_rewound || s->qwen4_graph.pos != (uint32_t)s->checkpoint.len) return 0;
@@ -67379,6 +67741,7 @@ uint64_t ds4_session_payload_state_bytes(ds4_session *s) {
 }
 
 uint64_t ds4_session_payload_boundary_row_bytes(uint32_t boundary_rows) {
+    if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_DEEPSEEK41) return 0u;
 #ifdef DS4_HAS_QWEN4_GPU
     return qwen4_payload_boundary_row_bytes(boundary_rows);
 #else
@@ -67394,8 +67757,16 @@ int ds4_session_save_state_payload(ds4_session *s, FILE *fp,
         payload_set_err(err, errlen, "invalid state payload save");
         return 1;
     }
-    if (!ds4_session_is_qwen4(s) || s->distributed) {
-        payload_set_err(err, errlen, "payload compartments require a local Qwen3.8 session");
+    if (s->distributed) {
+        payload_set_err(err, errlen, "payload compartments require a local session");
+        return 1;
+    }
+#ifdef DS4_HAS_DEEPSEEK41_GPU
+    if (ds4_session_is_ds41(s))
+        return ds41_session_save_state_payload(s, fp, boundary_count, err, errlen);
+#endif
+    if (!ds4_session_is_qwen4(s)) {
+        payload_set_err(err, errlen, "payload compartments require a local Qwen3.8 or DeepSeek V4.1 session");
         return 1;
     }
 #ifndef DS4_HAS_QWEN4_GPU
@@ -67468,8 +67839,16 @@ int ds4_session_save_rows_payload(ds4_session *s, FILE *fp, uint32_t row_start, 
         payload_set_err(err, errlen, "invalid row payload save");
         return 1;
     }
-    if (!ds4_session_is_qwen4(s) || s->distributed) {
-        payload_set_err(err, errlen, "payload compartments require a local Qwen3.8 session");
+    if (s->distributed) {
+        payload_set_err(err, errlen, "payload compartments require a local session");
+        return 1;
+    }
+#ifdef DS4_HAS_DEEPSEEK41_GPU
+    if (ds4_session_is_ds41(s))
+        return ds41_session_save_rows_payload(s, fp, row_start, row_end, err, errlen);
+#endif
+    if (!ds4_session_is_qwen4(s)) {
+        payload_set_err(err, errlen, "payload compartments require a local Qwen3.8 or DeepSeek V4.1 session");
         return 1;
     }
 #ifndef DS4_HAS_QWEN4_GPU
@@ -67511,8 +67890,14 @@ int ds4_session_load_state_payload(ds4_session *s, FILE *fp, uint64_t payload_by
         payload_set_err(err, errlen, "payload compartments do not support distributed sessions");
         return 1;
     }
+#ifdef DS4_HAS_DEEPSEEK41_GPU
+    if (ds4_session_is_ds41(s))
+        return ds41_session_load_state_payload(s, fp, payload_bytes, h, h_count,
+                                               boundary_rows_out, boundary_cap,
+                                               boundary_count_out, err, errlen);
+#endif
     if (!ds4_session_is_qwen4(s)) {
-        payload_set_err(err, errlen, "payload compartments require a Qwen3.8 session");
+        payload_set_err(err, errlen, "payload compartments require a Qwen3.8 or DeepSeek V4.1 session");
         return 1;
     }
 #ifndef DS4_HAS_QWEN4_GPU
@@ -67538,8 +67923,15 @@ int ds4_session_load_rows_payload(ds4_session *s, FILE *fp, uint64_t payload_byt
         payload_set_err(err, errlen, "payload compartments do not support distributed sessions");
         return 1;
     }
+#ifdef DS4_HAS_DEEPSEEK41_GPU
+    if (ds4_session_is_ds41(s)) {
+        uint64_t remaining = payload_bytes;
+        return ds41_session_load_rows_payload(s, fp, h, row_start, row_end,
+                                              &remaining, err, errlen);
+    }
+#endif
     if (!ds4_session_is_qwen4(s)) {
-        payload_set_err(err, errlen, "payload compartments require a Qwen3.8 session");
+        payload_set_err(err, errlen, "payload compartments require a Qwen3.8 or DeepSeek V4.1 session");
         return 1;
     }
 #ifndef DS4_HAS_QWEN4_GPU

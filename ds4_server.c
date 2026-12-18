@@ -12372,17 +12372,19 @@ static bool kv_cache_store_live_prefix_text(server *s, server_slot *slot,
      * value 32,768 is decided in the design (a multiple of the 8,192-token prefill
      * chunk, about 1.08 GiB).
      *
-     * The compartment layout is a Qwen4 one: ds4_session_payload_state_bytes and
-     * ds4_session_payload_row_bytes exist only for that family, so every other
-     * family writes the whole payload as one file -- the upstream format, which the
-     * reader still loads (kv_payload_load -> ds4_session_load_payload). Measured
-     * 2026-12-15 on DeepSeek V4.1 Flash at 1M: the server called the compartment
-     * writer for every store and the engine answered state=0, so every write was
-     * skipped (`kv cache skipped ... because the engine reports no compartment
-     * layout (payload=67437024 state=0)`) and the model held no checkpoint at all. */
+     * The compartment layout covers the families with a split: Qwen3.8 (a 4-token
+     * block, ds4_session_payload_state_bytes and ds4_session_payload_row_bytes
+     * exist for it) and DeepSeek V4.1 Flash (the 2-token pair, docs §23).  Every
+     * other family writes the whole payload as one file -- the upstream format,
+     * which the reader still loads (kv_payload_load -> ds4_session_load_payload).
+     * Measured 2026-12-15 on DeepSeek V4.1 Flash at 1M: the server called the
+     * compartment writer for every store and the engine answered state=0, so every
+     * write was skipped (`kv cache skipped ... because the engine reports no
+     * compartment layout (payload=67437024 state=0)`) and the model held no
+     * checkpoint at all. */
     bool ok;
     char manifest_sha[41] = {0};
-    if (ds4_engine_is_qwen4(s->engine)) {
+    if (ds4_engine_is_qwen4(s->engine) || ds4_engine_is_deepseek41(s->engine)) {
         ok = ds4_kvstore_store_live_prefix_segments(&s->kv, s->engine,
                                                     slot->session,
                                                     tokens, store_len, reason,

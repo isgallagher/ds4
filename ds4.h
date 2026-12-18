@@ -774,8 +774,15 @@ int ds4_session_load_payload(ds4_session *s, FILE *fp, uint64_t payload_bytes, c
  * plus the predictor prefix (15 fields, see DS4_QWEN4_PAYLOAD_HEADER_FIELDS), which
  * every row load of that checkpoint must be handed back.  A row load does not mark
  * the session usable: the checkpoint is only resumable once every range is present,
- * which is the caller's bookkeeping.  These entry points are Qwen3.8 only. */
+ * which is the caller's bookkeeping.  These entry points cover the compartment
+ * families -- Qwen3.8 (a 4-token row block) and DeepSeek V4.1 Flash (a 2-token
+ * pair, docs/KV_CHECKPOINT_FORMAT.md §23); every other family returns 0 and
+ * writes its whole payload as one file. */
 uint64_t ds4_session_payload_state_bytes(ds4_session *s);
+/* The block a row range's start must sit on for this session's family layout:
+ * 4 for Qwen3.8, 2 for DeepSeek V4.1 Flash, 0 for a family with no compartment
+ * layout. */
+uint32_t ds4_session_payload_row_align(ds4_session *s);
 /* The boundary predictor row a checkpoint carries in its state segment when it
  * inherited a short range (docs/KV_CHECKPOINT_FORMAT.md §22): the predictor
  * layer's k+v+ik for token boundary_rows-1 (2,560 bytes on Qwen3.8), plus the one

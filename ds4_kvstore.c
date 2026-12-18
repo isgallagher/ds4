@@ -633,12 +633,15 @@ static bool kv_manifest_read_index(FILE *fp, ds4_kvstore_entry *e, uint64_t inde
     e->segment_count = (int)row_count;
     /* A range list that does not run from zero to the frontier in order is not a
      * checkpoint this store wrote, and loading it would resume a session with
-     * holes where its rows should be. */
+     * holes where its rows should be.  A start must sit on the family's block --
+     * Qwen3.8's 4-token compressed block, ds41's 2-token pair (docs §23) -- and
+     * the manifest does not name its family here, so the store checks the common
+     * even rule and the engine's row loader enforces its own stricter one. */
     uint64_t sum = 0;
     for (uint32_t i = 0; i < row_count; i++) {
         const ds4_kvstore_segment *r = &e->rows[i];
         if (r->row_start != (i == 0u ? 0u : e->rows[i - 1].row_end) ||
-            r->row_end <= r->row_start || r->row_start % 4u != 0u) {
+            r->row_end <= r->row_start || r->row_start % 2u != 0u) {
             ds4_kvstore_entry_free(e);
             return false;
         }
@@ -829,6 +832,65 @@ static void kv_cache_reconcile_states(ds4_kvstore *kc) {
     }
 }
 
+/* The lineage tree of the inventory (design §14, docs §22): a manifest names its
+ * parent in its own header (layout_flags bit 0, parent_sha, parent_tokens,
+ * parent_ids_digest), and the claim was verified at store time against the
+ * parent's own ids_digest.  An edge is therefore a child whose header names a
+ * parent present in the inventory, with the same model, context and frame, the
+ * parent's token count equal to parent_tokens, and the two digests equal -- the
+ * predicate the donor claim used when the child was written (docs §22.2).
+ * parent_tokens alone is written on a failed claim too, so it is not the edge.
+ * Counts come from the inventory alone (no file reads) and are indexed in entry
+ * order; the caller frees them. */
+static uint32_t kv_sha_hash40(const char *sha) {
+    uint32_t h = 2166136261u;
+    for (int i = 0; i < 40; i++) {
+        h ^= (uint8_t)sha[i];
+        h *= 16777619u;
+    }
+    return h;
+}
+
+static uint32_t *kv_tree_child_counts(const ds4_kvstore *kc) {
+    uint32_t *counts = kv_xmalloc(((size_t)kc->len + 1u) * sizeof(*counts));
+    memset(counts, 0, ((size_t)kc->len + 1u) * sizeof(*counts));
+    const int n = kc->len;
+    if (n < 2) return counts;
+    int cap = 1;
+    while (cap < n * 2) cap <<= 1;
+    int *slots = kv_xmalloc((size_t)cap * sizeof(*slots));
+    for (int i = 0; i < cap; i++) slots[i] = -1;
+    const uint32_t mask = (uint32_t)(cap - 1);
+    for (int i = 0; i < n; i++) {
+        uint32_t p = kv_sha_hash40(kc->entry[i].sha) & mask;
+        while (slots[p] >= 0) p = (p + 1u) & mask;
+        slots[p] = i;
+    }
+    for (int c = 0; c < n; c++) {
+        const ds4_kvstore_entry *child = &kc->entry[c];
+        if (!(child->layout_flags & DS4_KVSTORE_LAYOUT_LINEAGE)) continue;
+        if (child->ids_digest_kind != DS4_KVSTORE_IDS_DIGEST_SHA1_IDS ||
+            !child->parent_sha[0] || child->parent_tokens == 0u) continue;
+        uint32_t p = kv_sha_hash40(child->parent_sha) & mask;
+        while (slots[p] >= 0) {
+            const ds4_kvstore_entry *parent = &kc->entry[slots[p]];
+            if (strcmp(parent->sha, child->parent_sha) == 0) {
+                if (parent->ids_digest_kind == DS4_KVSTORE_IDS_DIGEST_SHA1_IDS &&
+                    parent->tokens == child->parent_tokens &&
+                    parent->model_id == child->model_id &&
+                    parent->ctx_size == child->ctx_size &&
+                    parent->frame_id == child->frame_id &&
+                    memcmp(parent->ids_digest, child->parent_ids_digest, 20) == 0)
+                    counts[slots[p]]++;
+                break;
+            }
+            p = (p + 1u) & mask;
+        }
+    }
+    free(slots);
+    return counts;
+}
+
 /* The boot half of the retire rule (docs §18): a crash leaves the flags
  * unset, so a fresh process re-derives them from the disk before the first
  * eviction retires anything.  A manifest is superseded when a deeper manifest
@@ -878,6 +940,13 @@ static void kv_cache_derive_superseded(ds4_kvstore *kc) {
         idx[m] = i;
         m++;
     }
+    /* The tree rule (design §14): a manifest with a child in the lineage tree
+     * keeps its state.  Retiring it would remove the spawn point under its
+     * children -- a precomputed context root is exactly this node -- and the rule
+     * is that a node leaves only with its whole subtree.  The byte-prefix predicate
+     * still retires a leaf whose text a deeper head extends without a lineage edge
+     * (the fallback donor case). */
+    uint32_t *children = kv_tree_child_counts(kc);
     for (int a = 0; a < m; a++) {
         for (int b = a + 1; b < m; b++) {
             if (memcmp(ids[a], ids[b], 20) != 0) continue;
@@ -886,16 +955,19 @@ static void kv_cache_derive_superseded(ds4_kvstore *kc) {
             if (ei->tokens > ej->tokens) {
                 if (lens[b] <= lens[a] &&
                     memcmp(texts[b], texts[a], lens[b]) == 0 &&
-                    kc->entry[idx[b]].reason != DS4_KVSTORE_REASON_CONTINUED)
+                    kc->entry[idx[b]].reason != DS4_KVSTORE_REASON_CONTINUED &&
+                    children[idx[b]] == 0u)
                     kc->entry[idx[b]].superseded = true;
             } else if (ej->tokens > ei->tokens) {
                 if (lens[a] <= lens[b] &&
                     memcmp(texts[a], texts[b], lens[a]) == 0 &&
-                    kc->entry[idx[a]].reason != DS4_KVSTORE_REASON_CONTINUED)
+                    kc->entry[idx[a]].reason != DS4_KVSTORE_REASON_CONTINUED &&
+                    children[idx[a]] == 0u)
                     kc->entry[idx[a]].superseded = true;
             }
         }
     }
+    free(children);
     for (int a = 0; a < m; a++) free(texts[a]);
     free(ids);
     free(texts);
@@ -1337,6 +1409,12 @@ void ds4_kvstore_evict(ds4_kvstore *kc, const ds4_tokens *live,
     /* M26.9: heads this build retired before the range half existed still hold the
      * ranges only they name. Spend them before evicting anything whole. */
     kv_cache_free_unreachable(kc);
+    /* The lineage tree of the inventory (design §14).  Removal is subtree-aware:
+     * a node leaves only with its whole subtree, so the retire loop never spends a
+     * state that has a child, and the eviction loop picks among leaves -- a root
+     * stays while any branch does and leaves last.  The counts ride every memmove
+     * of the entry array below, so they name the same entries after a removal. */
+    uint32_t *children = kv_tree_child_counts(kc);
     uint64_t total = kc->bytes_held;
     const uint64_t target = kc->budget_bytes - extra_bytes;
     while (total > target && kc->len > 0) {
@@ -1344,7 +1422,7 @@ void ds4_kvstore_evict(ds4_kvstore *kc, const ds4_tokens *live,
         double victim_score = 0;
         for (int i = 0; i < kc->len; i++) {
             const ds4_kvstore_entry *ce = &kc->entry[i];
-            if (!ce->superseded || !ce->state_sha[0]) continue;
+            if (!ce->superseded || !ce->state_sha[0] || children[i] != 0u) continue;
             const double score = kv_evict_rank(kc, ce);
             if (victim < 0 || score < victim_score ||
                 (score == victim_score &&
@@ -1358,11 +1436,12 @@ void ds4_kvstore_evict(ds4_kvstore *kc, const ds4_tokens *live,
         total = kc->bytes_held;
     }
     while (total > target && kc->len > 0) {
-        int victim = 0;
-        double victim_score = kv_evict_rank(kc, &kc->entry[0]);
-        for (int i = 1; i < kc->len; i++) {
+        int victim = -1;
+        double victim_score = 0;
+        for (int i = 0; i < kc->len; i++) {
+            if (children[i] != 0u) continue;
             double score = kv_evict_rank(kc, &kc->entry[i]);
-            if (score < victim_score ||
+            if (victim < 0 || score < victim_score ||
                 (score == victim_score &&
                  kc->entry[i].file_size > kc->entry[victim].file_size))
             {
@@ -1374,6 +1453,9 @@ void ds4_kvstore_evict(ds4_kvstore *kc, const ds4_tokens *live,
                 victim_score = score;
             }
         }
+        /* A finite forest always has a leaf, so a parent with children cannot
+         * starve the loop; if it somehow did, stopping beats looping forever. */
+        if (victim < 0) break;
         ds4_kvstore_entry e = kc->entry[victim];
         if (unlink(e.path) == 0) {
             const bool manifest = e.segment_count || e.state_sha[0];
@@ -1386,6 +1468,8 @@ void ds4_kvstore_evict(ds4_kvstore *kc, const ds4_tokens *live,
             memmove(kc->entry + victim, kc->entry + victim + 1,
                     (size_t)(kc->len - victim - 1) * sizeof(kc->entry[0]));
             kc->len--;
+            memmove(children + victim, children + victim + 1,
+                    (size_t)(kc->len - victim) * sizeof(children[0]));
             if (manifest) {
                 seg_bytes = kv_manifest_drop_orphans(kc, &e);
                 kv_cache_bill(kc);
@@ -1417,9 +1501,12 @@ void ds4_kvstore_evict(ds4_kvstore *kc, const ds4_tokens *live,
             memmove(kc->entry + victim, kc->entry + victim + 1,
                     (size_t)(kc->len - victim - 1) * sizeof(kc->entry[0]));
             kc->len--;
+            memmove(children + victim, children + victim + 1,
+                    (size_t)(kc->len - victim) * sizeof(children[0]));
         }
         ds4_kvstore_entry_free(&e);
     }
+    free(children);
 }
 
 /* A file with no readable envelope, waiting for pass two to say whether a
@@ -2482,9 +2569,17 @@ bool ds4_kvstore_store_live_prefix_segments(ds4_kvstore *kc,
         return false;
     }
     if (segment_tokens == 0u) segment_tokens = DS4_KVSTORE_SEGMENT_TOKENS;
-    if (segment_tokens % 4u != 0u) {
-        if (err_len) snprintf(err, err_len, "segment size %u is not on the 4-token block",
-                              segment_tokens);
+    /* The block comes from the session's layout: Qwen3.8's 4-token compressed
+     * block, ds41's 2-token pair (docs §23).  The store asks the layout rather
+     * than the family, so the check and the carry rule below are the same code. */
+    const uint32_t align = ds4_session_payload_row_align(session);
+    if (align == 0u) {
+        if (err_len) snprintf(err, err_len, "the session's family has no compartment layout");
+        return false;
+    }
+    if (segment_tokens % align != 0u) {
+        if (err_len) snprintf(err, err_len, "segment size %u is not on the %u-token block",
+                              segment_tokens, align);
         return false;
     }
     const int original_len = tokens->len;
@@ -2646,15 +2741,15 @@ bool ds4_kvstore_store_live_prefix_segments(ds4_kvstore *kc,
     int carry = 0;
     if (donor >= 0) {
         const ds4_kvstore_entry *d = &kc->entry[donor];
-        if (d->tokens % 4u == 0u && d->segment_count > 0) {
+        if (d->tokens % align == 0u && d->segment_count > 0) {
             /* Row-carriage (docs §22, design §12.7): inherit the donor's frontier
              * range too and carry the predictor row for its last token in this
-             * checkpoint's own state segment.  The tail then starts exactly at the
-             * donor's edge, block-aligned, with no gap and no overlap -- and the
-             * turn writes only its new rows.  A donor whose frontier is not on the
-             * 4-token block cannot be followed by a block-aligned range start, so
-             * its frontier range is rewritten as before and only the complete ranges
-             * carry. */
+             * checkpoint's own state segment (Qwen3.8; ds41 has no boundary row,
+             * docs §23.3).  The tail then starts exactly at the donor's edge,
+             * aligned, with no gap and no overlap -- and the turn writes only its
+             * new rows.  A donor whose frontier is not on the block cannot be
+             * followed by an aligned range start, so its frontier range is rewritten
+             * as before and only the complete ranges carry. */
             carry = d->segment_count;
         } else {
             while (carry < d->segment_count && d->rows[carry].row_end < d->tokens) carry++;
@@ -2908,8 +3003,12 @@ bool ds4_kvstore_store_live_prefix_segments(ds4_kvstore *kc,
         /* The retire rule's store half (docs §18): this frontier extends the
          * donor, so the donor's state is spendable.  The flag is bookkeeping
          * only -- the donor stays on disk until eviction or the boot sweep
-         * retires it. */
-        if (donor_sha[0]) {
+         * retires it.  The tree rule (design §14): when the claim verified this
+         * checkpoint is the donor's child, so the donor keeps its state while it
+         * has children -- a precomputed context root is exactly this node.  A
+         * donor found by the byte-prefix fallback has no child edge and stays
+         * spendable as it always was. */
+        if (donor_sha[0] && !lineage) {
             for (int i = 0; i < kc->len; i++)
                 if (!strcmp(kc->entry[i].sha, donor_sha)) {
                     /* A rung is not spendable by the frontier that extends it -- that is what

@@ -1,6 +1,6 @@
 # The serving path — specification
 
-[README](../README.md) · design in the vault: `Projects/ds4/design.md` §9 (REQ-11) · procedure: [CUTOVER.md](CUTOVER.md)
+[README](../README.md) · design in the private project notes: §9 (REQ-11) · procedure: [CUTOVER.md](CUTOVER.md)
 
 **What this file is for.** The design says what we decided and why. This file says **what
 must be true of the running box, and which command proves each one** — so a change is
@@ -60,7 +60,7 @@ A row with no gate is marked as such: it is a wish, not an invariant.
 
 ## 4. Conformance register — where the design and the box differ
 
-Read `Projects/ds4/design.md` §9 against the tree on 2026-12-15. Each row says which one is
+Read the design §9 in the private project notes against the tree on 2026-12-15. Each row says which one is
 wrong, because "the design says X" is only useful if someone checked.
 
 | # | Design says | Box does | Verdict |

@@ -1273,11 +1273,14 @@ The growing part is `compressed` + `index_cache` = **6,400 bytes per token** (ow
   branch (`ds4_session_is_ds41(s)`), the way the qwen4 branches already exist.
 - The ds41 payload header's version word is `DS4_SESSION_PAYLOAD_VERSION` (3) — the
   compartment loader validates it like the qwen4 one; the envelope stays v4, ABI 3.
+- **Built 2026-12-18 (session 53).** The dispatch, the four ds41 branches and `ds4_session_payload_row_align` are in the contract; the store's carry rule and segment-size check read the alignment from the layout (4 Qwen3.8, 2 ds41). The payload ABI stays 3 and the envelope stays v4 — the existing V4.1 files are version-2 whole payloads and stay readable, so nothing is swept. Gates and the build record: `docs/BUILD_PATCHES.md` §Verification record 2026-12-18.
 - **The gate is the field proof** (the engine's ds41 branches need a loaded ds41 graph;
   no model-free fixture builds one): on the V4.1 child a `reason=near-tail` store with
   `segments=a/b` where `a` is the new ranges only (one range per turn when the donor's
   frontier is even) and `size_total` is the whole checkpoint; a restart loads it
-  (`kv cache hit text … load=`).
+  (`kv cache hit text … load=`). The store's own coverage identity checks the byte
+  arithmetic on the first real store: a wrong state or range count refuses the write
+  rather than publishing a checkpoint.
 
 ---
 

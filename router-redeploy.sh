@@ -116,8 +116,20 @@ LOADED_ID=$(curl -s -m 10 "http://127.0.0.1:$PORT/v1/models" | jq -r '[.data[]?|
 CHILD=$(curl -s -m 10 "http://127.0.0.1:$PORT/v1/models" | jq -r '[.data[]?|select(.status.value=="loaded")|
     . as $m|($m.status.args|index("--port"))|$m.status.args[.+1]][0] // empty')
 STATUS=$(curl -s -m 10 "http://127.0.0.1:${CHILD:-0}/status")
+# P2 reads the child's own in-flight counter right after the P1 completion returned.
+# The child can still count that request in flight for a moment: measured
+# 2026-12-18 15:37:31, requests_in_flight=1 on a redeploy whose cutover read ok,
+# whose pointer flipped and whose child ran the candidate's bytes.  A first-sample
+# fail reported a healthy redeploy as failed-status-field.  Poll for the idle
+# reading instead.
+P2_OK=0
+for i in $(seq 1 20); do
+    STATUS=$(curl -s -m 10 "http://127.0.0.1:${CHILD:-0}/status")
+    printf '%s' "$STATUS" | grep -q '"requests_in_flight":0' && { P2_OK=1; break; }
+    sleep 1
+done
 say "  P2 child /status ($LOADED_ID, port ${CHILD:-?}): $STATUS"
-printf '%s' "$STATUS" | grep -q '"requests_in_flight":0' && say "  P2 ok" || VERDICT="failed-status-field"
+if [ "$P2_OK" = 1 ]; then say "  P2 ok"; else VERDICT="failed-status-field"; fi
 # The loaded child is found by the port the router assigned it, not by the 512k profile's
 # pointer: the agent's model may be a launcher row (qwen3.8 via ~/.ds4/serve/512k/prod),
 # qwen4's fallback, or the engine row deepseek-v4.1-flash which runs ~/repos/ds4/ds4-server

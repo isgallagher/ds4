@@ -181,6 +181,11 @@ void ds4_tokenize_rendered_chat(ds4_engine *e,const char *s,ds4_tokens *t){
     (void)e;
     for(;*s;s++)ds4_tokens_push(t,(unsigned char)*s);
 }
+void ds4_tokenize_segmented(ds4_engine *e,const char *s,const ds4_prompt_segment *segs,
+                            uint32_t n,size_t from,ds4_tokens *t){
+    (void)segs; (void)n; (void)from;
+    ds4_tokenize_rendered_chat(e,s,t);
+}
 const ds4_tokens *ds4_session_tokens(ds4_session *s){
     return &s->tokens;
 }

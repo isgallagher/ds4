@@ -46627,6 +46627,37 @@ void ds4_tokenize_rendered_chat(ds4_engine *e, const char *text, ds4_tokens *out
     tokenize_rendered_chat_vocab(&e->vocab, text, out);
 }
 
+/* Tokenize text[from, end) at the segment boundaries the Qwen4-35B renderer
+ * recorded: a control segment through ds4_tokenize_rendered_chat, a content
+ * segment through ds4_tokenize_text.  With no segments (every other family,
+ * and every caller that has none) it is the whole-text rendered-chat tokenizer
+ * it always was. */
+void ds4_tokenize_segmented(ds4_engine *e, const char *text,
+                            const ds4_prompt_segment *segs, uint32_t seg_count,
+                            size_t from, ds4_tokens *out) {
+    if (!text || !segs || seg_count == 0u) {
+        ds4_tokenize_rendered_chat(e, text ? text : "", out);
+        return;
+    }
+    const size_t len = strlen(text);
+    if (from > len) from = len;
+    for (uint32_t i = 0; i < seg_count; i++) {
+        const size_t a = segs[i].off;
+        const size_t b = i + 1u < seg_count ? segs[i + 1u].off : len;
+        if (b <= from) continue;
+        const size_t start = a < from ? from : a;
+        const size_t end = b > len ? len : b;
+        if (end <= start) continue;
+        char *piece = xmalloc(end - start + 1u);
+        memcpy(piece, text + start, end - start);
+        piece[end - start] = '\0';
+        if (segs[i].control) ds4_tokenize_rendered_chat(e, piece, out);
+        else ds4_tokenize_text(e, piece, out);
+        free(piece);
+        if (b >= len) break;
+    }
+}
+
 void ds4_chat_begin(ds4_engine *e, ds4_tokens *tokens) {
     chat_push_bos_sequence(&e->vocab, tokens);
 }

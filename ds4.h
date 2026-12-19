@@ -426,6 +426,21 @@ bool ds4_tokens_starts_with(const ds4_tokens *tokens, const ds4_tokens *prefix);
 
 void ds4_tokenize_text(ds4_engine *e, const char *text, ds4_tokens *out);
 void ds4_tokenize_rendered_chat(ds4_engine *e, const char *text, ds4_tokens *out);
+/* A segment of the rendered prompt text as the Qwen4-35B protocol renderer
+ * built it: control segments (chat markers and protocol strings) tokenize
+ * through ds4_tokenize_rendered_chat, content segments (user text, answers,
+ * tool results, schemas) through ds4_tokenize_text.  A text-prefix rebuild
+ * tokenizes a suffix of that text; it must split at the same boundaries or it
+ * re-tokenizes across them (gap G38: the renderer keeps a content trailing
+ * newline and the next control newline apart as 198,198, while the whole-text
+ * tokenizer merges them into one 271 token). */
+typedef struct {
+    uint32_t off;    /* byte offset in the rendered prompt text */
+    bool control;
+} ds4_prompt_segment;
+void ds4_tokenize_segmented(ds4_engine *e, const char *text,
+                            const ds4_prompt_segment *segs, uint32_t seg_count,
+                            size_t from, ds4_tokens *out);
 void ds4_chat_begin(ds4_engine *e, ds4_tokens *tokens);
 void ds4_encode_chat_prompt(
         ds4_engine *e,

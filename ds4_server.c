@@ -830,6 +830,14 @@ typedef struct {
     stop_list stops;
     char *raw_body;
     char *prompt_text;
+    /* The Qwen4-35B prompt's segment boundaries (ds4_prompt_segment): the
+     * renderer built the text segment-wise, and the text-prefix rebuilds split
+     * the suffix at the same boundaries (gap G38).  live_tail_segs covers the
+     * separately rendered live tool tail (responses/anthropic). */
+    ds4_prompt_segment *prompt_segs;
+    uint32_t prompt_seg_count;
+    ds4_prompt_segment *live_tail_segs;
+    uint32_t live_tail_seg_count;
     tool_schema_orders tool_orders;
     int max_tokens;
     ds4_sampling_options sampling;
@@ -1053,6 +1061,8 @@ static void request_free(request *r) {
     free(r->stops.v);
     free(r->raw_body);
     free(r->prompt_text);
+    free(r->prompt_segs);
+    free(r->live_tail_segs);
     stop_list_clear(&r->responses_live_call_ids);
     free(r->responses_live_call_ids.v);
     free(r->responses_live_suffix_text);
@@ -3702,10 +3712,22 @@ typedef struct {
     buf text;
     ds4_engine *engine;
     ds4_tokens *ids;
+    bool record;             /* collect the segment boundaries (G38) */
+    ds4_prompt_segment *segs;
+    uint32_t seg_count, seg_cap;
 } qwen4_prompt;
 
 static void qwen4_segment(qwen4_prompt *p, const char *s, bool control) {
     if (!s || !*s) return;
+    if (p->record) {
+        if (p->seg_count == p->seg_cap) {
+            p->seg_cap = p->seg_cap ? p->seg_cap * 2u : 64u;
+            p->segs = xrealloc(p->segs, (size_t)p->seg_cap * sizeof(*p->segs));
+        }
+        p->segs[p->seg_count].off = (uint32_t)p->text.len;
+        p->segs[p->seg_count].control = control;
+        p->seg_count++;
+    }
     buf_puts(&p->text, s);
     if (!p->ids) return;
     if (control) ds4_tokenize_rendered_chat(p->engine, s, p->ids);
@@ -3778,8 +3800,9 @@ static void qwen4_assistant_call(qwen4_prompt *p, const tool_call *tc) {
 }
 
 static char *render_qwen4_protocol(ds4_engine *e, ds4_tokens *ids, const chat_msgs *msgs,
-                                   int start, const char *schemas, ds4_think_mode mode, bool tail) {
-    qwen4_prompt p = {.engine = e, .ids = ids};
+                                   int start, const char *schemas, ds4_think_mode mode, bool tail,
+                                   ds4_prompt_segment **segs_out, uint32_t *seg_count_out) {
+    qwen4_prompt p = {.engine = e, .ids = ids, .record = segs_out != NULL};
     if (!tail) {
         qwen4_segment(&p, "<|im_start|>system\n", true);
         qwen4_segment(&p, ds4_qwen4_reasoning_effort_text(mode), false);
@@ -3813,6 +3836,8 @@ static char *render_qwen4_protocol(ds4_engine *e, ds4_tokens *ids, const chat_ms
     qwen4_segment(&p, "<|im_start|>assistant\n", true);
     qwen4_segment(&p, "<think>", true);
     if (!ds4_think_mode_enabled(mode)) qwen4_segment(&p, "</think>", true);
+    if (segs_out) *segs_out = p.segs;
+    if (seg_count_out) *seg_count_out = p.seg_count;
     return buf_take(&p.text);
 }
 
@@ -3876,7 +3901,8 @@ static void render_request_chat(ds4_engine *e, request *r, const chat_msgs *msgs
     if (ds4_engine_is_qwen4_35b(e)) {
         bool has_images = false;
         for (int i = 0; i < msgs->len; i++) has_images |= msgs->v[i].images.len != 0;
-        r->prompt_text = render_qwen4_protocol(e, has_images ? NULL : &r->prompt, msgs, 0, schemas, r->think_mode, false);
+        r->prompt_text = render_qwen4_protocol(e, has_images ? NULL : &r->prompt, msgs, 0, schemas, r->think_mode, false,
+                                               &r->prompt_segs, &r->prompt_seg_count);
     } else {
         r->prompt_text = render_chat_prompt_text_for_syntax(r->model_syntax, msgs, schemas, &r->tool_orders, r->think_mode);
     }
@@ -4092,8 +4118,10 @@ static char *render_glm_live_tool_tail(const chat_msgs *msgs, int start,
  * the end marker here as well would double it. */
 static char *render_qwen_live_tool_tail(const chat_msgs *msgs, int start,
                                         const tool_schema_orders *tool_orders,
-                                        ds4_think_mode think_mode) {
-    if (ds4_engine_is_qwen4_35b(NULL)) return render_qwen4_protocol(NULL, NULL, msgs, start, NULL, think_mode, true);
+                                        ds4_think_mode think_mode,
+                                        ds4_prompt_segment **segs_out, uint32_t *seg_count_out) {
+    if (ds4_engine_is_qwen4_35b(NULL)) return render_qwen4_protocol(NULL, NULL, msgs, start, NULL, think_mode, true,
+                                                                    segs_out, seg_count_out);
     buf out = {0};
     buf_puts(&out, "\n");
     append_qwen_conversation(&out, msgs, start, tool_orders, ds4_think_mode_enabled(think_mode));
@@ -4103,14 +4131,16 @@ static char *render_qwen_live_tool_tail(const chat_msgs *msgs, int start,
 static char *render_live_tool_tail_for_syntax(server_model_syntax syntax,
                                               const chat_msgs *msgs, int start,
                                               const tool_schema_orders *tool_orders,
-                                              ds4_think_mode think_mode) {
+                                              ds4_think_mode think_mode,
+                                              ds4_prompt_segment **segs_out,
+                                              uint32_t *seg_count_out) {
     if (syntax == SERVER_MODEL_SYNTAX_GLM) {
         return render_glm_live_tool_tail(msgs, start, tool_orders, think_mode);
     }
     if (syntax == SERVER_MODEL_SYNTAX_DEEPSEEK41)
         return render_deepseek41_chat(msgs, start, NULL, think_mode, true);
     if (syntax == SERVER_MODEL_SYNTAX_QWEN) {
-        return render_qwen_live_tool_tail(msgs, start, tool_orders, think_mode);
+        return render_qwen_live_tool_tail(msgs, start, tool_orders, think_mode, segs_out, seg_count_out);
     }
     return render_deepseek_live_tool_tail(msgs, start, think_mode);
 }
@@ -4119,7 +4149,7 @@ static DS4_SERVER_MAYBE_UNUSED char *render_live_tool_tail(
         const chat_msgs *msgs, int start,
         ds4_think_mode think_mode) {
     return render_live_tool_tail_for_syntax(SERVER_MODEL_SYNTAX_DEEPSEEK,
-                                            msgs, start, NULL, think_mode);
+                                            msgs, start, NULL, think_mode, NULL, NULL);
 }
 
 /* True when render_chat_prompt_text() closes an assistant turn with the model's
@@ -4147,12 +4177,13 @@ static bool live_kv_boundary_ready(server_model_syntax syntax, bool end_committe
     return !live_kv_renders_end_token(syntax) || end_committed;
 }
 
-static char *render_request_live_tool_tail(server *s, const request *r,
+static char *render_request_live_tool_tail(server *s, request *r,
                                            const chat_msgs *msgs, int start,
                                            const stop_list *ids) {
     if (r->model_syntax != SERVER_MODEL_SYNTAX_DEEPSEEK41)
         return render_live_tool_tail_for_syntax(r->model_syntax, msgs, start,
-                                                 &r->tool_orders, r->think_mode);
+                                                 &r->tool_orders, r->think_mode,
+                                                 &r->live_tail_segs, &r->live_tail_seg_count);
     /* Output-only requests omit the assistant message which declares order.
      * Copy the remembered order under its mutex, never borrow mutable IDs. */
     stop_list order = live_tool_call_order(s, r->api, ids);
@@ -11901,7 +11932,7 @@ static void build_prompt_from_exact_prefix_and_text_suffix(
         ds4_tokens *out)
 {
     ds4_kvstore_build_prompt_from_exact_prefix_and_text_suffix(
-        engine, exact_prefix, suffix_text, out);
+        engine, exact_prefix, suffix_text, NULL, 0u, 0u, out);
 }
 
 static int kv_cache_store_len(const kv_disk_cache *kc, int tokens) {
@@ -12962,8 +12993,10 @@ static int kv_cache_try_load(server *s, server_slot *slot, request *req,
  * block into the suffix. Historical image positions follow the live frontier,
  * which may retain reasoning omitted from a client's visible replay. */
 static bool build_live_prompt_suffix(server *s, server_slot *slot,
-                                      const request *req, const char *suffix,
-                                      ds4_tokens *out) {
+                                      const request *req, const char *base,
+                                      const ds4_prompt_segment *segs, uint32_t seg_count,
+                                      size_t suffix_off, ds4_tokens *out) {
+    const char *suffix = base + suffix_off;
     const ds4_tokens *live = ds4_session_tokens(slot->session);
     if (!live || !suffix || req->image_count > SERVER_MAX_IMAGES) return false;
     ds4_vision_span spans[SERVER_MAX_IMAGES];
@@ -13008,7 +13041,11 @@ static bool build_live_prompt_suffix(server *s, server_slot *slot,
         }
         cursor = marker + strlen(req->image_markers[i]);
     }
-    ds4_tokenize_rendered_chat(s->engine, cursor, &prompt);
+    if (segs && seg_count > 0u && req->image_count == 0)
+        ds4_tokenize_segmented(s->engine, base, segs, seg_count,
+                               suffix_off + (size_t)(cursor - suffix), &prompt);
+    else
+        ds4_tokenize_rendered_chat(s->engine, cursor, &prompt);
     if (!ds4_session_vision_prefix_matches(slot->session, spans, req->image_count)) {
         ds4_tokens_free(&prompt);
         return false;
@@ -14443,6 +14480,30 @@ static void send_prefill_failure_response(server *s, const job *j,
 static char *build_qwen_assistant_suffix(const request *r, const char *content,
                                          const char *reasoning, bool with_reasoning,
                                          const tool_calls *calls) {
+    /* Qwen4-35B renders the assistant block through render_qwen4_protocol: the
+     * reasoning, the close marker directly, the answer, the calls in the qwen4
+     * spelling, and the end marker with the newline that follows it.  The stored
+     * visible suffix must be that renderer's own text or the recorded key is not
+     * a byte prefix of the client's next prompt (gap G39, measured 22:46:38 and
+     * 22:50:09: the stored newline + close marker + blank line against the
+     * renderer's close marker directly). */
+    if (ds4_engine_is_qwen4_35b(NULL)) {
+        buf suffix = {0};
+        if (r && ds4_think_mode_enabled(r->think_mode)) {
+            if (with_reasoning) append_trimmed_text(&suffix, reasoning);
+            buf_puts(&suffix, "</think>");
+        }
+        append_trimmed_text(&suffix, content);
+        if (calls && calls->len > 0) {
+            qwen4_prompt p = {.engine = NULL, .ids = NULL};
+            for (int i = 0; i < calls->len; i++) qwen4_assistant_call(&p, &calls->v[i]);
+            if (p.text.ptr) buf_puts(&suffix, p.text.ptr);
+            buf_free(&p.text);
+        }
+        buf_puts(&suffix, "<|im_end|>");
+        buf_puts(&suffix, "\n");
+        return buf_take(&suffix);
+    }
     buf suffix = {0};
     if (r && ds4_think_mode_enabled(r->think_mode)) {
         if (with_reasoning) append_trimmed_text(&suffix, reasoning);
@@ -15310,7 +15371,8 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
     switch (reuse.kind) {
     case REUSE_RESPONSES_VISIBLE:
         if (!build_live_prompt_suffix(s, slot, &j->req,
-            j->req.prompt_text + reuse.suffix_off, &effective_prompt)) {
+            j->req.prompt_text, j->req.prompt_segs, j->req.prompt_seg_count,
+            reuse.suffix_off, &effective_prompt)) {
             cached = 0;
             cache_source = "none";
             break;
@@ -15337,7 +15399,8 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
         break;
     case REUSE_RESPONSES_TOOL_OUTPUT:
         if (!build_live_prompt_suffix(s, slot, &j->req,
-            j->req.responses_live_suffix_text, &effective_prompt)) {
+            j->req.responses_live_suffix_text, j->req.live_tail_segs,
+            j->req.live_tail_seg_count, 0u, &effective_prompt)) {
             cached = 0;
             cache_source = "none";
             break;
@@ -15351,7 +15414,8 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
         break;
     case REUSE_ANTHROPIC_TOOL_OUTPUT:
         if (!build_live_prompt_suffix(s, slot, &j->req,
-            j->req.anthropic_live_suffix_text, &effective_prompt)) {
+            j->req.anthropic_live_suffix_text, j->req.live_tail_segs,
+            j->req.live_tail_seg_count, 0u, &effective_prompt)) {
             cached = 0;
             cache_source = "none";
             break;
@@ -15399,7 +15463,8 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
         break;
     case REUSE_THINKING_VISIBLE:
         if (!build_live_prompt_suffix(s, slot, &j->req,
-            j->req.prompt_text + reuse.suffix_off, &effective_prompt)) {
+            j->req.prompt_text, j->req.prompt_segs, j->req.prompt_seg_count,
+            reuse.suffix_off, &effective_prompt)) {
             cached = 0;
             cache_source = "none";
             break;
@@ -15411,7 +15476,8 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
         break;
     case REUSE_MEMORY_TEXT:
         if (!build_live_prompt_suffix(s, slot, &j->req,
-            j->req.prompt_text + reuse.suffix_off, &effective_prompt)) {
+            j->req.prompt_text, j->req.prompt_segs, j->req.prompt_seg_count,
+            reuse.suffix_off, &effective_prompt)) {
             cached = 0;
             cache_source = "none";
             break;
@@ -15610,6 +15676,8 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
         char *fork_seen[disk_fork_attempts] = {0};
         int fork_seen_count = 0;
         ds4_kvstore_lookup_bound disk_bound = {0};
+        disk_bound.prompt_segs = j->req.prompt_segs;
+        disk_bound.prompt_seg_count = j->req.prompt_seg_count;
         uint32_t disk_reject_depth = 0;
         for (int disk_attempt = 0;; disk_attempt++) {
             disk_bound.exclude = (const char *const *)fork_seen;
@@ -21960,7 +22028,7 @@ static void test_render_qwen_tool_round_trip(void) {
     free(prompt);
 
     char *tail = render_live_tool_tail_for_syntax(
-        SERVER_MODEL_SYNTAX_QWEN, &msgs, 2, &orders, DS4_THINK_NONE);
+        SERVER_MODEL_SYNTAX_QWEN, &msgs, 2, &orders, DS4_THINK_NONE, NULL, NULL);
     TEST_ASSERT(tail != NULL);
     /* The turn's <|im_end|> is the last token of the live session, so the tail
      * continues at the newline after it instead of re-emitting the marker. */
@@ -21972,7 +22040,7 @@ static void test_render_qwen_tool_round_trip(void) {
     /* Same invariant for the DeepSeek syntax: its live tail opens with the
      * tool results, not with the end token that is already in the live KV. */
     char *ds_tail = render_live_tool_tail_for_syntax(
-        SERVER_MODEL_SYNTAX_DEEPSEEK, &msgs, 2, NULL, DS4_THINK_NONE);
+        SERVER_MODEL_SYNTAX_DEEPSEEK, &msgs, 2, NULL, DS4_THINK_NONE, NULL, NULL);
     const char *ds_end = "<｜end▁of▁sentence｜>";
     TEST_ASSERT(ds_tail != NULL);
     TEST_ASSERT(strncmp(ds_tail, ds_end, strlen(ds_end)) != 0);
@@ -22293,7 +22361,7 @@ static void test_qwen_checkpoint_suffix_matches_render(void) {
     /* The live tool tail is exactly that continuation: the checkpoint suffix
      * ends with <|im_end|> because the live session now ends with it. */
     char *tail = render_live_tool_tail_for_syntax(
-        SERVER_MODEL_SYNTAX_QWEN, &msgs, 2, NULL, DS4_THINK_HIGH);
+        SERVER_MODEL_SYNTAX_QWEN, &msgs, 2, NULL, DS4_THINK_HIGH, NULL, NULL);
     TEST_ASSERT(tail != NULL);
     TEST_ASSERT(!strcmp(tail, next + live.len));
     free(tail);

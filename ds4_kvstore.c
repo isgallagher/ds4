@@ -1828,14 +1828,23 @@ static void tokens_append(ds4_tokens *dst, const ds4_tokens *src) {
 void ds4_kvstore_build_prompt_from_exact_prefix_and_text_suffix(
         ds4_engine *engine,
         const ds4_tokens *exact_prefix,
-        const char *suffix_text,
+        const char *prompt_text,
+        const ds4_prompt_segment *segs,
+        uint32_t seg_count,
+        size_t suffix_off,
         ds4_tokens *out) {
     ds4_tokens_copy(out, exact_prefix);
 
     ds4_tokens suffix = {0};
-    /* The suffix may start with DS4 chat markers such as <｜User｜> or
-     * </think>, so use the rendered-chat tokenizer, not plain text BPE. */
-    ds4_tokenize_rendered_chat(engine, suffix_text ? suffix_text : "", &suffix);
+    /* The suffix may start with DS4 chat markers, so the default is the
+     * rendered-chat tokenizer, not plain text BPE -- except for the Qwen4-35B
+     * protocol, whose renderer tokenized the prompt segment-wise and recorded
+     * its boundaries: a suffix tokenized whole-text merges across a boundary
+     * the renderer kept apart (gap G38). */
+    if (segs && seg_count > 0u && prompt_text)
+        ds4_tokenize_segmented(engine, prompt_text, segs, seg_count, suffix_off, &suffix);
+    else
+        ds4_tokenize_rendered_chat(engine, prompt_text ? prompt_text + suffix_off : "", &suffix);
     tokens_append(out, &suffix);
     ds4_tokens_free(&suffix);
 }
@@ -3773,7 +3782,10 @@ int ds4_kvstore_try_load_text_bound(ds4_kvstore *kc,
                     }
                 } else {
                     ds4_kvstore_build_prompt_from_exact_prefix_and_text_suffix(
-                        engine, loaded_tokens, prompt_text + suffix_off,
+                        engine, loaded_tokens, prompt_text,
+                        bound ? bound->prompt_segs : NULL,
+                        bound ? bound->prompt_seg_count : 0u,
+                        suffix_off,
                         effective_prompt);
                 }
             }

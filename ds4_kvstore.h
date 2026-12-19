@@ -239,6 +239,11 @@ typedef struct {
     const char *const *exclude;
     int exclude_count;
     int frontier_max_tokens;
+    /* The Qwen4-35B prompt's segment boundaries (ds4_prompt_segment), so the
+     * disk rebuild tokenizes the suffix the way the renderer tokenized the
+     * prompt (gap G38).  NULL = the whole-text rendered-chat tokenizer. */
+    const ds4_prompt_segment *prompt_segs;
+    uint32_t prompt_seg_count;
 } ds4_kvstore_lookup_bound;
 
 /* One image of the incoming request, described the way the loader needs it.
@@ -360,7 +365,10 @@ void ds4_kvstore_tokens_copy_prefix(ds4_tokens *dst, const ds4_tokens *src, int 
 void ds4_kvstore_build_prompt_from_exact_prefix_and_text_suffix(
         ds4_engine *engine,
         const ds4_tokens *exact_prefix,
-        const char *suffix_text,
+        const char *prompt_text,
+        const ds4_prompt_segment *segs,
+        uint32_t seg_count,
+        size_t suffix_off,
         ds4_tokens *out);
 /* The multimodal rebuild: the payload's exact tokens, the request's suffix
  * text, and every image marker in that suffix replaced by the request's real

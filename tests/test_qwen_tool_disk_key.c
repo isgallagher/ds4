@@ -25,6 +25,11 @@ void ds4_tokenize_rendered_chat(ds4_engine *e, const char *text, ds4_tokens *t) 
     for (const unsigned char *p = (const unsigned char *)text; *p; p++)
         ds4_tokens_push(t, *p);
 }
+void ds4_tokenize_segmented(ds4_engine *e, const char *text, const ds4_prompt_segment *segs,
+                            uint32_t seg_count, size_t from, ds4_tokens *t) {
+    (void)segs; (void)seg_count; (void)from;
+    ds4_tokenize_rendered_chat(e, text, t);
+}
 char *ds4_token_text(ds4_engine *e, int token, size_t *len) {
     (void)e;
     assert(token > 0 && token <= 255);

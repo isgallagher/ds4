@@ -356,6 +356,15 @@ bool ds4_kvstore_byte_prefix_match(const char *text, size_t text_len,
 bool ds4_kvstore_token_text_prefix_agrees(ds4_engine *engine,
                                           const ds4_tokens *stored,
                                           const char *prompt_text);
+/* The number of the stored tokens whose rendered text matches prompt_text as a
+ * byte prefix (bytes_out = the matched byte length).  The fork-heal's ceiling
+ * for the disk search: a tokenization drift agrees on text past the point the
+ * token ids diverge, so the ceiling is this depth and not the id common
+ * prefix. */
+int ds4_kvstore_token_text_prefix_tokens(ds4_engine *engine,
+                                         const ds4_tokens *stored,
+                                         const char *prompt_text,
+                                         size_t *bytes_out);
 /* The cached bytes have already been verified as a prefix of prompt_text. */
 size_t ds4_kvstore_text_suffix_offset(const char *cached_text, const char *prompt_text,
                                       size_t prefix_bytes, uint8_t ext_flags,

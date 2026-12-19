@@ -15742,29 +15742,38 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
                          * token history renders to a byte prefix of the prompt
                          * text, the payload is the same transcript in another BPE
                          * spelling and the turn continues from it; when the text
-                         * differs, nothing deeper than loaded_common is resumable
-                         * from any file and the walk searches below the fork. */
-                        const bool drift = j->req.prompt_text &&
-                            ds4_kvstore_token_text_prefix_agrees(
-                                s->engine, ds4_session_tokens(slot->session),
-                                j->req.prompt_text);
+                         * differs, the ceiling for the walk is the token depth
+                         * where the TEXT still agrees -- not the id common prefix.
+                         * Measured 2026-12-19 08:42: the id compare forked at the
+                         * session's persistent tokenization drift (127,801) while
+                         * the text agreed to ~785k, so a ceiling of 127,801 passed
+                         * over every mid-prefill rung (131,691 .. 655,979) and the
+                         * turn re-prefilled 776k tokens from the 8,811 cold file. */
+                        size_t text_bytes = 0;
+                        const int text_agree = j->req.prompt_text
+                            ? ds4_kvstore_token_text_prefix_tokens(
+                                  s->engine, ds4_session_tokens(slot->session),
+                                  j->req.prompt_text, &text_bytes)
+                            : 0;
+                        const int stored_len = ds4_session_tokens(slot->session)->len;
+                        const bool drift = text_agree == stored_len && text_bytes > 0;
                         if (drift) {
                             server_log(DS4_LOG_KVCACHE, DS4_LOG_LVL_INFO,
                                        "ds4-server: responses disk checkpoint tokenization drift RESPPROTO loaded=%d common=%d prompt=%d; accepting the stored token history (the text agrees)",
                                        disk_cached, loaded_common, j->req.prompt.len);
                         } else {
-                        /* The two histories agree for loaded_common tokens and
-                         * diverge inside this payload, so nothing deeper than that
-                         * point can be resumed from any file: it is the ceiling for
-                         * the rest of the walk.  A fork at token zero leaves no
+                        /* The text agrees for text_agree tokens and diverges
+                         * inside this payload, so nothing deeper than that point
+                         * can be resumed from any file: it is the ceiling for the
+                         * rest of the walk.  A fork at token zero leaves no
                          * shared prefix to resume from, so the walk stops there
                          * instead of reading the rest of the store. */
                         const bool can_retry =
-                            loaded_common > 0 &&
+                            text_agree > 0 &&
                             disk_attempt + 1 < disk_fork_attempts;
                         server_log(DS4_LOG_KVCACHE, DS4_LOG_LVL_INFO,
-                                   "ds4-server: responses disk checkpoint forks from client re-render RESPPROTO loaded=%d common=%d prompt=%d; file kept, %s",
-                                   disk_cached, loaded_common, j->req.prompt.len,
+                                   "ds4-server: responses disk checkpoint forks from client re-render RESPPROTO loaded=%d common=%d text=%d prompt=%d; file kept, %s",
+                                   disk_cached, loaded_common, text_agree, j->req.prompt.len,
                                    can_retry ? "searching below the fork"
                                              : "healing from canonical prompt");
                         /* Kept, not discarded: the file is exactly right for the
@@ -15790,8 +15799,8 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
                         disk_cache_path = NULL;
                         if (can_retry &&
                             (disk_bound.frontier_max_tokens == 0 ||
-                             loaded_common < disk_bound.frontier_max_tokens))
-                            disk_bound.frontier_max_tokens = loaded_common;
+                             text_agree < disk_bound.frontier_max_tokens))
+                            disk_bound.frontier_max_tokens = text_agree;
                         ds4_tokens_free(&effective_prompt);
                         disk_cached = 0;
                         retry_shorter = can_retry;

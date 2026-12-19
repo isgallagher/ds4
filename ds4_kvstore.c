@@ -1775,23 +1775,36 @@ bool ds4_kvstore_byte_prefix_match(const char *text, size_t text_len,
            (prefix_len == 0 || memcmp(text, prefix, prefix_len) == 0);
 }
 
-bool ds4_kvstore_token_text_prefix_agrees(ds4_engine *engine,
-                                          const ds4_tokens *stored,
-                                          const char *prompt_text) {
-    if (!engine || !stored || !prompt_text || stored->len <= 0) return false;
+int ds4_kvstore_token_text_prefix_tokens(ds4_engine *engine,
+                                         const ds4_tokens *stored,
+                                         const char *prompt_text,
+                                         size_t *bytes_out) {
+    if (bytes_out) *bytes_out = 0;
+    if (!engine || !stored || !prompt_text || stored->len <= 0) return 0;
     const size_t plen = strlen(prompt_text);
     size_t off = 0;
+    int agree = 0;
     for (int i = 0; i < stored->len; i++) {
         size_t n = 0;
         char *piece = ds4_token_text(engine, stored->v[i], &n);
-        if (!piece) return false;
+        if (!piece) break;
         const bool bad = off + n > plen ||
                          (n != 0 && memcmp(piece, prompt_text + off, n) != 0);
         free(piece);
-        if (bad) return false;
+        if (bad) break;
         off += n;
+        agree++;
     }
-    return off > 0;
+    if (bytes_out) *bytes_out = off;
+    return agree;
+}
+
+bool ds4_kvstore_token_text_prefix_agrees(ds4_engine *engine,
+                                          const ds4_tokens *stored,
+                                          const char *prompt_text) {
+    size_t off = 0;
+    const int agree = ds4_kvstore_token_text_prefix_tokens(engine, stored, prompt_text, &off);
+    return stored && stored->len > 0 && agree == stored->len && off > 0;
 }
 
 size_t ds4_kvstore_text_suffix_offset(const char *cached_text, const char *prompt_text,

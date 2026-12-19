@@ -77,11 +77,13 @@ wrong, because "the design says X" is only useful if someone checked.
 1. `router/models.ini.in` — a section: `model`, `ctx-size`, `alias` (the variant names the
    engine accepts), `load-on-startup = false` unless you are moving residency, and `mmproj`
    if it has a vision encoder.
-2. `router/models.table.in` — a row: `ds4-server` if the family is in `FAMILIES`, otherwise
-   a launcher script; plus `KV_GB`, `SESSIONS`, `WEIGHTS_MIN_GB`. Nothing else: the idle
-   timer comes from the service row.
-3. If `ds4-server`: add the family to `FAMILIES` in `ds4_shim.cpp` — the frame, streaming,
-   MTP, the ladder. A family nobody has run here is not added, it is refused.
+2. `router/models.table.in` — a row: `ds4-server` (every row names it since the 2026-12-18
+   port, G43; a launcher script still works and is what the qwen rows were before it);
+   plus `KV_GB`, `SESSIONS`, `WEIGHTS_MIN_GB`, and the per-box knobs (`PROFILE=`, `WARM=`,
+   `CONTINUED=`). Nothing else: the idle timer comes from the service row.
+3. Add the family to `FAMILIES` in `ds4_shim.cpp` — the rope frame's yarn factor, the
+   native context, streaming, MTP (draft and timing), the ladder. A family nobody has run
+   here is not added, it is refused.
 4. `./build-router.sh` (renders both files, re-checks the store sum, keeps llama.cpp clean).
 5. `./router-residency-check.sh` and `./router-shim-seam.sh` — both green before any restart.
 6. `SELFTEST=1 ./router-stub-run.sh` if you touched the shim, and `IDLETEST=1` if you touched

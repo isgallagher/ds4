@@ -89,7 +89,16 @@ case "$MODEL" in
      echo "        Qwen4-35B-A3B, Qwen3.8-Flash-Next). MODEL= with a file the engine's own" >&2
      echo "        docs name, or use the family launcher." >&2; exit 1 ;;
 esac
-KV_FRAME="${KV_FRAME:-$( [ "$FAM" = "Qwen3.8-Flash-Next" ] && echo yarn2 || echo native )}"
+# The family's own defaults: what the family IS, not what this box has. The shim's
+# FAMILIES table carries the same facts (ds4_shim.cpp), and router-shim-seam.sh diffs the
+# two renderings — a change here must go there too, or the gate goes red.
+case "$FAM" in
+  Qwen3.8-Flash-Next) NATIVE_CTX=262144;  DEF_YARN=2.0; DEF_STREAMING=0; DEF_MTP=1; DEF_DRAFT=2;  DEF_TIMING=1; DEF_CONTINUED=131072; DEF_WARM=--warm-weights ;;
+  Qwen4-35B-A3B)      NATIVE_CTX=1048576; DEF_YARN=1.0; DEF_STREAMING=1; DEF_MTP=1; DEF_DRAFT=""; DEF_TIMING=""; DEF_CONTINUED=0;       DEF_WARM="" ;;
+  *)                  NATIVE_CTX=1048576; DEF_YARN=1.0; DEF_STREAMING=1; DEF_MTP=0; DEF_DRAFT=""; DEF_TIMING=""; DEF_CONTINUED=0;       DEF_WARM="" ;;
+esac
+YARN="${YARN-$DEF_YARN}"
+KV_FRAME="${KV_FRAME:-$(awk -v y="$YARN" 'BEGIN { if (y+0 > 1.0) printf "yarn%g", y+0; else printf "native" }')}"
 
 KV_SLUG=$(basename "$MODEL" .gguf)
 KV_DIR_DEFAULT="$HOME/.ds4/kv/$KV_SLUG-$CTX-$KV_FRAME"
@@ -108,14 +117,16 @@ if [ "$KV_DIR" != "$KV_DIR_DEFAULT" ]; then
 fi
 KV_MIN_TOKENS="${KV_MIN_TOKENS:-4096}"
 KV_COLD_MAX="${KV_COLD_MAX:-$CTX}"
-CONTINUED="${CONTINUED:-0}"
+CONTINUED="${CONTINUED:-$DEF_CONTINUED}"
 PREFILL_CHUNK="${PREFILL_CHUNK:-8192}"
 TOOL_IDS="${TOOL_IDS:-32768}"
-STREAMING="${STREAMING-1}"
+STREAMING="${STREAMING-$DEF_STREAMING}"
 CACHE_EXPERTS="${CACHE_EXPERTS-}"
-MTP="${MTP-0}"
+MTP="${MTP-$DEF_MTP}"
+MTP_DRAFT="${MTP_DRAFT-$DEF_DRAFT}"
+MTP_TIMING="${MTP_TIMING-$DEF_TIMING}"
 THINK="${THINK-}"                       # empty = the model's own default; N = --think-level N
-WARM="${WARM-}"                         # non-empty = --warm-weights (it costs a full pass)
+WARM="${WARM-$DEF_WARM}"               # non-empty = --warm-weights (it costs a full pass)
 EVICT="${EVICT-read}"
 LOG_LEVEL="${LOG_LEVEL:-info}"
 WIRED_MIN_MB="${WIRED_MIN_MB-110000}"
@@ -126,6 +137,18 @@ BIN="${BIN:-$HOME/repos/ds4/ds4-server}"
   echo "        from the INI entry (child_mode exports it); by hand, pass MODEL= and CTX=." >&2; exit 1; }
 [ -n "$CTX" ] || { echo "refusing: CTX is not set — the INI's ctx-size is the source, and the" >&2
   echo "        store directory name carries the context, so there is no safe default." >&2; exit 1; }
+# The rope frame and the context must agree (start-qwen38-512k.sh:229-235, the same
+# rule): a ctx above the model's native depth needs a yarn factor, and a yarn factor
+# at a native ctx writes a foreign rotary frame into the store.
+if awk -v c="$CTX" -v n="$NATIVE_CTX" -v y="$YARN" 'BEGIN { exit !(c+0 > n+0 && y+0 <= 1.0) }'; then
+  echo "refusing: ctx $CTX > native $NATIVE_CTX with YARN=$YARN — would silently degrade past native" >&2
+  exit 1
+fi
+if awk -v c="$CTX" -v n="$NATIVE_CTX" -v y="$YARN" 'BEGIN { exit !(c+0 <= n+0 && y+0 > 1.0) }'; then
+  echo "refusing: ctx $CTX is native but YARN=$YARN > 1 — that writes a foreign rotary frame into $KV_DIR" >&2
+  exit 1
+fi
+if awk -v y="$YARN" 'BEGIN { exit !(y+0 > 1.0) }'; then export DS4_QWEN4_YARN_FACTOR="$YARN"; fi
 
 [ -x "$BIN" ] || { echo "refusing: $BIN missing — run: ./build.sh" >&2; exit 1; }
 if ! command -v codesign >/dev/null 2>&1 || ! codesign -v "$BIN" 2>/dev/null; then
@@ -169,6 +192,8 @@ fi
 ARGS=(--ctx "$CTX" -m "$MODEL" --port "$PORT" --host "$HOST" --cors)
 [ "$SESSIONS" -ge 1 ] 2>/dev/null && ARGS+=(--batched-session "$SESSIONS")
 [ "$MTP" = 1 ] && ARGS+=(--mtp)
+[ -n "$MTP_TIMING" ] && ARGS+=(--mtp-timing)
+[ -n "$MTP_DRAFT" ] && ARGS+=(--mtp-draft "$MTP_DRAFT")
 [ "$STREAMING" = 1 ] && ARGS+=(--ssd-streaming)
 [ -n "$CACHE_EXPERTS" ] && ARGS+=(--ssd-streaming-cache-experts "$CACHE_EXPERTS")
 [ -n "$WARM" ] && ARGS+=(--warm-weights)

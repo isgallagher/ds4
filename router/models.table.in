@@ -79,9 +79,17 @@
 #               forces TRACE through DS4_CACHE_MISS_DEBUG (ds4_server.c:17919).
 [*]                                            IDLE_UNLOAD_MIN=15 LOG_LEVEL=debug
 
-# the resident model (load-on-startup = true in models.ini): it still idles out on the
+# The resident model (load-on-startup = true in models.ini): it still idles out on the
 # service timer, and the next request pays the wake — see IDLE_UNLOAD_MIN above.
-qwen3.8-flash-next     @HOME@/repos/ds4/start-qwen38-512k.sh   KV_GB=240 SESSIONS=1 YARN=2.0 WEIGHTS_MIN_GB=60
+# The two qwen rows ported to the shim's family table 2026-12-18 (gap G43; the owner's
+# 2026-12-14 order: get V4.1 working first, then port the other two). The family owns the
+# rope frame (Qwen3.8 runs YaRN 2.0, frame yarn2) and the architecture flags; the row owns
+# the box knobs. PROFILE=512k makes the shim resolve ~/.ds4/serve/512k/prod the way the
+# launcher did; the qwen4 row has no pointer (G19), so it resolves the repo build.
+#   WARM=--warm-weights — the 512k launcher's default; it costs a full pass at spawn.
+#   CONTINUED=131072 — the 512k launcher's ladder interval, stated here as the launcher
+#               stated it (the family default is the same).
+qwen3.8-flash-next     ds4-server  KV_GB=240 SESSIONS=1 WEIGHTS_MIN_GB=60 CONTINUED=131072 WARM=--warm-weights PROFILE=512k
 #   ANY OTHER KEY=VALUE is setenv'd for the child (ds4_shim.cpp's apply_env, called
 #   before the guards so the shim reads the same row it hands down), which is how
 #   DS4_CACHE_MISS_DEBUG=1 got armed on the qwen4 row on 2026-12-13: gap G18 needs the
@@ -89,15 +97,12 @@ qwen3.8-flash-next     @HOME@/repos/ds4/start-qwen38-512k.sh   KV_GB=240 SESSION
 #   the client re-rendered differently. The short repro did not trigger it, so it stays
 #   armed until a long session does. Remove it when the capture lands — it prints on every
 #   miss, and a decoded window is a hazard: report ids and classes, never the spelling.
-qwen4-35b-a3b          @HOME@/repos/ds4/start-qwen4-35b-1m.sh  KV_GB=96 SESSIONS=1 WEIGHTS_MIN_GB=100 DS4_CACHE_MISS_DEBUG=1
+qwen4-35b-a3b          ds4-server  KV_GB=96 SESSIONS=1 WEIGHTS_MIN_GB=100 DS4_CACHE_MISS_DEBUG=1
 
-# The first model served with NO script (owner ruling 2026-12-14: "we don't need launchers,
-# we have the router and the service" and "the launcher should parse the ini file and load
-# the parameters as defined for the model entry"). A launcher column whose basename is
-# `ds4-server` means the shim builds the engine's argv itself and execs the engine
-# (ds4_shim.cpp's FAMILIES table); anything else runs the named script, as before. The two
-# older rows keep their proven launchers until this path is proven on them (his order:
-# "get v4.1 working first then port the other two over after it's proven").
+# Every row now names `ds4-server`: the shim builds the engine's argv itself and execs the
+# engine (ds4_shim.cpp's FAMILIES table). Anything else would run the named script, as the
+# two qwen rows did before the 2026-12-18 port (G43). The launcher scripts stay for the
+# direct jobs (the 512k fallback job runs serve-qwen38-512k.sh).
 # What the shim needs that is NOT on this row: the rope frame and the architecture flags.
 # Those come from the family table, keyed on the model file name, because they are what the
 # family IS rather than what this box has.

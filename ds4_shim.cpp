@@ -279,10 +279,13 @@ std::string flag_value(const std::vector<std::string> & argv, const std::string 
 struct family {
     const char * needle;    // substring of the model file name that selects the family
     const char * name;
-    const char * frame;     // rope frame — part of the store directory name (R1, §9.4)
+    const char * yarn;      // default DS4_QWEN4_YARN_FACTOR; nullptr = native (1.0)
+    uint32_t     native_ctx; // the model's own depth: a ctx above it needs yarn > 1
     bool         streaming; // --ssd-streaming: the main weights do not fit the wired limit
     bool         mtp;       // --mtp
     int          continued; // --kv-cache-continued-interval-tokens, 0 = the ladder is off
+    int          mtp_draft; // --mtp-draft N when > 0
+    bool         mtp_timing;// --mtp-timing
 };
 
 const family FAMILIES[] = {
@@ -293,8 +296,37 @@ const family FAMILIES[] = {
     // dynamic cache and 100.53 GiB total against the wired limit. No MTP, no ladder: a
     // rung on a streamed model writes the whole payload while the frontier checkpoint
     // already carries it.
-    { "DeepSeek-V4.1-Flash", "DeepSeek V4.1 Flash", "native", true, false, 0 },
+    { "DeepSeek-V4.1-Flash", "DeepSeek V4.1 Flash", nullptr, 1048576u, true, false, 0, 0, false },
+    // Qwen3.8-Flash-Next: resident (69.73 GiB of weights fit the wired limit), MTP with
+    // draft 2, and the 524288 profile runs YaRN 2.0 — the frame yarn2 the store directory
+    // already names. The ladder is on at 131072 as the 512k launcher set it.
+    { "Qwen3.8-Flash-Next", "Qwen3.8-Flash-Next", "2.0", 262144u, false, true, 131072, 2, true },
+    // Qwen4-35B-A3B: 105.9 GiB BF16 weights, streamed from SSD; MTP on; native 1M frame;
+    // the ladder off (the launcher set CONTINUED=0).
+    { "Qwen4-35B-A3B", "Qwen4-35B-A3B", nullptr, 1048576u, true, true, 0, 0, false },
 };
+
+/* The effective YaRN factor: the row's DS4_QWEN4_YARN_FACTOR (the KEY=VALUE columns are
+ * setenv'd by apply_env) or the family's default.  The frame is derived from it the way
+ * the launchers derived theirs (start-qwen38-512k.sh:193, start-model.sh's KV_FRAME):
+ * yarn%g above 1.0, native otherwise.  The frame is part of the store directory name and
+ * the startup sweep deletes every checkpoint whose frame is not its own, so a wrong
+ * frame destroys a store rather than degrading a run. */
+std::string family_yarn(const family & fam) {
+    std::string y = env_value("DS4_QWEN4_YARN_FACTOR");
+    if (y.empty() && fam.yarn != nullptr) y = fam.yarn;
+    return y;
+}
+double parse_yarn(const std::string & y) {
+    if (y.empty()) return 1.0;
+    const double f = std::strtod(y.c_str(), nullptr);
+    return f > 0.0 ? f : 1.0;
+}
+std::string family_frame(const family & fam) {
+    const double f = parse_yarn(family_yarn(fam));
+    if (f > 1.0) { char buf[32]; snprintf(buf, sizeof(buf), "yarn%g", f); return buf; }
+    return "native";
+}
 
 const family * find_family(const std::string & model) {
     for (const auto & f : FAMILIES) {
@@ -350,7 +382,7 @@ std::string derive_kv_dir(const std::string & home, const std::string & model,
     const std::string gguf = ".gguf";
     if (slug.size() > gguf.size() && slug.compare(slug.size() - gguf.size(), gguf.size(), gguf) == 0)
         slug = slug.substr(0, slug.size() - gguf.size());
-    return home + "/.ds4/kv/" + slug + "-" + ctx + "-" + fam.frame;
+    return home + "/.ds4/kv/" + slug + "-" + ctx + "-" + family_frame(fam);
 }
 
 // the argv the engine runs with, in the launcher's own order. The gate for this function
@@ -385,7 +417,14 @@ std::vector<std::string> build_engine_argv(const std::string & bin, const std::s
     if (!host.empty()) { a.push_back("--host"); a.push_back(host); }
     a.push_back("--cors");
     a.push_back("--batched-session"); a.push_back(std::to_string(sessions_n));
-    if (fam.mtp)       a.push_back("--mtp");
+    if (fam.mtp) {
+        a.push_back("--mtp");
+        if (fam.mtp_timing) a.push_back("--mtp-timing");
+        if (fam.mtp_draft > 0) {
+            a.push_back("--mtp-draft");
+            a.push_back(std::to_string(fam.mtp_draft));
+        }
+    }
     if (fam.streaming) a.push_back("--ssd-streaming");
     const std::string cache_experts = env_value("CACHE_EXPERTS");
     if (!cache_experts.empty()) { a.push_back("--ssd-streaming-cache-experts"); a.push_back(cache_experts); }
@@ -403,6 +442,10 @@ std::vector<std::string> build_engine_argv(const std::string & bin, const std::s
     a.push_back("--kv-cache-continued-interval-tokens"); a.push_back(std::to_string(continued));
     a.push_back("--kv-cache-reject-different-quant");
     a.push_back("--kv-cache-evict-order=" + evict);
+    /* The engine reads the YaRN factor from DS4_QWEN4_YARN_FACTOR (ds4.c:7384); the
+     * launchers exported it, so the shim does the same when the family runs one. */
+    const std::string yarn = family_yarn(fam);
+    if (parse_yarn(yarn) > 1.0) setenv("DS4_QWEN4_YARN_FACTOR", yarn.c_str(), 1);
     return a;
 }
 
@@ -655,6 +698,25 @@ int child_mode(int argc, char ** argv, const char * router_port) {
                    "name carries the context — there is no safe default", alias.c_str());
             return 1;
         }
+        /* The rope frame and the context must agree (start-qwen38-512k.sh:229-235): a ctx
+         * above the model's native depth needs a yarn factor, and a yarn factor at a
+         * native ctx writes a foreign rotary frame into the store. */
+        {
+            const double ctx_f = std::strtod(ctx.c_str(), nullptr);
+            const double yarn_f = parse_yarn(family_yarn(*fam));
+            if (ctx_f > (double)fam->native_ctx && yarn_f <= 1.0) {
+                logmsg("refusing: name=%s ctx %s > native %u with yarn %.1f — would silently "
+                       "degrade past the native depth",
+                       alias.c_str(), ctx.c_str(), fam->native_ctx, yarn_f);
+                return 1;
+            }
+            if (ctx_f <= (double)fam->native_ctx && yarn_f > 1.0) {
+                logmsg("refusing: name=%s ctx %s is native but yarn %.1f > 1 — that writes a "
+                       "foreign rotary frame into %s",
+                       alias.c_str(), ctx.c_str(), yarn_f, kv_dir.c_str());
+                return 1;
+            }
+        }
         if (mmproj.empty() == false && access(mmproj.c_str(), R_OK) != 0) {
             logmsg("note: vision file %s is not readable — serving text only", mmproj.c_str());
             mmproj.clear();
@@ -682,7 +744,7 @@ int child_mode(int argc, char ** argv, const char * router_port) {
         printf("  launcher   %s\n", row.launcher.c_str());
         if (engine_mode) {
             printf("  family     %s (frame %s, streaming %d, mtp %d, ladder %d)\n",
-                   family_name.c_str(), fam->frame, (int)fam->streaming, (int)fam->mtp, fam->continued);
+                   family_name.c_str(), family_frame(*fam).c_str(), (int)fam->streaming, (int)fam->mtp, fam->continued);
             printf("  engine     %s\n", engine_bin.c_str());
             printf("  kv store   %s\n", kv_dir.c_str());
             // ONE line, shell-quoted, in exec order: ./router-shim-seam.sh captures it,

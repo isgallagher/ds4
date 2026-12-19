@@ -86,6 +86,11 @@ stop-timeout = 180
 [qwen3.8-flash-next]
 model = @HOME@/repos/ds4/gguf/Qwen3.8-Flash-Next-Q4.gguf
 ctx-size = 524288
+# The vision encoder the 512k launcher supplied by its own default (MMPROJ,
+# start-qwen38-512k.sh:147). The shim translates this INI key to ds4's --vision
+# (ds4_shim.cpp); the launcher row never carried it, so the shim's qwen3.8 child
+# would lose vision without this line (G43).
+mmproj = @HOME@/repos/ds4/gguf/mmproj-Qwen3.8-Flash-Next-Q8_0.gguf
 # NOT resident, as of the owner's ruling 2026-12-16: "I want only the ds4-router to run on
 # startup, but I don't want any models to auto load." So the box boots with the router
 # listening and nothing in RAM, and the first request for this model pays the load: 11.3 s

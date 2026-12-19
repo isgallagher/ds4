@@ -128,6 +128,10 @@ ds4-router | cut -c1-16` when it matters which bytes are serving.
 | a script (`start-qwen38-512k.sh`) | `/bin/sh <script>`, env as set by the row | the script |
 | `ds4-server` (basename match) | builds the argv from its family table and `execv`s the engine | `ds4_shim.cpp` |
 
+**Since 2026-12-18 (gap G43) every row names `ds4-server`:** the qwen3.8 and qwen4 rows
+were the two that still named scripts. The scripts stay in the repo for the direct jobs
+(the 512k fallback job runs `serve-qwen38-512k.sh`) and for a hand start.
+
 The second row is the owner's ruling of 2026-12-14 ("we don't need launchers, we have the
 router and the service"). What moved into the shim is only what a family needs and the INI
 cannot say — the rope frame (part of the store directory name, so a wrong one deletes the

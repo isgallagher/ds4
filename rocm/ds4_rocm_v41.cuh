@@ -103,36 +103,47 @@ static void v41_engram_projection(float *out, const __half *w, const float *x, u
     }
 }
 
-/* Query-A and KV share the normalized activation. One wave accumulates
- * one output channel for the entire small batch. Keep the input in F32
- * instead of quantizing it a second time for the int8 dot product. */
+/* Query-A and KV share a single copy of the input quantized by the normal
+ * decode kernel. Each lane handles five Q8 blocks of an output channel.
+ * Preserve the reduction order of both the scalar and verification paths. */
 template<unsigned ROWS>
 __global__ static void v41_query_kv_q8(float *q, float *kv, const unsigned char *qw,
-                                       const unsigned char *kw, const float *x) {
+                                       const unsigned char *kw, const int8_t *x, const float *xs) {
+    /* The scalar kernel fuses accumulation. The batched one rounds
+     * each product before reducing its 256-thread tree. */
+#pragma clang fp reassociate(off) contract(off)
     constexpr unsigned K = 5120, NQ = 1280, NK = 512;
     const unsigned lane = threadIdx.x & 31u;
     const unsigned channel = (blockIdx.x * blockDim.x + threadIdx.x) >> 5u;
     const bool is_kv = channel >= NQ;
     const unsigned row = is_kv ? channel - NQ : channel;
     const unsigned char *w = (is_kv ? kw : qw) + row * (K / 32u * 34u);
-    const unsigned j = (lane & 7u) * 4u;
-    float acc[ROWS] = {};
-#pragma unroll 2
-    for (unsigned b = lane / 8u; b < K / 32u; b += 4u) {
+    float acc[ROWS] = {}, part[ROWS][5];
+#pragma unroll
+    for (unsigned j = 0; j < 5; j++) {
+        const unsigned b = lane + j * 32;
         const unsigned char *block = w + b * 34u;
-        const float scale = q8_0_scale_scalar(block);
-        const int8_t *weights = (const int8_t *)(block + 2u + j);
+        const float scale = __half2float(*(const __half *)block);
 #pragma unroll
         for (unsigned t = 0; t < ROWS; t++) {
-            const float *in = x + t * K + b * 32u + j;
-            float dot = 0.0f;
-#pragma unroll
-            for (unsigned k = 0; k < 4u; k++) dot += (float)weights[k] * in[k];
-            acc[t] += scale * dot;
+            const unsigned i = t * 160 + b;
+            const int dot = dot_i8x32_dp4a((const int8_t *)(block + 2u), x + i * 32u);
+            const float p = scale * (float)dot;
+            if (ROWS == 1) acc[t] = fmaf(p, xs[i], acc[t]);
+            else {
+                float v = p * xs[i];
+                /* HIP fast math can still contract the tree below. */
+                asm volatile("" : "+v"(v));
+                part[t][j] = v;
+            }
         }
     }
 #pragma unroll
     for (unsigned t = 0; t < ROWS; t++) {
+        /* The first three reduction levels join blocks at distances
+         * 128, 64 and 32. Only five blocks per lane are nonzero. */
+        if (ROWS > 1)
+            acc[t] = ((part[t][0] + part[t][4]) + part[t][2]) + (part[t][1] + part[t][3]);
         const float sum = warp_sum_f32(acc[t]);
         if (!lane) (is_kv ? kv : q)[t * (is_kv ? NK : NQ) + row] = dsv41_bf16(sum);
     }
@@ -147,7 +158,8 @@ extern "C" int ds4_gpu_dsv41_q8_attention_pair_bf16(
         ds4_gpu_tensor *q, ds4_gpu_tensor *kv, const void *map, uint64_t size,
         uint64_t qa_offset, uint64_t kv_offset, uint32_t rows, const ds4_gpu_tensor *x) {
     const uint32_t k = 5120, nq = 1280, nk = 512, stride = k / 32u * 34u;
-    if (!map || !rows || rows > 8u || !ds4_rocm_is_gfx1151() ||
+    if (g_quality_mode || !cuda_q8_prequant_decode_enabled() ||
+        !map || !rows || rows > 8u || !ds4_rocm_is_gfx1151() ||
         !cuda_model_range_fits(size, qa_offset, nq * stride) ||
         !cuda_model_range_fits(size, kv_offset, nk * stride) ||
         !dsv41_has_floats(x, k * rows) || !dsv41_has_floats(q, nq * rows) ||
@@ -160,10 +172,15 @@ extern "C" int ds4_gpu_dsv41_q8_attention_pair_bf16(
     const unsigned char *kw = (const unsigned char *)cuda_model_range_ptr(
         map, kv_offset, nk * stride, "V4.1 KV");
     if (!qw || !kw) return 0;
+    int8_t *act = (int8_t *)cuda_tmp_alloc((k + 160u * sizeof(float)) * rows, "V4.1 input");
+    if (!act) return 0;
+    float *scales = (float *)(act + k * rows);
+    quantize_q8_0_f32_kernel<<<dim3(160, rows), 32>>>(act, scales, (const float *)x->ptr, k, 160);
+    if (!cuda_ok(cudaGetLastError(), "V4.1 query/KV quantization")) return 0;
     /* More waves per block amortize the launch cost for a single row. */
 #define V41_PAIR(N, WAVES) case N: \
     v41_query_kv_q8<N><<<(nq + nk) / WAVES, WAVES * 32>>>( \
-        (float *)q->ptr, (float *)kv->ptr, qw, kw, (const float *)x->ptr); break
+        (float *)q->ptr, (float *)kv->ptr, qw, kw, act, scales); break
     switch (rows) {
         V41_PAIR(1, 8); V41_PAIR(2, 1); V41_PAIR(3, 1); V41_PAIR(4, 1);
         V41_PAIR(5, 1); V41_PAIR(6, 1); V41_PAIR(7, 1); V41_PAIR(8, 1);
@@ -177,4 +194,57 @@ extern "C" int ds4_gpu_dsv41_project_pair_q8(ds4_gpu_tensor *q, ds4_gpu_tensor *
         uint32_t width, uint32_t nq, uint32_t nk, const ds4_gpu_tensor *in) {
     return width == 5120u && nq == 1280u && nk == 512u &&
         ds4_gpu_dsv41_q8_attention_pair_bf16(q, kv, map, size, qa_offset, kv_offset, 1, in);
+}
+
+/* Group consecutive queries by head. At long contexts the same keys can
+ * then serve 31 or 32 queries in a single FP32 matrix multiplication. */
+__global__ static void v41_indexer_head_queries_kernel(float *qh, const float *q, unsigned rows) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= rows * 4096u) return;
+    const unsigned d = i % 128u, h = (i / 128u) % 32u, t = i / 4096u;
+    qh[(h * rows + t) * 128u + d] = q[i];
+}
+
+__global__ static void v41_indexer_reduce_heads_kernel(float *out, const float *dots,
+        const float *weights, uint32_t width, uint32_t rows, uint32_t h0, uint32_t heads,
+        uint32_t start, uint32_t ratio) {
+    const uint32_t key = blockIdx.x * blockDim.x + threadIdx.x, row = blockIdx.y;
+    if (key >= width) return;
+    const size_t i = (size_t)row * width + key;
+    if (key >= (start + row + 1u) / ratio) {
+        out[i] = -INFINITY;
+        return;
+    }
+    float total = h0 ? out[i] : 0.0f;
+    for (uint32_t h = 0; h < heads; h++) {
+        const float dot = dots[(size_t)h * rows * width + i];
+        total += fmaxf(dot, 0.0f) * weights[row * 32u + h0 + h];
+    }
+    out[i] = h0 + heads == 32u ? total * (1.0f / 64.0f) : total;
+}
+
+/* Keep the query tile wide for GEMM; partition heads to bound scratch instead
+ * of shrinking N to eight columns at long context. All operands remain F32. */
+static int v41_indexer_head_gemm(float *out, const float *q, const float *weights,
+        const float *keys, uint32_t width, uint32_t rows, uint32_t start, uint32_t ratio) {
+    const uint64_t per_head = (uint64_t)rows * width * sizeof(float);
+    const uint32_t heads = (uint32_t)min(UINT64_C(32), (UINT64_C(64) << 20) / per_head);
+    const uint64_t q_bytes = (uint64_t)rows * 32u * 128u * sizeof(float);
+    char *scratch = (char *)cuda_tmp_alloc(q_bytes + heads * per_head, "V4.1 indexer head GEMM");
+    if (!scratch) return 0;
+    float *qh = (float *)scratch, *dots = (float *)(scratch + q_bytes);
+    v41_indexer_head_queries_kernel<<<(rows * 4096u + 255u) / 256u, 256u>>>(qh, q, rows);
+    if (!cuda_ok(cudaGetLastError(), "V4.1 indexer query preparation")) return 0;
+    const float one = 1.0f, zero = 0.0f;
+    for (uint32_t h0 = 0; h0 < 32u; h0 += heads) {
+        const uint32_t count = min(heads, 32u - h0);
+        if (!cublas_ok(cublasSgemmStridedBatched(g_cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                width, rows, 128, &one, keys, 128, 0,
+                qh + (uint64_t)h0 * rows * 128u, 128, (long long)rows * 128,
+                &zero, dots, width, (long long)rows * width, count), "V4.1 indexer head GEMM")) return 0;
+        v41_indexer_reduce_heads_kernel<<<dim3((width + 255u) / 256u, rows), 256u>>>(
+            out, dots, weights, width, rows, h0, count, start, ratio);
+        if (!cuda_ok(cudaGetLastError(), "V4.1 indexer head reduction")) return 0;
+    }
+    return 1;
 }

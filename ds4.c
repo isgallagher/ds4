@@ -7735,16 +7735,17 @@ static void deepseek4_vision_weights_bind(
         ds4_deepseek4_vision_weights *w,
         const ds4_model *m) {
     const bool v41 = DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_DEEPSEEK41;
-    const char *revision = v41 ? "df42c109f1defefcbfcedbe7d905718a12266e40" :
-                                "e46e16bf6035c6f317eb2ac7458eb0362926d402";
     const uint32_t projection = v41 ? 5120u : 4096u;
     ds4_str arch = {0}, source_revision = {0}, variant = {0};
     if (!model_get_string(m, "general.architecture", &arch) ||
         !ds4_streq(arch, "deepseek4-vision")) {
         ds4_die("--vision file is not a DeepSeek V4 vision encoder GGUF");
     }
+    /* V4.1 has several released checkpoints; engine open pairs the sidecar
+     * with the language GGUF by source revision instead. */
     if (!model_get_string(m, "general.source.revision", &source_revision) ||
-        !ds4_streq(source_revision, revision) ||
+        (!v41 && !ds4_streq(source_revision,
+                            "e46e16bf6035c6f317eb2ac7458eb0362926d402")) ||
         !model_get_string(m, "deepseek4-vision.checkpoint_variant", &variant) ||
         !ds4_streq(variant, v41 ? "v4.1-flash" : "vision-exp")) {
         ds4_die("DeepSeek vision sidecar does not match the language checkpoint");
@@ -41286,6 +41287,62 @@ bool ds4_tokens_starts_with(const ds4_tokens *tokens, const ds4_tokens *prefix) 
     return true;
 }
 
+#ifndef DS4_NO_GPU
+static bool graph_load_steering(ds4_gpu_tensor **out, const char *path, bool *active) {
+    const uint32_t n_layers = directional_steering_layer_count();
+    if (n_layers == 0) return false;
+    const uint64_t n = (uint64_t)n_layers * DS4_N_EMBD;
+    float *dirs = xmalloc((size_t)n * sizeof(dirs[0]));
+    bool ok = read_f32_binary_file(path, dirs, n);
+    /* A zero row deliberately leaves this layer untouched. Test the bits
+     * directly because some GPU builds compile the host with fast-math. */
+    for (uint64_t i = 0; ok && i < n; i++) {
+        uint32_t bits;
+        memcpy(&bits, &dirs[i], sizeof(bits));
+        if ((bits & 0x7f800000u) == 0x7f800000u) ok = false;
+        if (active && (bits & 0x7fffffffu)) active[i / DS4_N_EMBD] = true;
+    }
+    if (ok) {
+        *out = ds4_gpu_tensor_alloc(n * sizeof(dirs[0]));
+        ok = *out != NULL &&
+             ds4_gpu_tensor_write(*out, 0, dirs, n * sizeof(dirs[0])) != 0;
+    }
+    free(dirs);
+    if (!ok) {
+        fprintf(stderr, "ds4: failed to load directional steering vectors from %s\n", path);
+        return false;
+    }
+    return true;
+}
+
+/* Last prompt token, HC-mean of residual R. Filename uses pos0 so
+ * dir-steering/tools/build_direction.py can reuse the DeepSeek dump layout. */
+static void graph_dump_last_ffn(ds4_gpu_tensor *residual, uint32_t il, uint32_t T) {
+    const char *prefix = metal_graph_debug_prefix_for("ffn_out", il, 0);
+    if (!residual || T == 0 || !prefix) return;
+    if (ds4_gpu_synchronize() == 0) return;
+    const uint32_t E = DS4_N_EMBD, hc = DS4_N_HC;
+    float *hc_row = xmalloc((size_t)hc * E * sizeof(hc_row[0]));
+    const uint64_t off = (uint64_t)(T - 1u) * hc * E * sizeof(float);
+    if (ds4_gpu_tensor_read(residual, off, hc_row, (uint64_t)hc * E * sizeof(float)) != 0) {
+        float *mean = xmalloc((size_t)E * sizeof(mean[0]));
+        for (uint32_t i = 0; i < E; i++) {
+            float s = 0.0f;
+            for (uint32_t h = 0; h < hc; h++) s += hc_row[(uint64_t)h * E + i];
+            mean[i] = s / (float)hc;
+        }
+        char path[1024];
+        snprintf(path, sizeof(path), "%s_ffn_out-%u_pos0.bin", prefix, il);
+        if (write_f32_binary_file(path, mean, E)) {
+            fprintf(stderr, "ds4: dumped ffn_out layer %u last-token HC-mean to %s\n", il, path);
+        }
+        free(mean);
+    }
+    free(hc_row);
+    if (!ds4_gpu_commands_active()) (void)ds4_gpu_begin_commands();
+}
+#endif
+
 #ifdef DS4_HAS_DEEPSEEK41_GPU
 /* =========================================================================
  * DeepSeek V4.1 GPU Graph.
@@ -41402,6 +41459,9 @@ static uint32_t ds41_carry_cap(uint32_t ctx) {
 
 typedef struct {
     uint32_t ctx, pos, prefill_cap, carry_cap;
+    ds4_gpu_tensor *steer_dirs;
+    float steer_ffn_scale;
+    bool steer_layer[DS4_MAX_LAYER], dump_prompt_rows;
 #ifdef __APPLE__
     ds4_gpu_tensor *forecast_ids;
     ds4_gpu_stream_layers *selective_layers;   /* borrowed during a single-tile SSD sweep */
@@ -41473,6 +41533,7 @@ static bool ds41_index_bf16_on(void) { return !(ds4_gpu_v41_off() & DS4_GPU_V41_
 
 static void ds41_graph_free(ds41_gpu_graph *g) {
     if (!g) return;
+    ds4_gpu_tensor_free(g->steer_dirs);
 #ifdef __APPLE__
     ds4_gpu_tensor_free(g->forecast_ids);
 #endif
@@ -42063,9 +42124,8 @@ static bool ds41_tp_kslice_round_in_on(void) {
     return !metal_graph_env_flag("DS4_METAL_DISABLE_V41_TP_KSLICE_ROUND_IN", &cache);
 }
 
-/* TP decode: the rank's shared-expert half and the FFN HC mixer ride the
- * routed experts' concurrent encoder (DS4_METAL_DISABLE_V41_TP_CONCURRENT_FFN=1: serial).
- * That encoder needs the fixed-route experts, so their switch turns it off too. */
+/* The shared and routed expert projections use a concurrent encoder.
+ * Keep the existing serial fallback for fixed-route diagnostics. */
 static bool ds41_tp_concurrent_ffn_on(void) {
     static int cache = -1, fixed_off = -1;
     if (fixed_off < 0) fixed_off = getenv("DS4_METAL_DISABLE_V41_TP_FIXED_ROUTE") != NULL;
@@ -42183,17 +42243,12 @@ static bool ds41_attention_low(ds41_gpu_graph *g, const ds4_model *m,
     const uint64_t offset = l->attn_output_a->abs_offset + (uint64_t)group0 * 1024u * output_row;
     const bool compressed = rope_il >= 0 && ds4_layer_compress_ratio((uint32_t)rope_il) != 0;
 #ifdef __APPLE__
-    if (transformed) {
-        if (!ds4_gpu_dsv41_attention_low_plain(g->low, m->map, m->size, offset, 4096, 1024, groups, g->heads))
-            return false;
-        return l->attn_output_b->type == DS4_TENSOR_Q8_0 || ds41_bf16(g->low, groups * DS4_N_LORA_O);
-    }
-#else
-    (void)transformed;
+    if (transformed && !ds4_gpu_dsv41_attention_low_plain(g->low, m->map, m->size, offset,
+                                                         4096, 1024, groups, g->heads)) return false;
 #endif
-    const bool fused = rope_il >= 0 &&
+    const bool fused = transformed || (rope_il >= 0 &&
         ds4_gpu_dsv41_attention_low(g->low, m->map, m->size, offset, 4096, 1024, groups,
-                                    g->heads, g->pos, compressed);
+                                    g->heads, g->pos, compressed));
     if (!fused &&
         ((rope_il >= 0 && !ds4_gpu_dsv41_rope_bf16(g->heads, DS4_N_HEAD_DIM, groups * 8u, 1,
                                                     g->pos, compressed, true)) ||
@@ -42329,7 +42384,7 @@ static bool ds41_attention_pick(ds41_gpu_graph *g, uint32_t il) {
  * else the rope and the quantization. */
 static bool ds41_index_q_rope_quantize(ds41_gpu_graph *g, uint32_t il, uint32_t pos) {
 #ifdef __APPLE__
-    if (ds4_layer_compress_ratio(il) != 0 && g->rope_tab_pos == pos + 1u && g->tp_world == 1 &&
+    if (ds4_layer_compress_ratio(il) != 0 && g->rope_tab_pos == pos + 1u &&
         ds4_gpu_dsv41_rope_quantize_heads_tab(g->index_q, 128, DS4_N_INDEXER_HEAD, pos, true, DS4_V41_FP4_E8M0,
                                               g->rope_tab))
         return true;
@@ -42463,7 +42518,7 @@ static bool ds41_attention(ds41_gpu_graph *g, const ds4_model *m,
         !ds41_attention_select(g, m, l, il)) return false;
 #ifdef __APPLE__
     /* with this step's RoPE table, the scalar decode's reduce writes the heads the low projection reads */
-    const bool arm = !projected && g->tp_world == 1 && g->rope_tab_pos == pos + 1u;
+    const bool arm = !projected && g->rope_tab_pos == pos + 1u;
     if (arm) ds4_gpu_dsv41_heads_once_arm(g->rope_tab, ratio != 0);
 #endif
     const uint32_t attended = n_comp < DS4_N_INDEXER_TOP_K ? n_comp : DS4_N_INDEXER_TOP_K;
@@ -42498,7 +42553,7 @@ static bool ds41_attention(ds41_gpu_graph *g, const ds4_model *m,
         ds4_gpu_tp_flag_fold_request(il, DS4_TP_GATE_ATTN);
     }
 #endif
-    return ds41_attention_output(g, m, l, (int)il, out) &&
+    return ds41_attention_low(g, m, l, (int)il, transformed) && ds41_attention_b(g, m, l, out) &&
            (g->tp_gate_fused ? ds41_gate_partial(g, g->block, il, DS4_TP_GATE_ATTN) :
             ds41_sum_partial(g, g->block, il, DS4_TP_GATE_ATTN) && ds41_bf16(g->block, DS4_N_EMBD));
 }
@@ -42583,7 +42638,7 @@ static void ds41_narrow_free(void) {
     memset(&g_ds41_narrow, 0, sizeof(g_ds41_narrow));
 }
 
-#ifdef __APPLE__
+#ifndef DS4_ROCM_BUILD
 static void ds41_narrow_own(const ds4_model *m) {
     if (g_ds41_narrow.owner == m) return;
     ds41_narrow_free();
@@ -42595,9 +42650,14 @@ static void ds41_narrow_own(const ds4_model *m) {
  * Decode reads them as BF16 again (half the bytes) once every value is
  * checked to be exact, so the matvec's products and sums are unchanged. */
 static ds4_gpu_tensor *ds41_router_bf16(const ds4_model *m, const ds4_layer_weights *l, uint32_t il) {
+#ifndef DS4_ROCM_BUILD
 #ifdef __APPLE__
+    if (getenv("DS4_METAL_DISABLE_V41_ROUTER_BF16")) return NULL;
+#else
+    if (!ds4_gpu_device_is_spark() || getenv("DS4_CUDA_DISABLE_V41_ROUTER_BF16")) return NULL;
+#endif
     const ds4_tensor *t = l->ffn_gate_inp;
-    if (getenv("DS4_METAL_DISABLE_V41_ROUTER_BF16") || il >= 64u || !t || t->type != DS4_TENSOR_F32)
+    if (il >= 64u || !t || t->type != DS4_TENSOR_F32)
         return NULL;
     ds41_narrow_own(m);
     if (g_ds41_narrow.router_failed) return NULL;
@@ -42606,7 +42666,11 @@ static ds4_gpu_tensor *ds41_router_bf16(const ds4_model *m, const ds4_layer_weig
         const uint32_t *src = (const uint32_t *)(m->map + t->abs_offset);
         for (uint64_t i = 0; i < n; i++)
             if (src[i] & 0xffffu) { g_ds41_narrow.router_failed = true; return NULL; }
+#ifdef __APPLE__
         ds4_gpu_tensor *dst = ds4_gpu_tensor_alloc_weights(n * sizeof(uint16_t));
+#else
+        ds4_gpu_tensor *dst = ds4_gpu_tensor_alloc_managed(n * sizeof(uint16_t));
+#endif
         uint16_t *out = dst ? ds4_gpu_tensor_contents(dst) : NULL;
         if (!out) { ds4_gpu_tensor_free(dst); g_ds41_narrow.router_failed = true; return NULL; }
         for (uint64_t i = 0; i < n; i++) out[i] = (uint16_t)(src[i] >> 16);
@@ -42628,15 +42692,23 @@ static ds4_gpu_stream_expert_table ds41_expert_table(const ds4_model *m,
 }
 #endif
 
-#ifdef __APPLE__
+#ifndef DS4_ROCM_BUILD
 static bool ds41_router_logits(ds41_gpu_graph *g, const ds4_model *m, const ds4_layer_weights *l,
                                uint32_t il, const ds4_gpu_tensor *input) {
+#ifdef __APPLE__
     ds4_gpu_tensor *bf16 = g->quality ? NULL : ds41_router_bf16(m, l, il);
+#else
+    /* CUDA graph captures can only use weights prepared at graph allocation. */
+    ds4_gpu_tensor *bf16 = !g->quality && g_ds41_narrow.owner == m && il < 64u ?
+        g_ds41_narrow.router[il] : NULL;
+#endif
     if (!bf16) return ds41_matmul(g->route_logits, m, l->ffn_gate_inp, input, false);
     return ds4_gpu_matmul_bf16_weights_tensor(g->route_logits, bf16,
             l->ffn_gate_inp->dim[0], l->ffn_gate_inp->dim[1], input);
 }
+#endif
 
+#ifdef __APPLE__
 static bool ds41_forecast_router(ds41_gpu_graph *g, const ds4_model *m,
                                   const ds4_layer_weights *next, uint32_t il) {
     /* The current collapsed FFN input is available before its experts run.
@@ -42667,6 +42739,8 @@ static bool ds41_route_one(ds41_gpu_graph *g, const ds4_model *m,
           !getenv("DS4_METAL_DISABLE_MXFP4_SELECTED_EXPERT_VIEWS")));
     const bool forecast = read_early && il + 1u < DS4_N_LAYER &&
         ds41_forecast_router(g, m, l + 1, il + 1u);
+#endif
+#ifndef DS4_ROCM_BUILD
     if (!ds41_router_logits(g, m, l, il, g->norm)) return false;
 #else
     (void)il;
@@ -42730,7 +42804,12 @@ static bool ds41_moe_selected(ds41_gpu_graph *g, const ds4_model *m,
     bool shared_queued = false;
 #if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
     const bool balance_shared = shared_owner && ds41_balance_shared(g, l, 1);
-    if (shared_owner && (shared_here || balance_shared) &&
+    /* In streamed decode the main stream reads back the route, then the
+     * CPU loads the missing experts. Run the entire shared expert on its
+     * own stream so neither wait includes the shared projections. */
+    const bool overlap_ssd = g->streaming && g->scalar_decode && g->tp_world == 1 &&
+        !g->quality && !g->imatrix;
+    if ((overlap_ssd || (shared_owner && (shared_here || balance_shared))) &&
         l->ffn_gate_shexp->type == DS4_TENSOR_Q8_0 &&
         l->ffn_up_shexp->type == DS4_TENSOR_Q8_0 &&
         l->ffn_down_shexp->type == DS4_TENSOR_Q8_0) {
@@ -42756,12 +42835,17 @@ static bool ds41_moe_selected(ds41_gpu_graph *g, const ds4_model *m,
         ds4_gpu_parallel_ffn_start_bf16(g->shared_gate, g->shared_up, g->shared_mid, g->shared,
             m->map, m->size, l->ffn_gate_shexp->abs_offset, l->ffn_up_shexp->abs_offset,
             l->ffn_down_shexp->abs_offset, DS4_N_EMBD, DS4_N_FF_EXP, g->norm, DS4_SWIGLU_CLAMP_EXP);
-    /* A balanced TP rank's half of the shared expert rides its three routed
-     * experts the same way: its lanes' mid, then its K slice of the down. */
+    /* Each rank can run its half of the shared expert alongside its routed
+     * experts. IQ2 uses the rank's local expert range, MXFP4 three fixed slots. */
+    const bool iq2_shard = !g->tp_balanced_route && l->ffn_gate_exps->type == DS4_TENSOR_IQ2_XXS &&
+        l->ffn_down_exps->type == DS4_TENSOR_Q2_K && DS4_N_EMBD == 5120 && DS4_N_FF_EXP == 2304 &&
+        DS4_N_EXPERT == 384 && DS4_N_EXPERT_USED == 6;
     const bool concurrent_tp = !concurrent && shared_here && shared_split && shared_down &&
         g->tp_world == 2 && !g->streaming && !g->quality && ds41_concurrent_ffn_on() &&
-        ds41_tp_concurrent_ffn_on() && g->tp_balanced_route &&
-        l->ffn_gate_exps->type == DS4_TENSOR_MXFP4 && l->ffn_down_exps->type == DS4_TENSOR_MXFP4 &&
+        ds41_tp_concurrent_ffn_on() && !getenv("DS4_METAL_DISABLE_ROUTED_PAIR_SWIGLU_FUSION") &&
+        !getenv("DS4_METAL_MOE_WRITE_CLAMPED_ACT") &&
+        (iq2_shard || (g->tp_balanced_route && l->ffn_gate_exps->type == DS4_TENSOR_MXFP4 &&
+                       l->ffn_down_exps->type == DS4_TENSOR_MXFP4)) &&
         ds4_gpu_parallel_ffn_start_bf16_kslice(g->shared_gate, g->shared_up, g->shared_mid, g->shared,
             m->map, m->size, l->ffn_gate_shexp->abs_offset, l->ffn_up_shexp->abs_offset,
             l->ffn_down_shexp->abs_offset, DS4_N_EMBD, DS4_N_FF_EXP, g->tp_rank * shared_dim, shared_dim,
@@ -42828,6 +42912,8 @@ static bool ds41_moe_selected(ds41_gpu_graph *g, const ds4_model *m,
 #endif
 #if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
     if (shared_queued && !ds4_gpu_dsv41_shared_join()) return false;
+    /* The side stream also did the down projection normally left to expand. */
+    g->shared_done = overlap_ssd && shared_queued && routed_ok;
 #elif defined(__APPLE__)
     if (concurrent) {
         if (!routed_ok) ds4_gpu_parallel_ffn_abort();
@@ -43487,6 +43573,18 @@ static bool ds41_attention_batch(ds41_gpu_graph *g, const ds4_model *m,
  * layer, for the next token and the head; the sweep's rows every layer.
  * With `l` the shared expert's down projection is still pending and lands
  * here, fused with the expand where the backend can. */
+/* The shared and routed experts may be fused with HC expansion. Steer
+ * the resulting four residuals separately, at the same BF16 boundary in
+ * scalar decode, layer-major prefill and the batched verifier. */
+static bool ds41_after_ffn(ds41_gpu_graph *g, ds4_gpu_tensor *residual,
+                           uint32_t il, uint32_t rows) {
+    if (g->dump_prompt_rows) graph_dump_last_ffn(residual, il, rows);
+    if (g->steer_ffn_scale == 0.0f || !g->steer_layer[il]) return true;
+    return ds4_gpu_directional_steering_project_tensor(residual, g->steer_dirs, il,
+                DS4_N_EMBD, rows * DS4_N_HC, g->steer_ffn_scale) &&
+           ds4_gpu_dsv41_quantize(residual, DS4_N_EMBD * DS4_N_HC, rows, DS4_V41_BF16);
+}
+
 static bool ds41_graph_after_moe(ds41_gpu_graph *g, const ds4_model *m,
                                  const ds4_layer_weights *l, uint32_t il, bool carry) {
     if (g->tp_world == 2) {
@@ -43502,6 +43600,7 @@ static bool ds41_graph_after_moe(ds41_gpu_graph *g, const ds4_model *m,
                  ds4_gpu_hc_expand_split_add_bf16_tensor(g->residual, g->routed, g->shared, g->after_attn, g->ffn_split,
                                                          DS4_N_EMBD, DS4_N_HC))) return false;
     g->shared_done = false;
+    if (!ds41_after_ffn(g, g->residual, il, 1)) return false;
     return !carry || ds4_gpu_tensor_copy(g->pre, 0, g->ffn_split, 0, DS4_N_HC * sizeof(float));
 }
 
@@ -43838,7 +43937,7 @@ static DS4_MAYBE_UNUSED bool ds41_graph_step(ds41_gpu_graph *g, const ds4_model 
                                                    : "DS4_METAL_DISABLE_V41_DECODE_PIPELINE")) &&
         !getenv(g->tp_world == 2 ? "DS4_METAL_DISABLE_V41_TP_DECODE_QUEUE"
                                  : "DS4_METAL_DISABLE_V41_DECODE_QUEUE");
-    const bool queued_head = queue_layers && logits && g->tp_world == 1 && !ds41_queued_head_off();
+    const bool queued_head = queue_layers && logits && !ds41_queued_head_off();
     /* Streamed decode has to read back the route on each layer. Submit
      * attention while the CPU encodes the router, in place of the usual
      * end-of-layer flush. Honour explicit command buffer settings. */
@@ -43853,7 +43952,7 @@ static DS4_MAYBE_UNUSED bool ds41_graph_step(ds41_gpu_graph *g, const ds4_model 
     g->scalar_decode = true;
     g->rope_tab_pos = 0;
 #ifdef __APPLE__
-    if (logits && g->rope_tab && g->tp_world == 1 && !g->streaming && !g->quality && !layer_resident &&
+    if (logits && g->rope_tab && !g->streaming && !g->quality && !layer_resident &&
         !(ds4_gpu_v41_off() & DS4_GPU_V41_ROPE_TABLE) && ds4_gpu_commands_active() &&
         ds4_gpu_dsv41_rope_coeff_table(g->rope_tab, g->pos))
         g->rope_tab_pos = g->pos + 1u;   /* the step's RoPE table, read by the decode reduce and the index query */
@@ -43886,11 +43985,10 @@ static DS4_MAYBE_UNUSED bool ds41_graph_step(ds41_gpu_graph *g, const ds4_model 
             ok = ds41_graph_layer(g, m, l, il, token, submit_attention);
 #endif
         }
-        /* TP gates already submit ordered, bounded command buffers; they keep
-         * the layer 13 drain. Drain before publishing the token to the CPU. */
-        const bool drain = !queue_layers || (g->tp_world == 2 && il == 13) ||
-            il + 1u == DS4_N_LAYER;
-        /* the head only needs the last layer: encode it before the drain */
+        /* The two Engram uploads have separate buffers. TP gates order the
+         * partial sums, so each rank can queue its half of the output head
+         * after the last layer and wait just once before reading logits. */
+        const bool drain = !queue_layers || il + 1u == DS4_N_LAYER;
         if (ok && queued_head && il + 1u == DS4_N_LAYER) ok = ds41_graph_encode_logits(g, m, w);
         if (drain && !ds4_gpu_end_commands()) ok = false;
         if (g->tp_world == 2 && ds4_gpu_tp_failed()) ok = false;
@@ -43956,22 +44054,36 @@ static bool ds41_stream_layers_fit(const ds4_weights *w, uint64_t reserve) {
  * routes take precedence over the rest of the prompt's popular experts. */
 static bool ds41_prefill_seed(ds41_gpu_graph *g, const ds4_model *m,
                              const ds4_layer_weights *l, uint32_t il, uint32_t count) {
-#if defined(__APPLE__) && !defined(DS4_NO_GPU)
-    if (!g->streaming || getenv("DS4_METAL_DISABLE_STREAMING_PREFILL_CACHE_SEED")) return true;
+#if (defined(__APPLE__) || defined(DS4_ROCM_BUILD)) && !defined(DS4_NO_GPU)
+    if (!g->streaming) return true;
+#ifdef DS4_ROCM_BUILD
+    if (getenv("DS4_ROCM_DISABLE_STREAMING_PREFILL_CACHE_SEED")) return true;
+#else
+    if (getenv("DS4_METAL_DISABLE_STREAMING_PREFILL_CACHE_SEED")) return true;
+#endif
     uint32_t target = ds4_gpu_stream_expert_cache_configured_count() / DS4_N_LAYER;
     if (target > DS4_N_EXPERT) target = DS4_N_EXPERT;
     if (!target) return true;
+    int32_t *copy = NULL;
+#ifdef DS4_ROCM_BUILD
+    /* Only the route IDs cross to the CPU. The weights stay on the GPU. */
+    const size_t bytes = (size_t)count * DS4_N_EXPERT_USED * sizeof(*copy);
+    copy = xmalloc(bytes);
+    const int32_t *selected = ds4_gpu_tensor_read(g->batch.selected, 0, copy, bytes) ? copy : NULL;
+#else
     const int32_t *selected = ds4_gpu_tensor_contents(g->batch.selected);
-    if (!selected) return false;
+#endif
+    if (!selected) { free(copy); return false; }
     uint32_t frequency[DS4_MAX_EXPERT] = {0};
     const uint32_t recent = count < 32u ? count : 32u;
     for (uint32_t t = 0; t < count; t++) {
         for (uint32_t j = 0; j < DS4_N_EXPERT_USED; j++) {
             const int32_t id = selected[t * DS4_N_EXPERT_USED + j];
-            if (id < 0 || (uint32_t)id >= DS4_N_EXPERT) return false;
+            if (id < 0 || (uint32_t)id >= DS4_N_EXPERT) { free(copy); return false; }
             frequency[id] += 1u + (t >= count - recent ? count * DS4_N_EXPERT_USED : 0u);
         }
     }
+    free(copy);
     int32_t experts[DS4_MAX_EXPERT];
     uint32_t priority[DS4_MAX_EXPERT], n = 0;
     while (n < target) {
@@ -43987,10 +44099,14 @@ static bool ds41_prefill_seed(ds41_gpu_graph *g, const ds4_model *m,
     }
     if (!n) return true;
     const ds4_gpu_stream_expert_table table = ds41_expert_table(m, l, il);
+#ifdef DS4_ROCM_BUILD
+    return ds4_gpu_stream_expert_cache_seed_experts(&table, experts, priority, n) != 0;
+#else
     if (!ds4_gpu_begin_commands()) return false;
     const bool ok = ds4_gpu_stream_expert_cache_seed_experts_gpu_copy(&table, experts, priority, n) != 0;
     const bool ended = ds4_gpu_end_commands() != 0;
     return ended && ok;
+#endif
 #else
     (void)g; (void)m; (void)l; (void)il; (void)count;
     return true;
@@ -44044,10 +44160,26 @@ static bool ds41_stream_row_tail(const ds41_gpu_graph *g, uint32_t n) {
 }
 #endif
 
+/* CUDA's eight-row path uses decode reductions. Keep them for the opening
+ * 256 tokens, where changing the reduction hurt short-prompt log loss.
+ * Later, one bulk exchange per layer and sublayer beats repeating the
+ * eight-row protocol as soon as the append spans two full groups. */
+static bool ds41_tp_bulk_append(const ds41_gpu_graph *g, uint32_t n) {
+#if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
+    return g->tp_world == 2 && g->pos >= 256u && n >= 2u * DS4_TP_BATCH_MAX_ROWS &&
+        n < 256u && n <= g->prefill_cap && !g->quality && !g->image_count &&
+        !getenv("DS4_METAL_DISABLE_V41_TP_SMALL_PREFILL");
+#else
+    (void)g; (void)n;
+    return false;
+#endif
+}
+
 static uint32_t ds41_prefill_count(const ds41_gpu_graph *g, uint32_t remaining) {
     /* TP batches use the bulk protocol; row-gate ablations stay token-major. */
     if (!ds41_tp_batch_enabled(g) || g->imatrix ||
         getenv("DS4_METAL_DISABLE_V41_LAYER_PREFILL")) return 1;
+    if (ds41_tp_bulk_append(g, remaining)) return remaining;
     uint32_t minimum = 256u;
 #ifdef __APPLE__
     minimum = g->tp_world == 2 &&
@@ -44368,17 +44500,25 @@ static bool ds41_graph_prefill_sweep(ds41_gpu_graph *g, const ds4_model *m,
         (total_count >= 8192u || ds41_stream_row_tail(g, total_count)))
         prefix -= prefix % 2048u;
 #endif
-    const uint32_t encoder_chunk = ds41_encoder_chunk_cap(g, prefix);
-    /* Short sweeps prune the decoder suffix inside the plain schedule's
-     * chunks too, with the same kernels per row, so the output is unchanged
-     * (DS4_METAL_DISABLE_V41_SUFFIX_ALL=1: whole tiles only). Fresh prompts
-     * of 384-511 rows changed the output, so pruning starts at 512. */
+    uint32_t encoder_chunk = ds41_encoder_chunk_cap(g, prefix);
+    /* A resident TP rank needs the same trailing window as a single GPU.
+     * Both peers compute the same cut, so earlier rows need neither expert
+     * evaluation nor an exchange. Retain the single-GPU 512-row cutoff.
+     * TP starts at 1024, where the skipped work pays for staging the suffix. */
     static int suffix_all_off = -1;
     if (suffix_all_off < 0) suffix_all_off = getenv("DS4_METAL_DISABLE_V41_SUFFIX_ALL") != NULL;
     const bool suffix_all = !suffix_all_off && !getenv("DS4_METAL_DISABLE_V41_DECODER_SUFFIX") &&
-        !g->quality && g->tp_world == 1 && !g->streaming &&
-        !g->image_count && total_count >= 512u && total_count < 8192u && total_count <= g->carry_cap;
+        !g->quality && !g->streaming && !g->image_count && total_count <= g->carry_cap &&
+        total_count >= (g->tp_world == 2 ? 1024u : 512u) && total_count < 8192u;
     const bool wide = total_count > encoder_chunk || suffix_all;
+#ifdef __APPLE__
+    /* Decide whether to carry the decoder suffix before widening the encoder.
+     * On two Macs we can then use one exchange for up to 8192 rows without
+     * moving the decoder's 2048-row boundaries. */
+    if (wide && g->tp_world == 2 && !g->quality && !g->dspark && !g->image_count &&
+        prefix >= 4096u && !getenv("DS4_METAL_DISABLE_V41_WIDER_SHORT_CHUNKS"))
+        encoder_chunk = g->prefill_cap;
+#endif
     if ((!g->valid && !resume_encoder) || !total_count || (wide && total_count > g->carry_cap) ||
         total_count > g->ctx - g->pos || g->imatrix || !ds41_tp_batch_enabled(g))
         return false;
@@ -44483,15 +44623,15 @@ static bool ds41_graph_prefill_sweep(ds41_gpu_graph *g, const ds4_model *m,
                         false, true, false, false, &prepare, 1);
 #endif
 #ifdef DS4_ROCM_BUILD
-            /* Keep full expert layers out of the static tensor cache. The
-             * two bounded layer slots are already reserved by admission. */
+            /* Fetch L+1 during L. The next slot is separate from the
+             * layer whose weights are about to be consumed. */
             if (ok) ok = metal_graph_stream_map_layer_decode(m, w, il);
             if (ok) {
-                const ds4_gpu_stream_expert_table table = graph_stream_expert_table_make(m,
-                    &w->layer[il], il,
-                    routed_expert_row_bytes(w->layer[il].ffn_gate_exps) * DS4_N_FF_EXP,
-                    routed_expert_row_bytes(w->layer[il].ffn_down_exps) * DS4_N_EMBD);
-                ok = ds4_gpu_stream_expert_cache_load_layer(&table) != 0;
+                const ds4_gpu_stream_expert_table table = ds41_expert_table(m, w->layer + il, il);
+                const bool more = il + 1u < (encoder_only ? 20u : DS4_N_LAYER);
+                ds4_gpu_stream_expert_table next;
+                if (more) next = ds41_expert_table(m, w->layer + il + 1u, il + 1u);
+                ok = ds4_gpu_stream_expert_cache_advance_layer(&table, more ? &next : NULL) != 0;
             }
 #else
             if (ok) ok = metal_graph_stream_map_layer(m, w, il);
@@ -44743,6 +44883,7 @@ static bool ds41_graph_prefill_sweep(ds41_gpu_graph *g, const ds4_model *m,
                         ds41_bf16(row.block, DS4_N_EMBD) && ds41_graph_after_moe(&row, NULL, NULL, il, true);
                 }
             }
+            if (ok && batch_hc) ok = ds41_after_ffn(g, active.residual, il, count);
             DS41_STAGE("hc expand");
 #undef DS41_STAGE
             /* the next layer may keep fewer rows than the draft window reads */
@@ -44823,7 +44964,8 @@ static ds41_gpu_graph *ds41_batch_workspace(ds41_gpu_graph *const *graphs, int c
     ds41_gpu_graph *largest = NULL;
     for (int i = 0; i < count; i++) {
         ds41_gpu_graph *g = graphs[i];
-        if (!g) return NULL;
+        /* One dispatch applies the same strength to all rows. */
+        if (!g || g->steer_ffn_scale != graphs[0]->steer_ffn_scale) return NULL;
         if (!largest || g->ctx > largest->ctx ||
             (g->ctx == largest->ctx && g->prefill_cap > largest->prefill_cap)) largest = g;
     }
@@ -44852,7 +44994,7 @@ static bool ds41_cuda_row_batch_supported(const ds41_gpu_graph *g, const ds4_wei
 
 static uint32_t ds41_short_prefill_count(const ds41_gpu_graph *g, const ds4_weights *w,
                                         uint32_t remaining) {
-    if (remaining < 2u || remaining >= 256u ||
+    if (remaining < 2u || remaining >= 256u || ds41_tp_bulk_append(g, remaining) ||
         getenv("DS4_METAL_DISABLE_V41_LAYER_PREFILL") || !ds41_cuda_row_batch_supported(g, w))
         return 0;
     if (g->tp_world == 2 && (!ds41_tp_batch_enabled(g) ||
@@ -45024,6 +45166,7 @@ static DS4_MAYBE_UNUSED bool ds41_graph_step_batch(ds41_gpu_graph *const *graphs
               ds4_gpu_hc_expand_split_tensor(active.residual, active.block, active.after_attn,
                   active.ffn_split, DS4_N_EMBD, DS4_N_HC) &&
               ds4_gpu_dsv41_quantize(active.residual, DS4_N_EMBD * DS4_N_HC, rows, DS4_V41_BF16)));
+        if (ok) ok = ds41_after_ffn(g, active.residual, il, rows);
         /* Each Engram table owns its row buffer. Only the TP gates need the layer-13 drain. */
         if (ok && il == 13 && g->tp_world == 2) ok = ds4_gpu_end_commands() && ds4_gpu_begin_commands();
         else if (ok && batch_queue && il + 1u < DS4_N_LAYER && flush_layers &&
@@ -61148,21 +61291,7 @@ static bool qwen4_graph_load_steering(ds4_qwen4_gpu_graph *g,
         fprintf(stderr, "ds4: directional steering needs --dir-steering-file\n");
         return false;
     }
-    const uint32_t n_layers = directional_steering_layer_count();
-    if (n_layers == 0) return false;
-    const uint64_t n = (uint64_t)n_layers * DS4_N_EMBD;
-    float *dirs = xmalloc((size_t)n * sizeof(dirs[0]));
-    bool ok = read_f32_binary_file(path, dirs, n);
-    if (ok) {
-        g->steer_dirs = ds4_gpu_tensor_alloc(n * sizeof(dirs[0]));
-        ok = g->steer_dirs != NULL &&
-             ds4_gpu_tensor_write(g->steer_dirs, 0, dirs, n * sizeof(dirs[0])) != 0;
-    }
-    free(dirs);
-    if (!ok) {
-        fprintf(stderr, "ds4: failed to load directional steering vectors from %s\n", path);
-        return false;
-    }
+    if (!graph_load_steering(&g->steer_dirs, path, NULL)) return false;
     g->steer_attn_scale = attn_scale;
     g->steer_ffn_scale = ffn_scale;
     fprintf(stderr, "ds4: Qwen3.8 directional steering enabled: %s attn=%g ffn=%g\n",
@@ -61180,33 +61309,6 @@ static bool qwen4_graph_apply_steering_ffn(ds4_qwen4_gpu_graph *g, uint32_t il, 
     if (!g || !g->steer_dirs || g->steer_ffn_scale == 0.0f) return true;
     return ds4_gpu_directional_steering_project_tensor(
                g->R, g->steer_dirs, il, DS4_N_EMBD, T * DS4_N_HC, g->steer_ffn_scale) != 0;
-}
-
-/* Last prompt token, HC-mean of residual R. Filename uses pos0 so
- * dir-steering/tools/build_direction.py can reuse the DeepSeek dump layout. */
-static void qwen4_graph_dump_last_ffn(ds4_qwen4_gpu_graph *g, uint32_t il, uint32_t T) {
-    const char *prefix = metal_graph_debug_prefix_for("ffn_out", il, 0);
-    if (!g || !g->R || T == 0 || !prefix) return;
-    if (ds4_gpu_synchronize() == 0) return;
-    const uint32_t E = DS4_N_EMBD, hc = DS4_N_HC;
-    float *hc_row = xmalloc((size_t)hc * E * sizeof(hc_row[0]));
-    const uint64_t off = (uint64_t)(T - 1u) * hc * E * sizeof(float);
-    if (ds4_gpu_tensor_read(g->R, off, hc_row, (uint64_t)hc * E * sizeof(float)) != 0) {
-        float *mean = xmalloc((size_t)E * sizeof(mean[0]));
-        for (uint32_t i = 0; i < E; i++) {
-            float s = 0.0f;
-            for (uint32_t h = 0; h < hc; h++) s += hc_row[(uint64_t)h * E + i];
-            mean[i] = s / (float)hc;
-        }
-        char path[1024];
-        snprintf(path, sizeof(path), "%s_ffn_out-%u_pos0.bin", prefix, il);
-        if (write_f32_binary_file(path, mean, E)) {
-            fprintf(stderr, "ds4: dumped ffn_out layer %u last-token HC-mean to %s\n", il, path);
-        }
-        free(mean);
-    }
-    free(hc_row);
-    (void)glm_graph_begin_commands_if_needed();
 }
 
 static void qwen4_graph_dump_last_attn(ds4_qwen4_gpu_graph *g, uint32_t il, uint32_t T) {
@@ -62223,7 +62325,7 @@ qwen_encode_layer:
         if (ok && g->dump_prompt_rows)
             metal_graph_debug_dump_tensor("qwen_router", g->router,
                                            (uint64_t)T * DS4_N_EXPERT, il, pos0);
-        if (ok && g->dump_prompt_rows) qwen4_graph_dump_last_ffn(g, il, T);
+        if (ok && g->dump_prompt_rows) graph_dump_last_ffn(g->R, il, T);
         if (ok) ok = qwen4_graph_apply_steering_ffn(g, il, T);
         QWEN4_PROF(5);
 #if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD) && !defined(DS4_NO_GPU)
@@ -75808,12 +75910,17 @@ static int ds4_engine_open_internal(ds4_engine **out,
             opt->distributed.role == DS4_DISTRIBUTED_NONE &&
             !load_slice && !opt->glm_mtp &&
             !opt->first_token_test && !opt->metal_graph_test &&
-            (!opt->directional_steering_file || !opt->directional_steering_file[0]) &&
             e->power_percent == 100 && opt->context_size <= 1048576;
         if (!supported) {
             fprintf(stderr, "ds4: V4.1 requires Metal, single-GPU CUDA or ROCm (network TP on Metal/CUDA); "
-                            "steering and legacy diagnostics "
-                            "are not supported (maximum context 1048576)\n");
+                            "legacy diagnostics are not supported (maximum context 1048576)\n");
+            ds4_engine_close(e);
+            *out = NULL;
+            return 1;
+        }
+        if (e->directional_steering_file &&
+            (opt->tp.role != DS4_TP_NONE || e->directional_steering_attn_scale != 0.0f)) {
+            fprintf(stderr, "ds4: V4.1 supports FFN steering on a single GPU only\n");
             ds4_engine_close(e);
             *out = NULL;
             return 1;
@@ -75884,8 +75991,15 @@ static int ds4_engine_open_internal(ds4_engine **out,
                                     DS4_DEEPSEEK4_IMAGE;
             e->vision_end_token = DS4_N_VOCAB +
                                   DS4_DEEPSEEK4_IMAGE_END;
-            if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_DEEPSEEK41)
+            if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_DEEPSEEK41) {
+                ds4_str language = {0}, vision = {0};
+                if (!model_get_string(&e->model, "general.source.revision", &language) ||
+                    !model_get_string(&e->vision_model, "general.source.revision", &vision) ||
+                    !ds4_str_eq(language, vision)) {
+                    ds4_die("DeepSeek vision sidecar does not match the language checkpoint");
+                }
                 e->vision_start_token = e->vision_image_token = e->vision_end_token = 129264;
+            }
             e->vision_kind = DS4_VISION_DEEPSEEK4;
         }
         e->vision_ready = true;
@@ -77859,6 +77973,12 @@ int ds4_engine_tp_bind(ds4_engine *e, struct ds4_tp *tp, char *err, size_t errle
     }
     uint32_t execution_mode = e->cuda_tp_expert_split ?
         DS4_TP_MODE_EXPERT_INTERMEDIATE_SPLIT : 0u;
+    /* A half-head saves a full vocabulary projection between the ranks.
+     * Keep the replicated Metal head over TCP, where shipping 252 KiB per
+     * token can cost more than the saved projection. */
+    const bool split_v41 = DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_DEEPSEEK41 &&
+        (e->backend == DS4_BACKEND_CUDA || ds4_tp_is_rdma(tp));
+    if (split_v41) execution_mode |= DS4_TP_MODE_V41_SPLIT_HEAD;
     if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_DEEPSEEK41 && e->dspark)
         execution_mode |= DS4_TP_MODE_V41_DSPARK;
     if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_DEEPSEEK41 &&
@@ -77977,9 +78097,7 @@ int ds4_engine_tp_bind(ds4_engine *e, struct ds4_tp *tp, char *err, size_t errle
     ds4_gpu_tp_set_batch_exchange(ds4_engine_tp_batch_exchange);
     g_tp_block_ctx = tp;
     ds4_gpu_tp_set_big_exchange(ds4_engine_tp_big_exchange);
-    /* Reuse the existing half-logit frames for V4.1 on CUDA as well. */
-    e->tp.vocab_split = DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_DEEPSEEK4 ||
-        (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_DEEPSEEK41 && e->backend == DS4_BACKEND_CUDA);
+    e->tp.vocab_split = DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_DEEPSEEK4 || split_v41;
     e->tp.ctx = tp;
     e->tp.rank = ds4_tp_rank(tp);
     e->tp.eval_seq = 0;
@@ -78272,6 +78390,16 @@ int ds4_session_create(ds4_session **out, ds4_engine *e, int ctx_size) {
         }
         s->ds41_graph_ready = true;
         s->ds41_graph.quality = e->quality;
+        if (e->directional_steering_file) {
+            ds41_gpu_graph *g = &s->ds41_graph;
+            if (!graph_load_steering(&g->steer_dirs, e->directional_steering_file, g->steer_layer)) {
+                ds41_graph_free(g);
+                free(s);
+                return 1;
+            }
+            g->steer_ffn_scale = e->directional_steering_ffn_scale;
+            g->allocation_bytes += (uint64_t)DS4_N_LAYER * DS4_N_EMBD * sizeof(float);
+        }
 #ifdef __APPLE__
         s->ds41_graph.prefill_expert_reserve = e->ssd_streaming_prefill_headroom_bytes;
         s->ds41_graph.can_stage_experts = ds41_stream_layers_fit(&e->weights,
@@ -78868,6 +78996,8 @@ float ds4_session_directional_steering_ffn(ds4_session *s) {
     if (!s || !s->engine) return 0.0f;
 #ifndef DS4_NO_GPU
     if (!ds4_session_is_cpu(s)) {
+        if (s->ds41_graph_ready) return s->ds41_graph.steer_ffn_scale;
+        if (s->qwen4_graph_ready) return s->qwen4_graph.steer_ffn_scale;
         return ds4_session_is_glm(s) ?
             s->glm_graph.directional_steering_ffn_scale :
             s->graph.directional_steering_ffn_scale;
@@ -78890,12 +79020,11 @@ int ds4_session_set_directional_steering_ffn(ds4_session *s, float scale) {
     bool loaded = s->engine->directional_steering_dirs != NULL;
 #ifndef DS4_NO_GPU
     if (!ds4_session_is_cpu(s)) {
-#ifdef DS4_HAS_QWEN4_GPU
-        if (s->qwen4_graph_ready) {
+        if (s->ds41_graph_ready) {
+            loaded = s->ds41_graph.steer_dirs != NULL;
+        } else if (s->qwen4_graph_ready) {
             loaded = s->qwen4_graph.steer_dirs != NULL;
-        } else
-#endif
-        if (ds4_session_is_glm(s)) {
+        } else if (ds4_session_is_glm(s)) {
             const int tier = glm_graph_directional_steering_tier(
                     &s->glm_graph, s->glm_graph.layer_start);
             loaded = tier >= 0 &&
@@ -78911,6 +79040,14 @@ int ds4_session_set_directional_steering_ffn(ds4_session *s, float scale) {
         return 1;
     }
 
+#ifdef DS4_HAS_DEEPSEEK41_GPU
+    /* Keep a live change private to this conversation. Already cached
+     * tokens, including the draft model's history, stay as they were. */
+    if (s->ds41_graph_ready) {
+        s->ds41_graph.steer_ffn_scale = scale;
+        return 0;
+    }
+#endif
     s->engine->directional_steering_ffn_scale = scale;
 #ifndef DS4_NO_GPU
     if (!ds4_session_is_cpu(s)) {
@@ -81164,6 +81301,7 @@ static int ds4_session_sync_internal(ds4_session *s, const ds4_tokens *prompt, c
             /* Never add an encoder sweep just to defer the decoder. A short
              * remainder finishes the pending decoder here, then runs normally. */
             const bool layer_major = count > 1u;
+            g->dump_prompt_rows = metal_graph_debug_get_config()->prefix && count == remaining;
             const bool ok = short_count ?
                 ds41_graph_short_prefill(g, &e->model, &e->weights, prompt->v + i, count) :
                 layer_major ?
@@ -81174,6 +81312,7 @@ static int ds4_session_sync_internal(ds4_session *s, const ds4_tokens *prompt, c
                  ds41_graph_prefill(g, &e->model, &e->weights, prompt->v + i, count,
                     s->progress, s->progress_ud, prompt->len, s->cancel, s->cancel_ud)) :
                 ds41_graph_step(g, &e->model, &e->weights, prompt->v[i], NULL);
+            g->dump_prompt_rows = false;
             if (!ok) {
                 ds41_encoder_release(g, &e->model, &encoder);
                 s->checkpoint_valid = false;

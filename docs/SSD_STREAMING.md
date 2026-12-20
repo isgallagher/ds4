@@ -108,8 +108,24 @@ expert. As the file warms up we stop predicting. A wrong prediction can
 cost an extra read. Only the real router selects the six experts and their
 weights, in prefill and in generation.
 
+We can also start work on the six confirmed experts before the last read
+finishes. We submit the ones in memory together with the shared expert.
+As soon as both input matrices of another expert arrive, Metal can compute
+its activation while we read the output matrix. If several are ready we
+submit them together. Each result goes into its original slot, so the order
+in which the reads finish has no effect on the sum.
+
+If the first few experts in router order are in memory, we start the
+output projection too. We stop at the first missing expert, save each GPU
+lane's running sum and resume there once the remaining weights are ready.
+
 For comparisons, set `DS4_METAL_V41_SSD_LOOKAHEAD=0` to disable prediction
 or `DS4_METAL_V41_SSD_LOOKAHEAD=1` to force it during streamed decode.
+`DS4_METAL_DISABLE_V41_STREAM_PAIRS=1` disables the progressive dispatch.
+`DS4_METAL_STREAMING_EXPERT_SPLIT_PROFILE=1` shows how many groups we
+submitted per layer and how many leading slots ran the output projection
+early. Use `make test-v41-ssd-pairs V41_GGUF=path/to/model.gguf` to compare
+all the logits with and without progressive dispatch.
 `DS4_METAL_DISABLE_V41_DIRECT_PREFILL=1` uses the older memory-mapped
 layer reads. Unset the variables to restore the defaults.
 
@@ -117,9 +133,13 @@ layer reads. Unset the variables to restore the defaults.
 
 DeepSeek V4.1 CUDA prefill reads selected experts in file order and combines
 adjacent reads by default, instead of prefetching every expert in the next
-layer. Single-token decode retains its original read order, which avoids a
-slowdown with small expert caches. The weight formats, routing, and cache
-budget are unchanged; no extra flags are needed.
+layer. Single-token decode keeps the original read order, which avoids a
+slowdown with small expert caches.
+
+On a DGX Spark, once the router has selected the six experts, the GPU runs
+the shared expert on a separate CUDA stream. Meanwhile the CPU reads any
+missing experts from the SSD. This works by default for both V4.1 Flash Q2
+and MXFP4 and needs no extra reads.
 
 For comparisons on other storage or workloads,
 `DS4_CUDA_ENABLE_SSD_PREFETCH=1` restores whole-next-layer prefetch.

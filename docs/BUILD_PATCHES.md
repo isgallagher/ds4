@@ -1081,3 +1081,23 @@ when they were written. This table closes them:
 
 A hash outside this table is either upstream (unchanged) or outside this
 repository. The full 83-pair map lives in the private project notes.
+
+## History rewrite 2026-12-20 — old commit hash → new
+
+Three fork-only tip commits on `contract/f231d4e` carried the owner's private
+mail domain in their author and committer fields. Rewritten to the fork's own
+noreply identity, `Ian Gallagher <25665920+isgallagher@users.noreply.github.com>`,
+author and committer both; trees, messages and dates unchanged. The rewrite
+touched only the three commits at the tip — the merge `60de9a8` and every
+earlier fork-only commit keep their hashes.
+
+| old | new | the commit |
+| --- | --- | --- |
+| `16fd526` | `f4d1cb2` | contract: move the pin to f231d4e — regenerate 0021, 18 files, 18,462 lines |
+| `cc0a9e8` | `0f4eca1` | router: pair the V4.1 vision encoder with the 1214 weights (gap G46) |
+| `2cf9579` | `e199729` | docs: G46 field-proven — the V4.1 child loads with the 1214 vision encoder (child 53570) |
+
+The fork-only history keeps one committer address `ian@Ians-MacBook-Pro.local`
+on the 2026-12-11 rewrite-record commit `6b29e58`; the owner ruled a local
+hostname fine on 2026-12-20. The old tip SHAs are referenced by no branch.
+The force push that replaces them is owed when the fork push unblocks.

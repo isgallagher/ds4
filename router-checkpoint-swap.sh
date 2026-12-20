@@ -16,6 +16,12 @@
 # What it does, in the order that isolates one variable:
 #   1  one conversation on the model under test, 3 turns, each replaying the whole
 #      transcript INCLUDING the assistant reply (pi's shape), ~SEED tokens of seed text;
+#      for a reasoning model the replay carries the reasoning item before the message
+#      item, as pi does (the reasoning summary from the response, `reasoning:
+#      {effort, summary:"auto"}` on the request) — without it the stored text holds
+#      the sampled thinking and the prompt omits it, so the fork guard rejects the
+#      frontier at the thinking start (measured 2026-12-19 17:47:18: loaded=8012
+#      common=7817 text=7817);
 #   2  swap the door to the other model and back — the child is SIGTERMs, writes its
 #      shutdown checkpoint, and a new child starts on the next request;
 #   3  turn 4 on the same conversation: read the prefill span and the hit line.
@@ -55,16 +61,22 @@ LAST_TURN=""
 # the conversation. Measured on the first run of this script: every turn arrived as
 # 34-37 tokens because the growth was lost.
 ask() {
-    local q=$1 body out text
+    local q=$1 body out text reasoning rid mid
     body=$(jq -n --arg m "$TEST" --arg q "$q" --argjson t "$transcript" \
         '{model:$m, input:($t + [{role:"user",content:[{type:"input_text",text:$q}]}]),
-          max_output_tokens:120, temperature:0}')
+          max_output_tokens:120, temperature:0,
+          reasoning:{effort:"xhigh", summary:"auto"}}')
     out=$(mktemp)
     curl -s -m 600 -o "$out" -w '%{http_code}\n' "$DOOR/v1/responses" \
         -H 'Content-Type: application/json' -d "$body" > "$OUT/code" 2>/dev/null
     text=$(jq -r '[.output[]?|select(.type=="message")|.content[]?|.text//empty]|join("")' "$out" 2>/dev/null)
-    transcript=$(printf '%s' "$body" | jq -c --arg a "$text" \
-        '.input + [{role:"assistant",content:[{type:"output_text",text:$a}]}]')
+    reasoning=$(jq -r '[.output[]?|select(.type=="reasoning")|.summary[]?|.text//empty]|join("")' "$out" 2>/dev/null)
+    rid=$(jq -r '[.output[]?|select(.type=="reasoning")|.id][0] // empty' "$out" 2>/dev/null)
+    mid=$(jq -r '[.output[]?|select(.type=="message")|.id][0] // empty' "$out" 2>/dev/null)
+    transcript=$(printf '%s' "$body" | jq -c --arg a "$text" --arg r "$reasoning" --arg rid "$rid" --arg mid "$mid" '
+        .input
+        + (if ($r|length) > 0 then [{type:"reasoning", id:$rid, status:"completed", summary:[{type:"summary_text", text:$r}]}] else [] end)
+        + [{type:"message", id:$mid, role:"assistant", status:"completed", content:[{type:"output_text", text:$a}]}]')
     LAST_TURN=$(jq -r '"\(.status) in=\(.usage.input_tokens) cached=\(.usage.input_tokens_details.cached_tokens) out=\(.usage.output_tokens)"' "$out" 2>/dev/null)
     rm -f "$out"
 }

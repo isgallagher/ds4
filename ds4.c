@@ -66791,12 +66791,17 @@ static int qwen4_payload_write_boundary_row(ds4_session *s, FILE *fp, uint8_t *b
 }
 
 static int qwen4_payload_read_boundary_row(ds4_session *s, FILE *fp, uint8_t *buf,
-                                           uint32_t boundary_rows, uint64_t *remaining,
-                                           char *err, size_t errlen) {
+                                           uint32_t rows_total, uint32_t boundary_rows,
+                                           uint64_t *remaining, char *err, size_t errlen) {
     if (boundary_rows == 0u) return 0;
     ds4_qwen4_gpu_graph *g = &s->qwen4_graph;
-    const uint32_t rows = (uint32_t)s->checkpoint.len;
-    if (boundary_rows >= rows) {
+    /* The boundary depth is below the PAYLOAD's rows (the header's rows), not the
+     * session's current checkpoint: the state segment is read before the new token
+     * list is installed, so s->checkpoint.len is still the old slot's frontier (0
+     * or a few tokens on a fresh child).  Measured 2026-12-19 16:08:27: a fresh
+     * qwen4 child refused every frontier manifest (b=6144 against rows=32) and
+     * re-prefilled from the 6,144 cold file (gap G45). */
+    if (boundary_rows >= rows_total) {
         payload_set_err(err, errlen, "boundary predictor row is not below the checkpoint");
         return 1;
     }
@@ -67232,7 +67237,7 @@ static int qwen4_session_load_state_payload(ds4_session *s, FILE *fp, uint64_t p
                 rc = 1;
             }
             if (rc == 0) {
-                rc = qwen4_payload_read_boundary_row(s, fp, buf, b, &remaining, err, errlen);
+                rc = qwen4_payload_read_boundary_row(s, fp, buf, rows, b, &remaining, err, errlen);
                 if (rc == 0 && boundary_rows_out) boundary_rows_out[i] = b;
             }
         }

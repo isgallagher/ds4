@@ -176,5 +176,22 @@ load-on-startup = false
 # so this reaches our shim as --mmproj and the shim translates it to ds4's --vision
 # (ds4_shim.cpp). That is the C half of the 2026-12-14 ruling: the INI is the model
 # definition, the shim is the translator, and no script owns a path.
-mmproj = @HOME@/repos/ds4/gguf/DeepSeek-V4.1-Flash-Vision.gguf
+#
+# THE PAIRING RULE, and the outage it caused when this line was stale (2026-12-20).
+# Upstream f966b230 (in the f231d4e pin) pairs the sidecar with the language checkpoint
+# by source revision: engine open refuses to start when the two GGUFs' general.source.
+# revision strings differ (ds4.c:75993-76001, "DeepSeek vision sidecar does not match the
+# language checkpoint"). Our language file is the 1214 release, revision 8108c1f477ea0712
+# 5394e8be834696f6f9b13cfe, so the encoder must be the 1214 encoder: ./download_model.sh
+# ds41f-vision -> DeepSeek-V4.1-Flash-1214-Vision.gguf (970,555,552 B, sha 3e31d657...).
+# The file that sits here as DeepSeek-V4.1-Flash-Vision.gguf is the ORIGINAL release
+# encoder (sha cc283f03..., revision df42c109...) — download_model.sh names it
+# ds41f-vision-original. Pointing mmproj at it makes every V4.1 child exit 1 at startup
+# and the router answer 500 "model name=deepseek-v4.1-flash failed to load".
+#
+# The gate that proves this before a restart is model-free and takes two seconds:
+#   ./ds4 --inspect -m <the model line> --vision <the mmproj line>
+# --inspect returns before any residency (ds4.c:76350), so it runs beside a serving
+# child; a mismatch dies with the pairing message, a match prints the model summary.
+mmproj = @HOME@/repos/ds4/gguf/DeepSeek-V4.1-Flash-1214-Vision.gguf
 alias = deepseek-v4.1-flash-chat, deepseek-v4.1-flash-reasoner, deepseek-v4.1-flash-no-think, deepseek-v4.1-flash-nothink

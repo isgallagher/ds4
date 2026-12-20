@@ -47,6 +47,24 @@ clean` (router digest unchanged `476e0866e5f809d1`); `tests/test_qwen4_prompt_ch
 compiles. **Field proof owed:** the next V4.1 child spawned after the restart runs
 `8e72711d8fd4181c` (the progressive-dispatch commits live).
 
+**Field proof FAILED and was fixed the same day (gap G46).** The restart fired at 02:00:02
+rolled the router onto `476e0866e5f809d1` and the V4.1 warm answered `FAIL HTTP 500 — model
+name=deepseek-v4.1-flash failed to load`; every V4.1 child exited 1 with `ds4: DeepSeek
+vision sidecar does not match the language checkpoint` 44 ms after spawn. **Cause:** the
+pin brought upstream `f966b230` (pair the V4.1 sidecar with the language checkpoint by
+revision, ds4.c:75993-76001) and `router/models.ini.in` still named the pre-1214 encoder
+(`DeepSeek-V4.1-Flash-Vision.gguf`, sha `cc283f03…`, `general.source.revision df42c109…`
+= the target `download_model.sh` now calls `ds41f-vision-original`) beside the 1214 weights
+(`general.source.revision 8108c1f4…`). **Fix:** `./download_model.sh ds41f-vision` →
+`DeepSeek-V4.1-Flash-1214-Vision.gguf` (970,555,552 B, sha `3e31d657…`, revision
+`8108c1f4…` = the language file), the INI's `mmproj` pointed at it, `./build-router.sh`
+re-rendered. **The seam that proves it, run both ways:** `./ds4 --inspect -m <1214 gguf>
+--vision <old encoder>` → exit 1, the pairing die (the control); `--vision <1214 encoder>`
+→ the model summary, no die. Gates after the fix: `router-shim-seam` PASS=9 FAIL=0 skip=0,
+`build-router.sh` their tree still clean. **What the gate set missed, and why:** every
+check run before the fire is model-free, so none of them opened the two GGUFs (step 5
+above is the response). The store was untouched — no ABI, envelope, or frame change.
+
 ## The contract on pin 893c405 (2026-12-16) — 37 commits, taken by merge, nothing to resolve
 
 The pin moved `9954874 → 893c405`: **37 upstream commits**, the V4.1 SSD-prefill and
@@ -622,6 +640,24 @@ Run in this order; a change is "done" when all four pass:
    400 (B1), and the log shows normal `responses live continuation` hits. The
    fork-heal (B2) only shows up under a forked-history repro, and the reuse
    tiers from group A show up in `~/.ds4/fc-debug/` trace captures.
+
+5. **On a pin move: the model-open gate, run on the files the router actually names.**
+   Every gate above is model-free on purpose (a test that opens a model maps ~70-100 GiB
+   beside the serving child — the 2026-12-11 outage), and that design has a blind spot:
+   **a new upstream validation that reads the GGUFs on disk is invisible to all of them.**
+   Measured 2026-12-20: the `893c405 → f231d4e` move passed steps 1-3 and the router gates,
+   and every V4.1 child then died at startup (gap G46). The probe costs about a second and
+   allocates nothing — `--inspect` returns before the graph, the residency, and the expert
+   cache (`ds4.c:76350`) — so it runs beside a serving box:
+   ```sh
+   ./ds4 --inspect -m <the INI's model = path> --ctx 8192 \
+         --vision <the INI's mmproj = path>        # per row that declares one
+   ```
+   Pass: the model summary prints. Fail: the engine's own refusal — e.g. `DeepSeek vision
+   sidecar does not match the language checkpoint` (ds4.c:75993-76001, upstream `f966b230`),
+   which is a revision mismatch between the language GGUF and the encoder and is fixed by
+   fetching the paired encoder (`./download_model.sh ds41f-vision`), never by dropping the
+   sidecar. **A pin move is not verified until this runs for every row the router declares.**
 
 ### Verification record
 

@@ -65,6 +65,22 @@ re-rendered. **The seam that proves it, run both ways:** `./ds4 --inspect -m <12
 check run before the fire is model-free, so none of them opened the two GGUFs (step 5
 above is the response). The store was untouched — no ABI, envelope, or frame change.
 
+**Field proof PASSED (2026-12-20 10:20-10:30, child 53570).** The owner switched back
+to V4.1 and the child spawned through the shim with the paired encoder: `[shim] child
+mode: … name=deepseek-v4.1-flash port=53570 … vision=/Users/ian/repos/ds4/gguf/
+DeepSeek-V4.1-Flash-1214-Vision.gguf engine=/Users/ian/repos/ds4/ds4-server
+family=DeepSeek V4.1 Flash`; the sweep read `removed=0 would_remove=0 kept=647
+segments=1338`; `listening on http://127.0.0.1:53570` at 10:20:04; the resume loaded the
+301,490-token frontier (`kv cache hit text RESPPROTO tokens=301490 text=1026335 quant=2
+key=responses-visible load=343.4 ms`, the drift classifier accepted `loaded=301490
+common=93406 prompt=304246`), and the turns answered: `prompt done 18.408s prefill=148.74
+t/s new=2738 cached=301490` → `finish=tool_calls 81.073s decode=21.37 t/s`; later turns
+19.48 / 19.33 / 17.16 / 17.83 t/s at ctx 305k-325k, prefill 186-204 t/s. **The pin
+move's decode gain, measured on the same session:** the pre-pin build (child 58434,
+binary `1b65946a6c0b35b4`) read 16.24 / 15.79 / 14.31 / 14.45 / 13.45 / 9.73 t/s at ctx
+8k-121k; the `f231d4e` build (child 53570, binary `8e72711d8fd4181c`) reads 21.37 /
+19.48 / 19.33 / 17.16 / 17.83 t/s at ctx 301k-325k.
+
 ## The contract on pin 893c405 (2026-12-16) — 37 commits, taken by merge, nothing to resolve
 
 The pin moved `9954874 → 893c405`: **37 upstream commits**, the V4.1 SSD-prefill and

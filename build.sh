@@ -14,15 +14,15 @@
 # live server. Read it before changing patches/ or this script.
 #
 # ---------------------------------------------------------------------------
-# THE CONTRACT ON THIS PIN (893c405) — one file, generated
+# THE CONTRACT ON THIS PIN (f231d4e) — one file, generated
 #
-#   patches/0021-contract-on-893c405.patch   17,422 lines, 18 files
+#   patches/0021-contract-on-f231d4e.patch   18,462 lines, 18 files
 #
 # It is the whole local contract as ONE diff against the pin, and it is never
 # hand-edited. Regenerate it from the contract branch:
 #
-#   git diff "$(git rev-parse 893c405)" <the code commit> \
-#       > patches/0021-contract-on-893c405.patch        # no file list (T-7)
+#   git diff "$(git rev-parse f231d4e)" <the code commit> \
+#       > patches/0021-contract-on-f231d4e.patch        # no file list (T-7)
 #
 # The code commit holds code only: launch scripts, docs, this script and the
 # patch directory are tracked artifacts and must stay out of the diff, or the
@@ -365,7 +365,18 @@ cd "$(dirname "$0")"
 # forward-apply every patch on the new commit, build both model-free targets,
 # then swap the pin in the same commit (docs/BUILD_PATCHES.md §C.3).
 #
-# 893c405 (2026-12-15) is the current pin: 37 commits past 9954874 — the V4.1
+# f231d4e (2026-12-17) is the current pin: 40 commits past 893c405 — the V4.1
+# Metal SSD expert-dispatch improvements (a804790, a6de644, f231d4e) and the
+# V4.1 vision/steering/TP work before Mistral 5 — taken by MERGE (60de9a8).
+# Upstream touched 45 files; ds4.c, ds4_metal.m, Makefile and ds4_help.c are in
+# the 18 paths the contract carries, and merge-tree reported a clean tree.
+# Coverage was proved on lines: our added lines at the old base against our
+# added lines at the new base — 14,531 out, 14,531 in, 0 lost. The previous
+# pin's patch is kept in patches/archive/893c405/. Upstream main past f231d4e
+# carries Mistral 5, which conflicts with ds4_server.c and the vision-live-state
+# test; the pin stops before it.
+#
+# 893c405 (2026-12-15) is the previous pin: 37 commits past 9954874 — the V4.1
 # SSD-prefill and ROCm improvements the owner asked for — taken by MERGE. Upstream
 # touched 10 files between the pins, two of them in the 18 paths the contract carries
 # (ds4.c, ds4_metal.m); merge-tree reported a clean tree and the merge agrees.
@@ -389,7 +400,7 @@ cd "$(dirname "$0")"
 # are history in patches/archive/b3f5018/. Replay measures whether patch text fits;
 # a merge answers whether our change coexists with upstream's, and that is the
 # question a pin move has to answer (docs/BUILD_PATCHES.md §The 68112aa landing).
-CONTRACT_REF="893c405"
+CONTRACT_REF="f231d4e"
 REF="${REF:-${CONTRACT_REF}}"
 UPSTREAM="https://github.com/antirez/ds4.git"
 
@@ -473,13 +484,13 @@ apply() {
 }
 
 # One patch carries the whole contract on this pin. It is generated, never edited:
-#   git diff <CONTRACT_REF> <the code commit> > patches/0021-contract-on-893c405.patch
+#   git diff <CONTRACT_REF> <the code commit> > patches/0021-contract-on-f231d4e.patch
 # from the contract branch, with no file list (T-7 in docs/KV_CHECKPOINT_FORMAT.md:
 # a diff narrowed by pathspec silently drops whatever the next change adds). The
 # previous 27 patches live in patches/archive/b3f5018/ and are NOT applied here;
 # they were the same contract on the previous pin.
 echo "applying the contract patch ..."
-apply patches/0021-contract-on-893c405.patch
+apply patches/0021-contract-on-f231d4e.patch
 
 # --- 3. Build in the worktree ---
 # CC must be /usr/bin/clang: the default `cc` on this box is a nix LLVM shim
@@ -523,7 +534,7 @@ mv -f ./ds4-server.staging ./ds4-server
 # (it read "8 upstream PR patches + 11 local patches" while the sequence was 21).
 # On this pin there is one patch, so the line names it and its size instead.
 N_PATCH=$(grep -c '^apply patches/' "$0" || true)
-N_LINES=$(wc -l < patches/0021-contract-on-893c405.patch | tr -d ' ')
+N_LINES=$(wc -l < patches/0021-contract-on-f231d4e.patch | tr -d ' ')
 echo "done: ./ds4-server built from upstream ${FRESH} + ${N_PATCH} contract patch (${N_LINES} lines)"
 echo "run:  ./start-qwen38-512k.sh  |  ./start-qwen38-1m.sh  |  ./start-qwen4-35b-1m.sh"
 echo "      lifecycle: ./ds4srv [JOB=<profile>] status|start|stop|restart|logs|install|doctor"

@@ -9,6 +9,44 @@ deterministic for a given (upstream commit + patch set).
 This file is the runbook for changing that contract. Read it before editing
 `build.sh`, `patches/`, or swapping the running server.
 
+## The contract on pin f231d4e (2026-12-19) — 40 commits, taken by merge, nothing to resolve
+
+The pin moved `893c405 → f231d4e`: **40 upstream commits** to the last V4.1 Metal SSD
+commit before Mistral 5 — the V4.1 SSD expert-dispatch work (`a804790` runs the experts
+as gate and up are ready; `a6de644` starts down projections on the resident router prefix;
+`f231d4e` gates the regression test on the progressive dispatch), plus the V4.1
+vision-pairing, steering and two-Mac TP commits. Upstream measured the two dispatch
+commits on M5 Max IQ2 22.34 → 22.90 tok/s and MXFP4 16.93 → 17.50 on 128-token prose
+prompt runs, plus 0.39 ms per IQ2 token. Upstream touched 45 files; four of them are
+in the 18 paths the contract carries (`ds4.c`, `ds4_metal.m`, `Makefile`, `ds4_help.c`),
+and `git merge-tree --write-tree` reported a clean tree — the merge (`60de9a8`) agreed,
+auto-merging all four. **Coverage was proved on lines, not on files:** our added lines at
+the old base against our added lines at the new base — **14,531 out, 14,531 in, 0
+lost**. The patch is regenerated as **`patches/0021-contract-on-f231d4e.patch`, 18,462
+lines, 18 files**, and the superseded file is kept at `patches/archive/893c405/`.
+
+**Why the pin stops at f231d4e and not `main`.** Upstream `main` past it carries Mistral 5
+(10 commits, 2026-12-18/19); `git merge-tree` of the contract with `main` reports conflicts
+in `ds4_server.c` and `tests/test_server_vision_live_state.py` (two of the 18 paths).
+Mistral 5 is a model this box does not serve; the V4.1 Metal SSD commits are before it.
+The branch carries the pin, so the move made `contract/f231d4e`; `contract/893c405` is
+kept as the previous pin.
+
+**Verification, run on the new pin (2026-12-20 01:29-01:33).** 1 `./build.sh` → exit 0,
+`applied (clean)`, "built from upstream f231d4e36f86… + 1 contract patch (18462 lines)",
+binary `8e72711d8fd4181c`, `codesign -v` silent, previous kept at
+`~/.ds4/bin/ds4-server.2026-12-20-0129` (`1b65946a6c0b35b4`). 2 **byte-identity 18/18**
+in a throwaway worktree at `f231d4e` + the new patch, compared against the merged tree.
+3 `./ds4_test --server` → `server: OK`, `ds4 tests: ok`; `test-kvstore-near-tail` →
+`PASS`; `test-qwen-tool-disk-key` → the documented red at `read_published:247`.
+Standing strings: `kv cache discarded reason` **0**, `entry kept` **1**, `DS4_KV_DISK_DIR`
+**1**. `CHECK=1 ./start-qwen38-512k.sh` and `CHECK=1 ./start-qwen4-35b-1m.sh` →
+`SEAM OK`. `router-shim-seam` PASS=9 FAIL=0 skip=0; `router-residency-check` PASS=7
+FAIL=0; `router-stub-run.sh SELFTEST=1` PASS; `./build-router.sh` `their tree : still
+clean` (router digest unchanged `476e0866e5f809d1`); `tests/test_qwen4_prompt_checkpoint`
+compiles. **Field proof owed:** the next V4.1 child spawned after the restart runs
+`8e72711d8fd4181c` (the progressive-dispatch commits live).
+
 ## The contract on pin 893c405 (2026-12-16) — 37 commits, taken by merge, nothing to resolve
 
 The pin moved `9954874 → 893c405`: **37 upstream commits**, the V4.1 SSD-prefill and
@@ -380,14 +418,14 @@ tracker order does not contain them both.
 | Artifact | Path | Notes |
 |---|---|---|
 | Build script | `~/repos/ds4/build.sh` | resolve → patch → build → install → re-sign |
-| **Contract commit** | `CONTRACT_REF` in `build.sh` (today **`893c405`**, moved 2026-12-16 from `9954874` — 37 commits, V4.1 SSD-prefill and ROCm improvements, taken by merge `31706d9`, auto-merging `ds4.c` and `ds4_metal.m`, 0 lines lost; before that `9954874` on 2026-12-14, `68112aa` on 2026-12-11, `b3f5018`) | the upstream commit the whole patch set is verified on; it is the **default**, so a plain `./build.sh` never builds an unverified tree |
+| **Contract commit** | `CONTRACT_REF` in `build.sh` (today **`f231d4e`**, moved 2026-12-19 from `893c405` — 40 commits, V4.1 Metal SSD expert dispatch before Mistral 5, taken by merge `60de9a8`, auto-merging `ds4.c`, `ds4_metal.m`, `Makefile`, `ds4_help.c`, 0 lines lost; before that `893c405` on 2026-12-16, `9954874` on 2026-12-14, `68112aa` on 2026-12-11, `b3f5018`) | the upstream commit the whole patch set is verified on; it is the **default**, so a plain `./build.sh` never builds an unverified tree |
 | Upstream PR patches | `patches/upstream/` | stored verbatim diffs, pinned by the SHAs above |
 | Our patches | `patches/` | `0001`…`0004`, `0006`…`0020` (0005 is archived), numbered; next free is `0021` — and the standing rule (owner, 2026-11-26) is to **extend the patch whose concern it belongs to rather than mint a new number for every discrete change** |
 | Archived patch | `patches/archive/` | kept for the record, never applied |
 | Upstream repo | `origin` = `git@github.com:antirez/ds4` (SSH — unusable on this box, see §Fetch) | upstream branch is **`main`**, not `master` |
 | llama.cpp contract | `LLAMA_CONTRACT_REF` in `build-router.sh` (today **`7b923e60`**, tag `v1.2.0`, moved 2026-12-16 from `cbd157412`; the checkout `~/repos/llama.cpp-upstream` must be on it — the script refuses a mismatch) | the pin the router/shim is built against; llama.cpp is never edited (ADR-004) |
 | Fix branch | `fix/responses-replay-status-tolerance` (**local only** — removed from the fork 2026-11-11: its commit metadata carried machine-default emails and the fork is public) | carries `build.sh` + `patches/` + docs; the local branch is the record/fallback; never push it again. **This class recurred 2026-12-11 on the PR branch below — the lesson is that the scan has to cover commit *metadata*, not only file content** |
-| **Live contract branch** | `contract/893c405` (fork `isgallagher/ds4`) | the current pin; the running server builds from this branch. **The branch name carries the pin, so a pin move makes a branch** — `contract/9954874` is the previous pin, `contract/68112aa` and `contract/b3f5018` the ones before, all kept for the record |
+| **Live contract branch** | `contract/f231d4e` (fork `isgallagher/ds4`) | the current pin; the running server builds from this branch. **The branch name carries the pin, so a pin move makes a branch** — `contract/893c405`, `contract/9954874` and `contract/68112aa` and `contract/b3f5018` are the previous pins, all kept for the record |
 | ~~PR branch (clean artifact)~~ | `pr/responses-fork-heal` — **RETIRED 2026-12-11**: PR #1194 closed, branch deleted from the fork | Its head commit carried `committer <user>@<machine-hostname>` (a git default, from before `user.email` was set in this repo). Sequence used, in order: rebuild the commit object with **only** the `committer` line replaced (tree, parents, author, message bytes verified identical), force-push so the PR's commit list went clean, then close and delete. **Residual, measured:** the old commit is still served by direct SHA (HTTP 200 on both repos) because GitHub keeps a closed PR's object snapshot, but the PR page renders no old SHA and no hostname, so it is reachable only by someone who already has the 40 characters. **The rule that follows: check `git log --format='%ae %ce'` for the machine hostname before any branch goes to the fork, and set `user.email` in a fresh clone on day one.** |
 | Running server | `pgrep -f "ds4-server --ctx"` | one server at a time on this box |
 | Debug launcher | `~/.ds4/fc-debug/start-probe-trace.sh` | probe env + `--trace`, capture home `~/.ds4/fc-debug/` |

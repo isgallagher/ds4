@@ -9,7 +9,7 @@ read from the tree or measured on the box, and every row names its enforcer and 
 A row with no gate is marked as such: it is a wish, not an invariant.
 
 **Line numbers are from the two pins named in `build-router.sh` and `CONTRACT_REF`
-(`7b923e60` for llama.cpp, `893c405` for ds4). Re-derive before quoting one elsewhere.**
+(`7b923e60` for llama.cpp, `f231d4e` for ds4). Re-derive before quoting one elsewhere.**
 
 ## 1. Vocabulary
 

@@ -106,7 +106,7 @@ index ac5d6ca..db686c2 100644
  	rm -f tests/test_metal_ssd_reuse
  	rm -f tests/test_metal_command_memory
 diff --git a/ds4.c b/ds4.c
-index cea2d11..09b22c2 100644
+index cea2d11..8812778 100644
 --- a/ds4.c
 +++ b/ds4.c
 @@ -2146,7 +2146,77 @@ bool ds4_log_is_tty(FILE *fp) {
@@ -611,7 +611,7 @@ index cea2d11..09b22c2 100644
  static int ds41_save_payload(ds4_session *s, FILE *fp, char *err, size_t errlen) {
      ds41_gpu_graph *g = &s->ds41_graph;
      if (!s->ds41_graph_ready || !g->valid || g->pos != (uint32_t)s->checkpoint.len ||
-@@ -66213,6 +66676,238 @@ static uint64_t qwen4_payload_tensor_bytes(uint32_t rows, uint32_t mtp_rows, boo
+@@ -66213,6 +66676,243 @@ static uint64_t qwen4_payload_tensor_bytes(uint32_t rows, uint32_t mtp_rows, boo
      return bytes;
  }
  
@@ -730,12 +730,17 @@ index cea2d11..09b22c2 100644
 +}
 +
 +static int qwen4_payload_read_boundary_row(ds4_session *s, FILE *fp, uint8_t *buf,
-+                                           uint32_t boundary_rows, uint64_t *remaining,
-+                                           char *err, size_t errlen) {
++                                           uint32_t rows_total, uint32_t boundary_rows,
++                                           uint64_t *remaining, char *err, size_t errlen) {
 +    if (boundary_rows == 0u) return 0;
 +    ds4_qwen4_gpu_graph *g = &s->qwen4_graph;
-+    const uint32_t rows = (uint32_t)s->checkpoint.len;
-+    if (boundary_rows >= rows) {
++    /* The boundary depth is below the PAYLOAD's rows (the header's rows), not the
++     * session's current checkpoint: the state segment is read before the new token
++     * list is installed, so s->checkpoint.len is still the old slot's frontier (0
++     * or a few tokens on a fresh child).  Measured 2026-12-19 16:08:27: a fresh
++     * qwen4 child refused every frontier manifest (b=6144 against rows=32) and
++     * re-prefilled from the 6,144 cold file (gap G45). */
++    if (boundary_rows >= rows_total) {
 +        payload_set_err(err, errlen, "boundary predictor row is not below the checkpoint");
 +        return 1;
 +    }
@@ -850,7 +855,7 @@ index cea2d11..09b22c2 100644
  static int qwen4_session_save_payload(ds4_session *s, FILE *fp, char *err, size_t errlen) {
      if (!s->qwen4_graph_ready || s->qwen4_rewound ||
          s->qwen4_graph.pos != (uint32_t)s->checkpoint.len) {
-@@ -66252,51 +66947,13 @@ static int qwen4_session_save_payload(ds4_session *s, FILE *fp, char *err, size_
+@@ -66252,51 +66952,13 @@ static int qwen4_session_save_payload(ds4_session *s, FILE *fp, char *err, size_
      }
      if (payload_write_bytes(fp, s->logits, (uint64_t)DS4_N_VOCAB * sizeof(float), err, errlen) != 0) return 1;
      uint8_t *buf = xmalloc(DS4_SESSION_IO_CHUNK);
@@ -905,7 +910,7 @@ index cea2d11..09b22c2 100644
      free(buf);
      return rc;
  }
-@@ -66429,6 +67086,277 @@ static int qwen4_session_load_payload(ds4_session *s, FILE *fp, const uint32_t *
+@@ -66429,6 +67091,277 @@ static int qwen4_session_load_payload(ds4_session *s, FILE *fp, const uint32_t *
      s->qwen4_rewound = false;
      return 0;
  }
@@ -1055,7 +1060,7 @@ index cea2d11..09b22c2 100644
 +                rc = 1;
 +            }
 +            if (rc == 0) {
-+                rc = qwen4_payload_read_boundary_row(s, fp, buf, b, &remaining, err, errlen);
++                rc = qwen4_payload_read_boundary_row(s, fp, buf, rows, b, &remaining, err, errlen);
 +                if (rc == 0 && boundary_rows_out) boundary_rows_out[i] = b;
 +            }
 +        }
@@ -1183,7 +1188,7 @@ index cea2d11..09b22c2 100644
  #endif
  
  int ds4_session_save_payload(ds4_session *s, FILE *fp, char *err, size_t errlen) {
-@@ -66782,6 +67710,272 @@ int ds4_session_save_payload(ds4_session *s, FILE *fp, char *err, size_t errlen)
+@@ -66782,6 +67715,272 @@ int ds4_session_save_payload(ds4_session *s, FILE *fp, char *err, size_t errlen)
  #endif
  }
  
@@ -1456,7 +1461,7 @@ index cea2d11..09b22c2 100644
  int ds4_session_load_payload(ds4_session *s, FILE *fp, uint64_t payload_bytes, char *err, size_t errlen) {
      if (!s || !fp) {
          payload_set_err(err, errlen, "invalid session payload load");
-@@ -79328,6 +80522,81 @@ bool ds4_session_has_vision_state(const ds4_session *s) {
+@@ -79328,6 +80527,81 @@ bool ds4_session_has_vision_state(const ds4_session *s) {
      return s && (s->checkpoint_image_count != 0 || s->sync_image_count != 0);
  }
  
